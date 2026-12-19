@@ -8,7 +8,8 @@ use open2d::{
     AttachPointDef, BoneDef, ComponentDef, DrawOrderConstraint, DrawSlotDef, Element, EvalOverrides, FrameTable,
     InstanceAttachment, Layer, Mask, ParametricCorrection, ParametricDef, ParametricElementKey, ParametricGridDef,
     ParametricGridKey, ParametricLayerDef, ParametricNodeCorrection, ParametricNodeKey, ParametricRotationNode,
-    ParametricViewDef, ParameterDef, Project, ProjectCreateOptions, SkeletonDef, Transform, VectorShape, ViewPiece,
+    ParametricViewDef, ParameterDef, Project, ProjectCreateOptions, SkeletonDef, Transform, Tween, TweenKey, VectorShape,
+    ViewPiece,
 };
 
 fn rect(id: &str, x: f32, y: f32, width: f32, height: f32, fill: [u8; 4]) -> Element {
@@ -592,6 +593,33 @@ fn head_attached_to_neck_applies_the_neck_transform_exactly_once() {
         assert_eq!(neck.world, [1.0, 0.0, 0.0, 1.0, 20.0, 10.0], "neck world transform");
         assert!(table.poses.iter().all(|pose| pose.component != "head"), "head stays boneless");
     }
+}
+
+#[test]
+fn nested_instance_follows_containing_layer_motion() {
+    let attachment = InstanceAttachment { bone: Some("neck".to_owned()), point: None, offset: [0.0, 0.0] };
+    let mut project = attachment_project(attachment);
+    {
+        let body = project.component_mut("body").expect("body");
+        body.layers[0].transform = Transform { x: 4.0, y: 5.0, rotation: 0.0, scale: 1.0 };
+    }
+    let table = open2d::evaluate(&project, 0).expect("static layer transform");
+    let head = table.layers.iter().find(|layer| layer.key == "head-base").expect("head layer");
+    assert_eq!([head.matrix[4], head.matrix[5]], [32.0, 26.0], "static layer transform moves nested instance");
+
+    {
+        let body = project.component_mut("body").expect("body");
+        body.layers[0].transform = Transform::default();
+        body.layers[0].tween = Some(Tween {
+            keys: vec![
+                TweenKey { frame: 0, transform: Transform::default() },
+                TweenKey { frame: 3, transform: Transform { x: 9.0, y: 0.0, rotation: 0.0, scale: 1.0 } },
+            ],
+        });
+    }
+    let moved = open2d::evaluate(&project, 3).expect("tweened layer transform");
+    let head = moved.layers.iter().find(|layer| layer.key == "head-base").expect("head layer");
+    assert_eq!([head.matrix[4], head.matrix[5]], [37.0, 21.0], "layer tween moves nested instance");
 }
 
 #[test]
