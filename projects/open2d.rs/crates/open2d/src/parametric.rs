@@ -175,7 +175,15 @@ pub fn validate_parametric(component: &ComponentDef, def: &ParametricDef) -> Res
         }
     }
     if !def.views.is_empty() {
-        let selector = def.views[0].parameter.clone();
+        let any_frames = def.views.iter().any(|view| view.frames.is_some());
+        let all_frames = def.views.iter().all(|view| view.frames.is_some());
+        if any_frames && !all_frames {
+            return Err(Open2dError::invalid_scene(
+                "parametric views must select either all by `frames` or all by a parameter domain",
+            ));
+        }
+        let frame_mode = all_frames;
+        let selector = if frame_mode { String::new() } else { def.views[0].parameter.clone() };
         let mut view_ids = BTreeSet::new();
         for view in &def.views {
             if view.id.is_empty() {
@@ -184,28 +192,30 @@ pub fn validate_parametric(component: &ComponentDef, def: &ParametricDef) -> Res
             if !view_ids.insert(view.id.as_str()) {
                 return Err(Open2dError::invalid_scene(format!("duplicate parametric view `{}`", view.id)));
             }
-            if view.parameter != selector {
+            if !frame_mode && view.parameter != selector {
                 return Err(Open2dError::invalid_scene(format!(
                     "parametric view `{}` uses parameter `{}` but the selector parameter is `{selector}`",
                     view.id, view.parameter
                 )));
             }
-            let Some(parameter) = def.parameters.iter().find(|entry| entry.id == selector) else {
-                return Err(Open2dError::invalid_scene(format!("view `{}` references unknown parameter `{selector}`", view.id)));
-            };
-            finite(view.min, &format!("view `{}` min", view.id))?;
-            finite(view.max, &format!("view `{}` max", view.id))?;
-            if view.min >= view.max {
-                return Err(Open2dError::invalid_scene(format!(
-                    "view `{}` min {} must be less than max {}",
-                    view.id, view.min, view.max
-                )));
-            }
-            if view.min < parameter.min - EPSILON || view.max > parameter.max + EPSILON {
-                return Err(Open2dError::invalid_scene(format!(
-                    "view `{}` domain [{}, {}] exceeds parameter `{selector}` range [{}, {}]",
-                    view.id, view.min, view.max, parameter.min, parameter.max
-                )));
+            if !frame_mode {
+                let Some(parameter) = def.parameters.iter().find(|entry| entry.id == selector) else {
+                    return Err(Open2dError::invalid_scene(format!("view `{}` references unknown parameter `{selector}`", view.id)));
+                };
+                finite(view.min, &format!("view `{}` min", view.id))?;
+                finite(view.max, &format!("view `{}` max", view.id))?;
+                if view.min >= view.max {
+                    return Err(Open2dError::invalid_scene(format!(
+                        "view `{}` min {} must be less than max {}",
+                        view.id, view.min, view.max
+                    )));
+                }
+                if view.min < parameter.min - EPSILON || view.max > parameter.max + EPSILON {
+                    return Err(Open2dError::invalid_scene(format!(
+                        "view `{}` domain [{}, {}] exceeds parameter `{selector}` range [{}, {}]",
+                        view.id, view.min, view.max, parameter.min, parameter.max
+                    )));
+                }
             }
             for required in &view.required {
                 if component.layer(&required.layer).is_none() {
@@ -228,29 +238,73 @@ pub fn validate_parametric(component: &ComponentDef, def: &ParametricDef) -> Res
                 }
             }
         }
-        let mut ordered: Vec<_> = def.views.iter().collect();
-        ordered.sort_by(|a, b| a.min.partial_cmp(&b.min).unwrap_or(std::cmp::Ordering::Equal));
-        let parameter = def.parameters.iter().find(|entry| entry.id == selector).expect("selector checked");
-        if (ordered[0].min - parameter.min).abs() > EPSILON {
-            return Err(Open2dError::invalid_scene(format!(
-                "view `{}` must start at parameter `{selector}` minimum {}",
-                ordered[0].id, parameter.min
-            )));
-        }
-        for pair in ordered.windows(2) {
-            if (pair[0].max - pair[1].min).abs() > EPSILON {
+        if frame_mode {
+            let mut ordered: Vec<_> = def.views.iter().collect();
+            ordered.sort_by_key(|view| view.frames.map(|range| range[0]).unwrap_or(0));
+            for view in &ordered {
+                let [start, end] = view.frames.expect("frame mode checked");
+                if start >= end {
+                    return Err(Open2dError::invalid_scene(format!(
+                        "view `{}` frame range [{}, {}) must be non-empty",
+                        view.id, start, end
+                    )));
+                }
+                if end > component.duration_frames {
+                    return Err(Open2dError::invalid_scene(format!(
+                        "view `{}` frame range [{}, {}) exceeds component duration {}",
+                        view.id, start, end, component.duration_frames
+                    )));
+                }
+            }
+            if ordered[0].frames.expect("frame mode checked")[0] != 0 {
                 return Err(Open2dError::invalid_scene(format!(
-                    "view domains `{}` and `{}` must touch without gaps or overlap",
-                    pair[0].id, pair[1].id
+                    "view `{}` must start at local frame 0",
+                    ordered[0].id
+                )));
+            }
+            for pair in ordered.windows(2) {
+                let previous = pair[0].frames.expect("frame mode checked");
+                let next = pair[1].frames.expect("frame mode checked");
+                if previous[1] != next[0] {
+                    return Err(Open2dError::invalid_scene(format!(
+                        "view frame ranges `{}` and `{}` must touch without gaps or overlap",
+                        pair[0].id, pair[1].id
+                    )));
+                }
+            }
+            let last = ordered[ordered.len() - 1];
+            if last.frames.expect("frame mode checked")[1] != component.duration_frames {
+                return Err(Open2dError::invalid_scene(format!(
+                    "view `{}` must end at component duration {}",
+                    last.id, component.duration_frames
                 )));
             }
         }
-        let last = ordered[ordered.len() - 1];
-        if (last.max - parameter.max).abs() > EPSILON {
-            return Err(Open2dError::invalid_scene(format!(
-                "view `{}` must end at parameter `{selector}` maximum {}",
-                last.id, parameter.max
-            )));
+        else {
+            let mut ordered: Vec<_> = def.views.iter().collect();
+            ordered.sort_by(|a, b| a.min.partial_cmp(&b.min).unwrap_or(std::cmp::Ordering::Equal));
+            let parameter = def.parameters.iter().find(|entry| entry.id == selector).expect("selector checked");
+            if (ordered[0].min - parameter.min).abs() > EPSILON {
+                return Err(Open2dError::invalid_scene(format!(
+                    "view `{}` must start at parameter `{selector}` minimum {}",
+                    ordered[0].id, parameter.min
+                )));
+            }
+            for pair in ordered.windows(2) {
+                if (pair[0].max - pair[1].min).abs() > EPSILON {
+                    return Err(Open2dError::invalid_scene(format!(
+                        "view domains `{}` and `{}` must touch without gaps or overlap",
+                        pair[0].id, pair[1].id
+                    )));
+                }
+            }
+            let last = ordered[ordered.len() - 1];
+            if (last.max - parameter.max).abs() > EPSILON {
+                return Err(Open2dError::invalid_scene(format!(
+                    "view `{}` must end at parameter `{selector}` maximum {}",
+                    last.id, parameter.max
+                )));
+            }
         }
     }
     let view_ids: BTreeSet<&str> = def.views.iter().map(|view| view.id.as_str()).collect();
@@ -367,9 +421,25 @@ fn node_matrix(pivot: [f32; 2], rotation: f32, offset: [f32; 2]) -> Affine2 {
         .then(&Affine2::translate(-pivot[0], -pivot[1]))
 }
 
-fn select_view(def: &ParametricDef, parameters: &BTreeMap<String, f32>) -> Result<Option<String>, Open2dError> {
+fn select_view(
+    def: &ParametricDef,
+    parameters: &BTreeMap<String, f32>,
+    local_frame: u32,
+) -> Result<Option<String>, Open2dError> {
     if def.views.is_empty() {
         return Ok(None);
+    }
+    if def.views.iter().all(|view| view.frames.is_some()) {
+        for view in &def.views {
+            let [start, end] = view.frames.expect("frame mode checked");
+            if local_frame >= start && local_frame < end {
+                return Ok(Some(view.id.clone()));
+            }
+        }
+        return Err(Open2dError::invalid_scene(format!(
+            "no parametric view matches local frame {local_frame} in component `{}`",
+            def.views[0].id
+        )));
     }
     let selector = def.views[0].parameter.as_str();
     let value = parameters[selector];
@@ -480,6 +550,7 @@ pub(crate) fn resolve_parametric(
     def: &ParametricDef,
     instance: &str,
     inputs: &BTreeMap<String, f32>,
+    local_frame: u32,
 ) -> Result<ParametricResolution, Open2dError> {
     let mut diagnostics = Vec::new();
     let mut parameters = BTreeMap::new();
@@ -520,7 +591,7 @@ pub(crate) fn resolve_parametric(
             )));
         }
     }
-    let active_view = select_view(def, &parameters)?;
+    let active_view = select_view(def, &parameters, local_frame)?;
     if let Some(view) = &active_view {
         check_view_coverage(component, def, view, &parameters)?;
     }

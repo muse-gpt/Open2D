@@ -211,6 +211,7 @@ fn head_component(id: &str, fps: u32, duration: u32, missing_three_quarter: bool
                     parameter: "yaw".to_owned(),
                     min: -1.0,
                     max: 0.5,
+                    frames: None,
                     required: vec![
                         ViewPiece { layer: "eyes".to_owned(), element: "eye.open".to_owned(), parameter: "blink".to_owned() },
                         ViewPiece { layer: "mouth".to_owned(), element: "mouth.closed".to_owned(), parameter: "talk".to_owned() },
@@ -221,6 +222,7 @@ fn head_component(id: &str, fps: u32, duration: u32, missing_three_quarter: bool
                     parameter: "yaw".to_owned(),
                     min: 0.5,
                     max: 1.0,
+                    frames: None,
                     required: three_quarter_required,
                 },
             ],

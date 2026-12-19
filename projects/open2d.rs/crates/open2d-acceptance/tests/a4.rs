@@ -166,6 +166,7 @@ fn combined_project() -> Project {
                     parameter: "yaw".to_owned(),
                     min: -1.0,
                     max: 0.5,
+                    frames: None,
                     required: vec![ViewPiece {
                         layer: "eyes".to_owned(),
                         element: "eye.open".to_owned(),
@@ -177,6 +178,7 @@ fn combined_project() -> Project {
                     parameter: "yaw".to_owned(),
                     min: 0.5,
                     max: 1.0,
+                    frames: None,
                     required: vec![ViewPiece {
                         layer: "eyes".to_owned(),
                         element: "eye.far".to_owned(),

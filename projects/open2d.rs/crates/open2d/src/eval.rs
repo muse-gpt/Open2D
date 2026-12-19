@@ -638,7 +638,7 @@ fn collect_component<S: Stage + ?Sized>(
     }
 
     let parametric_resolution = if let Some(def) = &component.parametric {
-        let resolution = resolve_parametric(component, def, path_prefix, parameter_inputs)?;
+        let resolution = resolve_parametric(component, def, path_prefix, parameter_inputs, local_frame)?;
         ctx.diagnostics.extend(resolution.diagnostics.iter().cloned());
         ctx.parameters.insert(path_prefix.to_owned(), resolution.parameters.clone());
         if let Some(view) = &resolution.view {

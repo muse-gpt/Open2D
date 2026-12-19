@@ -510,12 +510,18 @@ pub struct ViewPiece {
 pub struct ParametricViewDef {
     /// Stable view id, e.g. `front` or `three-quarter`.
     pub id: String,
-    /// Parameter that selects the view.
+    /// Parameter that selects the view; empty when `frames` selects the view.
+    #[serde(default)]
     pub parameter: String,
     /// Inclusive lower bound.
+    #[serde(default)]
     pub min: f32,
     /// Exclusive upper bound, except the final view which includes the parameter maximum.
+    #[serde(default)]
     pub max: f32,
+    /// Optional local frame range `[start, end)` selecting this view instead of a parameter domain.
+    #[serde(default)]
+    pub frames: Option<[u32; 2]>,
     /// Pieces that must be deliverable in this view.
     #[serde(default)]
     pub required: Vec<ViewPiece>,

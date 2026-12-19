@@ -121,9 +121,10 @@ export interface ViewPiece {
 
 export interface ParametricViewDef {
     id: string;
-    parameter: string;
-    min: number;
-    max: number;
+    parameter?: string;
+    min?: number;
+    max?: number;
+    frames?: [number, number] | null;
     required?: ViewPiece[];
 }
 
