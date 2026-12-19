@@ -975,6 +975,12 @@ pub struct RuntimePackage {
     /// Wardrobe catalog.
     #[serde(default)]
     pub wardrobe: WardrobeCatalog,
+    /// Declared half-open action range `[start, end)` packed from the project.
+    #[serde(default)]
+    pub action_range: Option<[u32; 2]>,
+    /// Capabilities a host must provide to play this package.
+    #[serde(default)]
+    pub required_capabilities: Vec<String>,
 }
 
 /// Read-only stage view shared by editor projects and runtime packages.
@@ -1120,7 +1126,11 @@ impl Project {
 
     /// Publishes a self-contained runtime package without editor revision state.
     pub fn publish(&self) -> RuntimePackage {
-        RuntimePackage {
+        self.build_package(Some([0, self.duration_frames]))
+    }
+
+    pub(crate) fn build_package(&self, action_range: Option<[u32; 2]>) -> RuntimePackage {
+        let mut package = RuntimePackage {
             schema: PACKAGE_SCHEMA.to_owned(),
             name: self.name.clone(),
             width: self.width,
@@ -1132,7 +1142,11 @@ impl Project {
             components: self.components.clone(),
             assets: self.assets.clone(),
             wardrobe: self.wardrobe.clone(),
-        }
+            action_range,
+            required_capabilities: Vec::new(),
+        };
+        package.required_capabilities = crate::publish::derive_capabilities(&package);
+        package
     }
 
     /// Finds a component by id.
@@ -1153,13 +1167,7 @@ impl RuntimePackage {
     /// Parses and validates a published runtime package.
     pub fn open(json: &str) -> Result<Self, Open2dError> {
         let package: Self = serde_json::from_str(json).map_err(|error| Open2dError::invalid_scene(format!("runtime package json: {error}")))?;
-        if package.schema != PACKAGE_SCHEMA {
-            return Err(Open2dError::invalid_scene(format!(
-                "unsupported runtime package schema `{}`; expected `{PACKAGE_SCHEMA}`",
-                package.schema
-            )));
-        }
-        validate_stage(&package)?;
+        crate::runtime::validate_package(&package)?;
         Ok(package)
     }
 
@@ -1474,6 +1482,23 @@ pub fn validate_stage<S: Stage + ?Sized>(stage: &S) -> Result<(), Open2dError> {
                     "component `{}` declares slot `{}` more than once",
                     component.id,
                     def.slot.as_str()
+                )));
+            }
+        }
+        for (slot, item) in &component.default_outfit {
+            let Some(item_id) = item else {
+                continue;
+            };
+            // Editor projects may reference an item that is added later; publish
+            // and package validation report the dangling reference.
+            let Some(entry) = stage.wardrobe_item(item_id) else {
+                continue;
+            };
+            if entry.slot != *slot {
+                return Err(Open2dError::invalid_input(format!(
+                    "wardrobe item `{item_id}` occupies slot `{}`, not `{}`",
+                    entry.slot.as_str(),
+                    slot.as_str()
                 )));
             }
         }

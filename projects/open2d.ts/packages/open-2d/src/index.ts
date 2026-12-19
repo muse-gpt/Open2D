@@ -21,6 +21,9 @@ import type {
     ProjectCreateOptions,
     ProjectData,
     ProjectSummary,
+    PublishLoss,
+    PublishOptions,
+    PublishReport,
     RuntimeInfo,
     RuntimePackageData,
     RuntimeStateData,
@@ -134,6 +137,16 @@ export class Project {
     /** Publishes a self-contained runtime package without editor revision state. */
     publish(): RuntimePackageData {
         return call<{ package: RuntimePackageData }>({ cmd: 'project.publish', project: this.state }).package;
+    }
+
+    /** Validates the declared action range and publishes with explicit losses. */
+    validatePublish(options: PublishOptions): PublishReport {
+        return call<{ report: PublishReport }>({
+            cmd: 'project.validatePublish',
+            project: this.state,
+            startFrame: options.startFrame,
+            endFrame: options.endFrame,
+        }).report;
     }
 
     private edit<T extends Record<string, unknown>>(cmd: string, fields: T): this {
@@ -295,9 +308,67 @@ export class Runtime {
         return this.info().log;
     }
 
-    /** Evaluates one root frame purely. */
+    /** Whether this runtime instance has been destroyed. */
+    get destroyed(): boolean {
+        return this.currentState.destroyed === true;
+    }
+
+    /** Evaluates one root frame purely with this instance's runtime outfit and parameter state. */
     evaluate(frame: number): FrameTable {
-        return call<{ table: FrameTable }>({ cmd: 'runtime.evaluate', package: this.pkg, frame }).table;
+        return call<{ table: FrameTable }>({
+            cmd: 'runtime.evaluate',
+            package: this.pkg,
+            state: this.currentState,
+            frame,
+        }).table;
+    }
+
+    /** Switches one outfit slot at runtime without resetting cursor, events or log. */
+    equipOutfit(instance: string, slot: WardrobeSlot, item: string | null): this {
+        const result = call<{ state: RuntimeStateData }>({
+            cmd: 'runtime.equipOutfit',
+            package: this.pkg,
+            state: this.currentState,
+            instance,
+            slot,
+            item,
+        });
+        this.currentState = result.state;
+        return this;
+    }
+
+    /** Explicitly unequips one slot at runtime without resetting cursor, events or log. */
+    unequipOutfit(instance: string, slot: WardrobeSlot): this {
+        const result = call<{ state: RuntimeStateData }>({
+            cmd: 'runtime.unequipOutfit',
+            package: this.pkg,
+            state: this.currentState,
+            instance,
+            slot,
+        });
+        this.currentState = result.state;
+        return this;
+    }
+
+    /** Sets one parametric input at runtime without resetting cursor, events or log. */
+    setParameter(instance: string, name: string, value: number): this {
+        const result = call<{ state: RuntimeStateData }>({
+            cmd: 'runtime.setParameter',
+            package: this.pkg,
+            state: this.currentState,
+            instance,
+            name,
+            value,
+        });
+        this.currentState = result.state;
+        return this;
+    }
+
+    /** Destroys this runtime instance. Other instances and the shared package stay usable. */
+    destroy(): this {
+        const result = call<{ state: RuntimeStateData }>({ cmd: 'runtime.destroy', state: this.currentState });
+        this.currentState = result.state;
+        return this;
     }
 
     /** Scrubs one frame without moving the cursor or emitting events. */

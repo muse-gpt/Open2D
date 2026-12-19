@@ -97,6 +97,7 @@ pub mod eval;
 pub mod fixes;
 pub mod model;
 pub mod parametric;
+pub mod publish;
 pub mod render;
 pub mod runtime;
 pub mod session;
@@ -118,6 +119,9 @@ pub use model::{
     ParametricNodeCorrection, ParametricNodeKey, ParametricRotationNode, ParametricViewDef, Project, ProjectCreateOptions,
     Rect2, RuntimePackage, Stage, TimelineEvent, Transform, Tween, TweenKey, VectorShape, ViewPiece, WardrobeCatalog,
     WardrobeItem, WardrobeSlot, WardrobeSlotDef, WardrobeState,
+};
+pub use publish::{
+    PublishLoss, PublishOptions, PublishReport, SUPPORTED_CAPABILITIES, derive_capabilities,
 };
 pub use render::{render_frame, render_frame_with, render_png};
 pub use runtime::{ClickResult, EmittedEvent, RuntimeState};

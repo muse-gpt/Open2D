@@ -11,6 +11,7 @@ use crate::model::{
     BitmapAsset, ComponentDef, Element, FrameLabel, HitRegion, Layer, Mask, PACKAGE_SCHEMA, PROJECT_SCHEMA, Project,
     ProjectCreateOptions, RuntimePackage, TimelineEvent, Tween, WardrobeItem, WardrobeSlot, WardrobeSlotDef, validate_stage,
 };
+use crate::publish::PublishOptions;
 use crate::runtime::{RuntimeState, validate_package};
 use crate::session::{Session, instance_outfit};
 
@@ -98,7 +99,7 @@ fn parse_package_value(value: &Value) -> Result<RuntimePackage, Open2dError> {
     let package: RuntimePackage = serde_json::from_value(value.clone())
         .map_err(|error| Open2dError::invalid_scene(format!("runtime package json: {error}")))?;
     if package.schema != PACKAGE_SCHEMA {
-        return Err(Open2dError::invalid_scene(format!(
+        return Err(Open2dError::incompatible(format!(
             "unsupported runtime package schema `{}`; expected `{PACKAGE_SCHEMA}`",
             package.schema
         )));
@@ -212,6 +213,14 @@ pub fn execute(request_json: &str) -> Result<String, Open2dError> {
         "project.publish" => {
             let project = project_field(&request)?;
             json!({ "package": project.publish() })
+        }
+        "project.validatePublish" => {
+            let project = project_field(&request)?;
+            let options = PublishOptions {
+                start_frame: opt_u32(&request, "startFrame")?.unwrap_or(0),
+                end_frame: opt_u32(&request, "endFrame")?.unwrap_or(project.duration_frames),
+            };
+            json!({ "report": project.validate_publish(&options)? })
         }
         "project.evaluate" => {
             let project = project_field(&request)?;
@@ -427,7 +436,42 @@ pub fn execute(request_json: &str) -> Result<String, Open2dError> {
         "runtime.evaluate" => {
             let package = package_field(&request)?;
             let frame = req_u32(&request, "frame")?;
-            json!({ "table": evaluate(&package, frame)? })
+            let table = match request.get("state") {
+                None | Some(Value::Null) => evaluate(&package, frame)?,
+                Some(_) => state_field(&request)?.evaluate(&package, frame)?,
+            };
+            json!({ "table": table })
+        }
+        "runtime.equipOutfit" => {
+            let package = package_field(&request)?;
+            let mut state = state_field(&request)?;
+            let instance = req_str(&request, "instance")?;
+            let slot = WardrobeSlot::parse(req_str(&request, "slot")?)?;
+            let item = opt_str(&request, "item");
+            state.equip_outfit(&package, instance, slot, item)?;
+            json!({ "state": state })
+        }
+        "runtime.unequipOutfit" => {
+            let package = package_field(&request)?;
+            let mut state = state_field(&request)?;
+            let instance = req_str(&request, "instance")?;
+            let slot = WardrobeSlot::parse(req_str(&request, "slot")?)?;
+            state.unequip_outfit(&package, instance, slot)?;
+            json!({ "state": state })
+        }
+        "runtime.setParameter" => {
+            let package = package_field(&request)?;
+            let mut state = state_field(&request)?;
+            let instance = req_str(&request, "instance")?;
+            let name = req_str(&request, "name")?;
+            let value = req_f64(&request, "value")? as f32;
+            state.set_parameter(&package, instance, name, value)?;
+            json!({ "state": state })
+        }
+        "runtime.destroy" => {
+            let mut state = state_field(&request)?;
+            state.destroy()?;
+            json!({ "state": state })
         }
         "runtime.advance" => {
             let package = package_field(&request)?;
@@ -476,11 +520,17 @@ pub fn execute(request_json: &str) -> Result<String, Open2dError> {
         "runtime.info" => {
             let package = package_field(&request)?;
             let state = state_field(&request)?;
+            if state.destroyed {
+                return Err(Open2dError::destroyed("runtime instance has been destroyed"));
+            }
             json!({
                 "position": state.position(),
                 "frame": state.frame(&package),
                 "cycle": state.cycle(&package),
                 "log": state.log,
+                "outfits": state.outfits,
+                "parameters": state.parameters,
+                "destroyed": state.destroyed,
             })
         }
         "runtime.eventLog" => {

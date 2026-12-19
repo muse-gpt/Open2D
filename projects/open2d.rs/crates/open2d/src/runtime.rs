@@ -1,13 +1,16 @@
 //! Published runtime playback: side-effect-free sampling, forward events and clicks.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::Open2dError;
-use crate::eval::{FrameTable, HitResult, child_frame, evaluate, hit_test};
-use crate::model::{ComponentDef, Element, HitAction, RuntimePackage, Stage, TimelineEvent, validate_stage};
+use crate::eval::{EvalOverrides, FrameTable, HitResult, child_frame, hit_test_with};
+use crate::model::{
+    ComponentDef, Element, HitAction, RuntimePackage, Stage, TimelineEvent, WardrobeSlot, validate_stage,
+};
+use crate::wardrobe::validate_assignment;
 
 const EVENT_EPSILON: f64 = 1e-9;
 
@@ -47,11 +50,27 @@ pub struct RuntimeState {
     /// Ordered external event log since runtime creation.
     #[serde(default)]
     pub log: Vec<EmittedEvent>,
+    /// Runtime outfit assignments per instance path, layered over authored assignments.
+    #[serde(default)]
+    pub outfits: BTreeMap<String, BTreeMap<WardrobeSlot, Option<String>>>,
+    /// Runtime parameter values per instance path.
+    #[serde(default)]
+    pub parameters: BTreeMap<String, BTreeMap<String, f32>>,
+    /// Whether this instance has been destroyed.
+    #[serde(default)]
+    pub destroyed: bool,
 }
 
 impl Default for RuntimeState {
     fn default() -> Self {
-        Self { cursor: 0.0, emitted: BTreeSet::new(), log: Vec::new() }
+        Self {
+            cursor: 0.0,
+            emitted: BTreeSet::new(),
+            log: Vec::new(),
+            outfits: BTreeMap::new(),
+            parameters: BTreeMap::new(),
+            destroyed: false,
+        }
     }
 }
 
@@ -86,6 +105,135 @@ impl RuntimeState {
     /// Global cursor in root frames.
     pub fn position(&self) -> f64 {
         self.cursor
+    }
+
+    /// Whether this instance has been destroyed.
+    pub fn is_destroyed(&self) -> bool {
+        self.destroyed
+    }
+
+    fn ensure_alive(&self) -> Result<(), Open2dError> {
+        if self.destroyed {
+            Err(Open2dError::destroyed("runtime instance has been destroyed"))
+        }
+        else {
+            Ok(())
+        }
+    }
+
+    /// Destroys this runtime instance. Shared packages and other instances stay valid.
+    pub fn destroy(&mut self) -> Result<(), Open2dError> {
+        self.destroyed = true;
+        Ok(())
+    }
+
+    fn overrides(&self) -> EvalOverrides {
+        EvalOverrides {
+            parameters: BTreeMap::new(),
+            instance_parameters: self.parameters.clone(),
+            outfits: self.outfits.clone(),
+        }
+    }
+
+    fn instance_component(&self, package: &RuntimePackage, instance: &str) -> Result<String, Open2dError> {
+        validate_package(package)?;
+        if instance == package.stage_root() {
+            return Ok(package.stage_root().to_owned());
+        }
+        let segments: Vec<&str> = instance.split('/').filter(|segment| !segment.is_empty()).collect();
+        if segments.len() < 2 || segments[0] != package.stage_root() {
+            return Err(Open2dError::not_found(format!(
+                "instance path `{instance}` must start with `{}/` and name an instance",
+                package.stage_root()
+            )));
+        }
+        let mut current = package.stage_root().to_owned();
+        for (index, segment) in segments.iter().enumerate().skip(1) {
+            let component = package
+                .component(&current)
+                .ok_or_else(|| Open2dError::not_found(format!("component `{current}` does not exist")))?;
+            let element = component
+                .elements
+                .iter()
+                .find(|element| element.id() == *segment)
+                .ok_or_else(|| Open2dError::not_found(format!("instance `{segment}` does not exist in `{current}`")))?;
+            let Element::Instance { component: next, .. } = element else {
+                return Err(Open2dError::invalid_input(format!(
+                    "element `{segment}` in `{current}` is not an instance"
+                )));
+            };
+            if index + 1 == segments.len() {
+                return Ok(next.clone());
+            }
+            current = next.clone();
+        }
+        Err(Open2dError::not_found(format!("instance path `{instance}` does not name an instance")))
+    }
+
+    /// Switches one outfit slot on a runtime instance without resetting cursor, events or logs.
+    pub fn equip_outfit(
+        &mut self,
+        package: &RuntimePackage,
+        instance: &str,
+        slot: WardrobeSlot,
+        item: Option<&str>,
+    ) -> Result<(), Open2dError> {
+        self.ensure_alive()?;
+        let component_id = self.instance_component(package, instance)?;
+        let component = package
+            .component(&component_id)
+            .ok_or_else(|| Open2dError::not_found(format!("component `{component_id}` does not exist")))?;
+        if !component.wardrobe_slots.iter().any(|def| def.slot == slot) {
+            return Err(Open2dError::invalid_input(format!(
+                "component `{component_id}` does not declare wardrobe slot `{}`",
+                slot.as_str()
+            )));
+        }
+        validate_assignment(slot, item, &package.wardrobe.items)?;
+        self.outfits
+            .entry(instance.to_owned())
+            .or_default()
+            .insert(slot, item.map(str::to_owned));
+        Ok(())
+    }
+
+    /// Sets one runtime parameter on an instance without resetting cursor, events or logs.
+    pub fn set_parameter(
+        &mut self,
+        package: &RuntimePackage,
+        instance: &str,
+        name: &str,
+        value: f32,
+    ) -> Result<(), Open2dError> {
+        self.ensure_alive()?;
+        let component_id = self.instance_component(package, instance)?;
+        let component = package
+            .component(&component_id)
+            .ok_or_else(|| Open2dError::not_found(format!("component `{component_id}` does not exist")))?;
+        let declared = component
+            .parametric
+            .as_ref()
+            .and_then(|parametric| parametric.parameters.iter().find(|parameter| parameter.id == name));
+        if declared.is_none() {
+            return Err(Open2dError::invalid_input(format!(
+                "component `{component_id}` has no parameter `{name}`"
+            )));
+        }
+        if !value.is_finite() {
+            return Err(Open2dError::invalid_input(format!("parameter `{name}` value must be finite")));
+        }
+        self.parameters.entry(instance.to_owned()).or_default().insert(name.to_owned(), value);
+        Ok(())
+    }
+
+    /// Clears one runtime outfit slot override on an instance.
+    pub fn unequip_outfit(
+        &mut self,
+        package: &RuntimePackage,
+        instance: &str,
+        slot: WardrobeSlot,
+    ) -> Result<(), Open2dError> {
+        self.equip_outfit(package, instance, slot, None)
     }
 
     /// Root-local frame at one cursor position.
@@ -124,20 +272,23 @@ impl RuntimeState {
 
     /// Evaluates one root frame purely, without touching cursor or log.
     pub fn evaluate(&self, package: &RuntimePackage, frame: u32) -> Result<FrameTable, Open2dError> {
-        evaluate(package, frame)
+        self.ensure_alive()?;
+        crate::eval::evaluate_with(package, frame, &self.overrides())
     }
 
     /// Evaluates one frame purely; a companion for scrubbing.
     pub fn scrub(&self, package: &RuntimePackage, frame: f64) -> Result<FrameTable, Open2dError> {
+        self.ensure_alive()?;
         if !frame.is_finite() {
             return Err(Open2dError::invalid_input("scrub frame must be finite"));
         }
         let local = frame.max(0.0).floor() as u32;
-        evaluate(package, local)
+        crate::eval::evaluate_with(package, local, &self.overrides())
     }
 
     /// Moves the cursor without emitting any external event.
     pub fn seek(&mut self, package: &RuntimePackage, frame: f64) -> Result<FrameTable, Open2dError> {
+        self.ensure_alive()?;
         validate_package(package)?;
         if !frame.is_finite() {
             return Err(Open2dError::invalid_input("seek frame must be finite"));
@@ -146,7 +297,7 @@ impl RuntimeState {
         let clamped = if package.loops { frame.max(0.0) } else { frame.clamp(0.0, duration) };
         self.cursor = clamped;
         self.emitted.clear();
-        evaluate(package, self.frame(package))
+        crate::eval::evaluate_with(package, self.frame(package), &self.overrides())
     }
 
     /// Advances forward and returns events whose occurrences lie in `(last, now]`.
@@ -155,6 +306,7 @@ impl RuntimeState {
     /// de-duplicated by `(event id, cycle)` identity so a loop seam never
     /// repeats the same occurrence across step boundaries.
     pub fn advance(&mut self, package: &RuntimePackage, to: f64) -> Result<Vec<EmittedEvent>, Open2dError> {
+        self.ensure_alive()?;
         validate_package(package)?;
         if !to.is_finite() {
             return Err(Open2dError::invalid_input("advance target must be finite"));
@@ -261,11 +413,13 @@ impl RuntimeState {
 
     /// Hit tests one stage point at the current cursor frame.
     pub fn hit_test(&self, package: &RuntimePackage, x: f32, y: f32) -> Result<Option<HitResult>, Open2dError> {
-        hit_test(package, self.frame(package), x, y)
+        self.ensure_alive()?;
+        hit_test_with(package, self.frame(package), &self.overrides(), x, y)
     }
 
     /// Clicks one stage point; a jump hit region moves the cursor without emitting events.
     pub fn click(&mut self, package: &RuntimePackage, x: f32, y: f32) -> Result<ClickResult, Open2dError> {
+        self.ensure_alive()?;
         validate_package(package)?;
         let hit = self.hit_test(package, x, y)?;
         let mut jumped = false;
@@ -335,14 +489,51 @@ fn collect_nested_events(
     }
 }
 
-/// Validates a runtime package against the same stage invariants as a project.
+/// Validates a runtime package against the same stage invariants as a project,
+/// plus package version, action range and required capability checks.
 pub fn validate_package(package: &RuntimePackage) -> Result<(), Open2dError> {
     if package.schema != crate::model::PACKAGE_SCHEMA {
-        return Err(Open2dError::invalid_scene(format!(
+        return Err(Open2dError::incompatible(format!(
             "unsupported runtime package schema `{}`; expected `{}`",
             package.schema,
             crate::model::PACKAGE_SCHEMA
         )));
     }
-    validate_stage(package)
+    if let Some([start, end]) = package.action_range
+        && (start >= end || end > package.duration_frames)
+    {
+        return Err(Open2dError::incompatible(format!(
+            "runtime package action range [{start}, {end}) is invalid for duration {}",
+            package.duration_frames
+        )));
+    }
+    for capability in &package.required_capabilities {
+        if !crate::publish::SUPPORTED_CAPABILITIES.contains(&capability.as_str()) {
+            return Err(Open2dError::incompatible(format!(
+                "runtime package requires unsupported capability `{capability}`"
+            )));
+        }
+    }
+    validate_stage(package)?;
+    for component in &package.components {
+        for (slot, item) in &component.default_outfit {
+            let Some(item_id) = item else {
+                continue;
+            };
+            let Some(entry) = package.wardrobe_item(item_id) else {
+                return Err(Open2dError::missing_dependency(format!(
+                    "component `{}` default outfit references missing wardrobe item `{item_id}`",
+                    component.id
+                )));
+            };
+            if entry.slot != *slot {
+                return Err(Open2dError::invalid_input(format!(
+                    "wardrobe item `{item_id}` occupies slot `{}`, not `{}`",
+                    entry.slot.as_str(),
+                    slot.as_str()
+                )));
+            }
+        }
+    }
+    Ok(())
 }

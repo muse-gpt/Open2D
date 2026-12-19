@@ -389,6 +389,31 @@ export interface RuntimePackageData {
     components: ComponentDef[];
     assets: BitmapAsset[];
     wardrobe: WardrobeCatalog;
+    actionRange?: [number, number] | null;
+    requiredCapabilities?: string[];
+}
+
+export interface PublishOptions {
+    startFrame: number;
+    endFrame: number;
+}
+
+export interface PublishLoss {
+    kind: string;
+    message: string;
+    frames?: [number, number] | null;
+    ranges: [number, number][];
+    instance?: string | null;
+    item?: string | null;
+    fix?: string | null;
+}
+
+export interface PublishReport {
+    package: RuntimePackageData;
+    actionRange: [number, number];
+    framesChecked: number;
+    losses: PublishLoss[];
+    requiredCapabilities: string[];
 }
 
 export interface ProjectCreateOptions {
@@ -572,6 +597,9 @@ export interface RuntimeStateData {
     cursor: number;
     emitted: [string, number][];
     log: EmittedEvent[];
+    outfits?: Record<string, Partial<Record<WardrobeSlot, string | null>>>;
+    parameters?: Record<string, Record<string, number>>;
+    destroyed?: boolean;
 }
 
 export interface ClickResult {
@@ -587,6 +615,9 @@ export interface RuntimeInfo {
     frame: number;
     cycle: number;
     log: EmittedEvent[];
+    outfits?: Record<string, Partial<Record<WardrobeSlot, string | null>>>;
+    parameters?: Record<string, Record<string, number>>;
+    destroyed?: boolean;
 }
 
 export interface OutfitView {
