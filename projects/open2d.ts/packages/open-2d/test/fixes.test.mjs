@@ -4,7 +4,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { Project } from '../dist/index.js';
+import { Project, Runtime } from '../dist/index.js';
 
 const YELLOW = [255, 255, 0, 255];
 const rect = (id, width, height, fill) => ({
@@ -75,6 +75,15 @@ test('pending hand-fix reports valid/pending ranges and never sticks to a swappe
 
     const runtime = project.publish();
     assert.equal(runtime.schema, 'open-2d.runtime/v0');
+
+    const plainPng = project.renderPng(2);
+    const widePng = project.renderPng(2, wideOverride);
+    assert.notDeepEqual(plainPng, widePng, 'override changes PNG bytes');
+    const player = Runtime.fromProject(project);
+    player.equipOutfit('stage/inst-a', 'top', 'coat.wide');
+    assert.deepEqual(player.renderPng(2), widePng, 'runtime render carries its own outfit state');
+    player.destroy();
+    assert.throws(() => player.renderPng(2), /destroyed/);
 });
 
 test('original-only, rebind, redraw and cancel resolve their own draw and pending state', () => {

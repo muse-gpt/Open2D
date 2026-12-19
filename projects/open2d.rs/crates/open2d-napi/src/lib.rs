@@ -50,10 +50,10 @@ enum RenderStage {
 }
 
 impl RenderStage {
-    fn render_png(&self, frame: u32) -> std::result::Result<Vec<u8>, Open2dError> {
+    fn render_png_with(&self, frame: u32, overrides: &open2d::EvalOverrides) -> std::result::Result<Vec<u8>, Open2dError> {
         match self {
-            Self::Project(project) => open2d::render_png(project.as_ref(), frame),
-            Self::Package(package) => open2d::render_png(package.as_ref(), frame),
+            Self::Project(project) => open2d::render_png_with(project.as_ref(), frame, overrides),
+            Self::Package(package) => open2d::render_png_with(package.as_ref(), frame, overrides),
         }
     }
 
@@ -147,7 +147,11 @@ fn render_png(request: String) -> Result<String> {
         .and_then(Value::as_u64)
         .ok_or_else(|| Error::invalid_input("render request needs integer `frame`"))?;
     let frame = u32::try_from(frame).map_err(|_| Error::invalid_input("frame is outside the u32 range"))?;
-    let png = stage.render_png(frame).map_err(map_error)?;
+    let overrides: open2d::EvalOverrides = match parsed.get("overrides") {
+        Some(value) => serde_json::from_value(value.clone()).map_err(|error| Error::invalid_input(format!("overrides: {error}")))?,
+        None => open2d::EvalOverrides::default(),
+    };
+    let png = stage.render_png_with(frame, &overrides).map_err(map_error)?;
     let (width, height) = stage.size();
     let answer = json!({ "width": width, "height": height, "pngBase64": encode_base64(&png) });
     Ok(answer.to_string())

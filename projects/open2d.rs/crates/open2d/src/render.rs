@@ -177,7 +177,16 @@ pub fn render_frame_with<S: Stage + ?Sized>(
 
 /// Renders one root frame and encodes it as PNG bytes through the shared codec.
 pub fn render_png<S: Stage + ?Sized>(stage: &S, frame: u32) -> Result<Vec<u8>, Open2dError> {
-    let rendered = render_frame(stage, frame)?;
+    render_png_with(stage, frame, &EvalOverrides::default())
+}
+
+/// Renders one root frame with caller-supplied overrides and encodes it as PNG bytes.
+pub fn render_png_with<S: Stage + ?Sized>(
+    stage: &S,
+    frame: u32,
+    overrides: &EvalOverrides,
+) -> Result<Vec<u8>, Open2dError> {
+    let rendered = render_frame_with(stage, frame, overrides)?;
     media_codec::encode_png(rendered.width, rendered.height, &rendered.pixels)
         .map_err(|error| Open2dError::internal(format!("png encode: {error}")))
 }

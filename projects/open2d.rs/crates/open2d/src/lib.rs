@@ -124,7 +124,7 @@ pub use model::{
 pub use publish::{
     PublishLoss, PublishOptions, PublishReport, SUPPORTED_CAPABILITIES, derive_capabilities,
 };
-pub use render::{render_frame, render_frame_with, render_png};
+pub use render::{render_frame, render_frame_with, render_png, render_png_with};
 pub use runtime::{ClickResult, EmittedEvent, RuntimeState};
 pub use session::{OutfitView, Session, WardrobeTransaction};
 pub use skeleton::{

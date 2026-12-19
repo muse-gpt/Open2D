@@ -231,3 +231,21 @@ fn fix_reports_list_valid_invalid_and_pending_ranges_per_strategy() {
     assert!(cancel.pending_ranges.is_empty());
     assert!(!cancel.pending);
 }
+
+#[test]
+fn png_rendering_honors_caller_overrides() {
+    use media_image::{DecodeLimits, decode_png};
+
+    let project = project(FixDisposition::Pending);
+    let default = EvalOverrides::default();
+    let wide = overrides_with_top("coat.wide");
+    let plain = open2d::render_png_with(&project, 2, &default).expect("short png");
+    let swapped = open2d::render_png_with(&project, 2, &wide).expect("wide png");
+    assert_ne!(plain, swapped, "outfit override changes rendered PNG bytes");
+    let decoded = decode_png(&swapped, DecodeLimits::unbounded()).expect("decode wide").bitmap;
+    let offset = ((30u32 * decoded.width + 36) * 4) as usize;
+    assert_eq!(&decoded.rgba[offset..offset + 4], &[90, 90, 180, 255], "wide coat fills (36, 30)");
+    let small = decode_png(&plain, DecodeLimits::unbounded()).expect("decode short").bitmap;
+    let offset = ((30u32 * small.width + 36) * 4) as usize;
+    assert_eq!(&small.rgba[offset..offset + 4], &[0, 0, 0, 0], "short coat does not reach (36, 30)");
+}

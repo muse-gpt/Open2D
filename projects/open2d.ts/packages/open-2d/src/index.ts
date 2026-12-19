@@ -245,9 +245,11 @@ export class Project {
         }).hit;
     }
 
-    /** Renders one root frame to PNG bytes through the native engine. */
-    renderPng(frame: number): Uint8Array {
-        return decodeRender(native.renderPng(JSON.stringify({ project: this.state, frame })));
+    /** Renders one root frame to PNG bytes, optionally with parameter or outfit overrides. */
+    renderPng(frame: number, overrides?: EvalOverrides): Uint8Array {
+        return decodeRender(
+            native.renderPng(JSON.stringify({ project: this.state, frame, ...(overrides === undefined ? {} : { overrides }) })),
+        );
     }
 }
 
@@ -418,9 +420,16 @@ export class Runtime {
         return result.result;
     }
 
-    /** Renders one frame of the package to PNG bytes. */
+    /** Renders one frame of the package with this instance's runtime outfit and parameter state. */
     renderPng(frame: number = this.frame): Uint8Array {
-        return decodeRender(native.renderPng(JSON.stringify({ package: this.pkg, frame })));
+        if (this.currentState.destroyed === true) {
+            throw new Error('destroyed: runtime instance has been destroyed');
+        }
+        const overrides = {
+            outfits: this.currentState.outfits ?? {},
+            instanceParameters: this.currentState.parameters ?? {},
+        };
+        return decodeRender(native.renderPng(JSON.stringify({ package: this.pkg, frame, overrides })));
     }
 }
 
