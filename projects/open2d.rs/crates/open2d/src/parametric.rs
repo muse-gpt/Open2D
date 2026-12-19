@@ -562,7 +562,7 @@ fn sample_track(track: &ParameterTrack, frame: u32) -> f32 {
     }
     for pair in track.keys.windows(2) {
         let (a, b) = (&pair[0], &pair[1]);
-        if frame >= a.frame && frame <= b.frame {
+        if frame >= a.frame && frame < b.frame {
             return match track.interpolation {
                 TrackInterpolation::Step => a.value,
                 TrackInterpolation::Linear => {

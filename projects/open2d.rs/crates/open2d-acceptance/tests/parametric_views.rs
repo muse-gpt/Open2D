@@ -150,6 +150,12 @@ fn parameter_tracks_animate_below_explicit_runtime_inputs() {
     let mut project = project(views, true);
     {
         let parametric = project.component_mut("head").unwrap().parametric.as_mut().unwrap();
+        parametric.parameters.push(ParameterDef {
+            id: "pitch".to_owned(),
+            min: -1.0,
+            max: 1.0,
+            neutral: 0.0,
+        });
         parametric.tracks.push(open2d::ParameterTrack {
             parameter: "yaw".to_owned(),
             interpolation: open2d::TrackInterpolation::Linear,
@@ -158,12 +164,26 @@ fn parameter_tracks_animate_below_explicit_runtime_inputs() {
                 open2d::ParameterTrackKey { frame: 4, value: 1.0 },
             ],
         });
+        parametric.tracks.push(open2d::ParameterTrack {
+            parameter: "pitch".to_owned(),
+            interpolation: open2d::TrackInterpolation::Step,
+            keys: vec![
+                open2d::ParameterTrackKey { frame: 0, value: 0.0 },
+                open2d::ParameterTrackKey { frame: 2, value: 1.0 },
+                open2d::ParameterTrackKey { frame: 4, value: 0.5 },
+            ],
+        });
     }
     validate_stage(&project).expect("valid track");
     let frame2 = open2d::evaluate(&project, 2).expect("frame 2");
     assert!((frame2.parameters["stage/head-1"]["yaw"] - 0.5).abs() < 1e-5, "linear track at frame 2");
+    let frame1 = open2d::evaluate(&project, 1).expect("frame 1");
+    assert!(frame1.parameters["stage/head-1"]["pitch"].abs() < 1e-5, "step holds previous key before boundary");
+    let frame2 = open2d::evaluate(&project, 2).expect("frame 2");
+    assert!((frame2.parameters["stage/head-1"]["pitch"] - 1.0).abs() < 1e-5, "step reaches new key exactly at its frame");
     let frame5 = open2d::evaluate(&project, 5).expect("frame 5");
     assert!((frame5.parameters["stage/head-1"]["yaw"] - 1.0).abs() < 1e-5, "holds last key");
+    assert!((frame5.parameters["stage/head-1"]["pitch"] - 0.5).abs() < 1e-5, "step holds last key");
     let mut overrides = open2d::EvalOverrides::default();
     overrides.instance_parameters.insert("stage/head-1".to_owned(), BTreeMap::from([("yaw".to_owned(), -0.25)]));
     let driven = open2d::evaluate_with(&project, 2, &overrides).expect("override wins");
