@@ -970,6 +970,25 @@ fn collect_component<S: Stage + ?Sized>(
 
     let _ = parameter_inputs;
 
+    if !component.hand_fixes.is_empty() {
+        let merged = merge_outfit_state(outfit_state, ctx.overrides.outfits.get(path_prefix));
+        let resolved = resolve_outfit_at(component, merged.as_ref(), local_frame);
+        for fix in &component.hand_fixes {
+            if local_frame < fix.start || local_frame >= fix.end {
+                continue;
+            }
+            let equipped = resolved.slots.values().any(|value| value.as_deref() == Some(fix.item.as_str()));
+            ctx.fixes.push(ResolvedFix {
+                id: fix.id.clone(),
+                instance: path_prefix.to_owned(),
+                item: fix.item.clone(),
+                valid: equipped,
+                frame: local_frame,
+                reason: if equipped { None } else { Some(format!("item `{}` is not equipped", fix.item)) },
+            });
+        }
+    }
+
     let draw_nodes: Vec<DrawNode> = nodes
         .iter()
         .map(|node| DrawNode { key: node.key.clone(), base_order: node.base_order, seq: node.seq })

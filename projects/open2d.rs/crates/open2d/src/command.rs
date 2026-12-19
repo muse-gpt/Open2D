@@ -533,6 +533,39 @@ pub fn execute(request_json: &str) -> Result<String, Open2dError> {
             let outfit = session.unequip(slot)?;
             json!({ "session": session, "outfit": outfit })
         }
+        "session.equipAt" => {
+            let mut session = session_field(&request)?;
+            let slot = WardrobeSlot::parse(req_str(&request, "slot")?)?;
+            let item = req_str(&request, "item")?;
+            let frame = req_u32(&request, "frame")?;
+            let end = opt_u32(&request, "end")?;
+            let outfit = session.equip_at(frame, end, slot, item)?;
+            json!({ "session": session, "outfit": outfit })
+        }
+        "session.unequipAt" => {
+            let mut session = session_field(&request)?;
+            let slot = WardrobeSlot::parse(req_str(&request, "slot")?)?;
+            let frame = req_u32(&request, "frame")?;
+            let end = opt_u32(&request, "end")?;
+            let outfit = session.unequip_at(frame, end, slot)?;
+            json!({ "session": session, "outfit": outfit })
+        }
+        "session.undo" => {
+            let mut session = session_field(&request)?;
+            session.undo()?;
+            json!({ "session": session })
+        }
+        "session.redo" => {
+            let mut session = session_field(&request)?;
+            session.redo()?;
+            json!({ "session": session })
+        }
+        "session.handFixReport" => {
+            let session = session_field(&request)?;
+            let instance = req_str(&request, "instance")?;
+            let fix = req_str(&request, "fix")?;
+            json!({ "report": session.hand_fix_report(instance, fix)? })
+        }
         "session.cancelWardrobe" => {
             let mut session = session_field(&request)?;
             let outfit = session.cancel_wardrobe()?;
@@ -554,6 +587,8 @@ pub fn execute(request_json: &str) -> Result<String, Open2dError> {
                 "selection": session.selection,
                 "revision": session.project.revision,
                 "pending": session.pending.is_some(),
+                "canUndo": session.can_undo(),
+                "canRedo": session.can_redo(),
             })
         }
         "session.project" => {

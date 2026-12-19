@@ -246,6 +246,7 @@ fn head_component(id: &str, fps: u32, duration: u32, missing_three_quarter: bool
                 },
             ],
         }),
+        hand_fixes: Vec::new(),
     }
 }
 
@@ -481,6 +482,7 @@ fn attachment_project(attachment: InstanceAttachment) -> Project {
             layers: Vec::new(),
             corrections: Vec::new(),
         }),
+        hand_fixes: Vec::new(),
     };
     let body = ComponentDef {
         id: "body".to_owned(),
@@ -522,6 +524,7 @@ fn attachment_project(attachment: InstanceAttachment) -> Project {
         draw_slots: Vec::new(),
         draw_order: Vec::new(),
         parametric: None,
+        hand_fixes: Vec::new(),
     };
     project.components.push(head);
     project.components.push(body);

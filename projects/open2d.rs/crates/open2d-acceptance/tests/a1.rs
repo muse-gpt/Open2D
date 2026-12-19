@@ -51,6 +51,7 @@ fn component(id: &str, fps: u32, duration_frames: u32, loops: bool) -> Component
         draw_slots: Vec::new(),
         draw_order: Vec::new(),
         parametric: None,
+        hand_fixes: Vec::new(),
     }
 }
 

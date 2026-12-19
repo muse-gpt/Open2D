@@ -340,6 +340,39 @@ impl WardrobeState {
     }
 }
 
+/// Hand-drawn fix stroke bound to one wardrobe item and frame range `[start, end)`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HandFix {
+    /// Stable fix id.
+    pub id: String,
+    /// Display name.
+    #[serde(default)]
+    pub name: String,
+    /// Wardrobe item the stroke is bound to.
+    pub item: String,
+    /// Optional garment piece slot within the item.
+    #[serde(default)]
+    pub piece: Option<String>,
+    /// Inclusive start frame.
+    pub start: u32,
+    /// Exclusive end frame.
+    pub end: u32,
+    /// Stroke points in piece-local coordinates.
+    #[serde(default)]
+    pub points: Vec<[f32; 2]>,
+    /// Stroke color.
+    #[serde(default = "default_fix_color")]
+    pub color: [u8; 4],
+    /// Stroke width in pixels.
+    #[serde(default = "default_one")]
+    pub width: f32,
+}
+
+fn default_fix_color() -> [u8; 4] {
+    [0, 0, 0, 255]
+}
+
 /// Role component slot declaration: draw order and rigid attachment transform.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -839,6 +872,9 @@ pub struct ComponentDef {
     /// Optional boneless parametric rig.
     #[serde(default)]
     pub parametric: Option<ParametricDef>,
+    /// Hand-fix strokes bound to wardrobe items over frame intervals.
+    #[serde(default)]
+    pub hand_fixes: Vec<HandFix>,
 }
 
 impl ComponentDef {
@@ -1044,6 +1080,7 @@ impl Project {
             draw_slots: Vec::new(),
             draw_order: Vec::new(),
             parametric: None,
+            hand_fixes: Vec::new(),
         };
         let project = Self {
             schema: PROJECT_SCHEMA.to_owned(),
@@ -1306,6 +1343,53 @@ pub fn validate_stage<S: Stage + ?Sized>(stage: &S) -> Result<(), Open2dError> {
             validate_parametric(component, parametric).map_err(|error| {
                 Open2dError::invalid_scene(format!("component `{}` parametric: {}", component.id, error.message()))
             })?;
+        }
+        let mut fix_ids = BTreeSet::new();
+        for fix in &component.hand_fixes {
+            if fix.id.is_empty() {
+                return Err(Open2dError::invalid_scene(format!(
+                    "component `{}` has a hand fix with an empty id",
+                    component.id
+                )));
+            }
+            if !fix_ids.insert(fix.id.as_str()) {
+                return Err(Open2dError::invalid_scene(format!(
+                    "component `{}` has duplicate hand fix id `{}`",
+                    component.id, fix.id
+                )));
+            }
+            let Some(item) = stage.wardrobe_item(&fix.item) else {
+                return Err(Open2dError::missing_dependency(format!(
+                    "hand fix `{}` in `{}` references missing wardrobe item `{}`",
+                    fix.id, component.id, fix.item
+                )));
+            };
+            if !component.wardrobe_slots.iter().any(|def| def.slot == item.slot) {
+                return Err(Open2dError::invalid_scene(format!(
+                    "hand fix `{}` in `{}` targets item `{}` whose slot `{}` is not declared",
+                    fix.id, component.id, fix.item, item.slot.as_str()
+                )));
+            }
+            if fix.start >= fix.end || fix.end > component.duration_frames {
+                return Err(Open2dError::invalid_scene(format!(
+                    "hand fix `{}` in `{}` has invalid frame range [{}, {}) for duration {}",
+                    fix.id, component.id, fix.start, fix.end, component.duration_frames
+                )));
+            }
+            if !fix.width.is_finite() || fix.width <= 0.0 {
+                return Err(Open2dError::invalid_scene(format!(
+                    "hand fix `{}` in `{}` width must be positive and finite",
+                    fix.id, component.id
+                )));
+            }
+            for point in &fix.points {
+                if !point[0].is_finite() || !point[1].is_finite() {
+                    return Err(Open2dError::invalid_scene(format!(
+                        "hand fix `{}` in `{}` points must be finite",
+                        fix.id, component.id
+                    )));
+                }
+            }
         }
         let mut layer_ids = BTreeSet::new();
         for layer in &component.layers {

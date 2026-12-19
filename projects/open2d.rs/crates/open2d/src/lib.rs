@@ -94,6 +94,7 @@ impl From<serde_json::Error> for Open2dError {
 pub mod command;
 pub mod draworder;
 pub mod eval;
+pub mod fixes;
 pub mod model;
 pub mod parametric;
 pub mod render;
@@ -108,9 +109,11 @@ pub use eval::{
     DrawLayer, EvalOverrides, FrameDiagnostic, FrameEvent, FrameTable, HitResult, ResolvedAttachPoint, ResolvedFix,
     ResolvedLocalBone, ResolvedNode, ResolvedPose, evaluate, evaluate_with, hit_test, hit_test_with,
 };
+pub use fixes::{FixReport, hand_fix_report};
 pub use model::{
-    BitmapAsset, ComponentDef, DrawOrderConstraint as ComponentDrawOrderConstraint, Element, FrameLabel, HitAction, HitRegion,
-    InstanceAttachment, InstanceOverride, Layer, LayerBinding, Mask, OutfitKey, PACKAGE_SCHEMA, PROJECT_SCHEMA, ParameterDef,
+    BitmapAsset, ComponentDef, DrawOrderConstraint as ComponentDrawOrderConstraint, Element, FrameLabel, HandFix, HitAction,
+    HitRegion, InstanceAttachment, InstanceOverride, Layer, LayerBinding, Mask, OutfitKey, PACKAGE_SCHEMA, PROJECT_SCHEMA,
+    ParameterDef,
     ParametricCorrection, ParametricDef, ParametricElementKey, ParametricGridDef, ParametricGridKey, ParametricLayerDef,
     ParametricNodeCorrection, ParametricNodeKey, ParametricRotationNode, ParametricViewDef, Project, ProjectCreateOptions,
     Rect2, RuntimePackage, Stage, TimelineEvent, Transform, Tween, TweenKey, VectorShape, ViewPiece, WardrobeCatalog,

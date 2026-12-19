@@ -538,6 +538,7 @@ fn performer_project() -> Project {
             DrawOrderConstraint { id: "leaf-after-torso".to_owned(), before: "torso".to_owned(), after: "foreground-leaf".to_owned(), start: 0, end: duration },
         ],
         parametric: None,
+        hand_fixes: Vec::new(),
     };
     project.components.push(role);
     let stage = project.component_mut("stage").expect("stage");

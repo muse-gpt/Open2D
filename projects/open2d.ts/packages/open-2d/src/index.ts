@@ -10,6 +10,7 @@ import type {
     Element,
     EmittedEvent,
     EvalOverrides,
+    FixReport,
     FrameLabel,
     FrameTable,
     HitRegion,
@@ -469,6 +470,67 @@ export class Session {
         });
         this.state = result.session;
         return result.outfit;
+    }
+
+    /** Sets one slot from a discrete start frame on the pending draft. */
+    equipAt(frame: number, slot: WardrobeSlot, item: string, end?: number | null): OutfitView {
+        const result = call<{ session: SessionData; outfit: OutfitView }>({
+            cmd: 'session.equipAt',
+            session: this.state,
+            frame,
+            slot,
+            item,
+            end: end ?? null,
+        });
+        this.state = result.session;
+        return result.outfit;
+    }
+
+    /** Explicitly unequips one slot from a discrete start frame on the pending draft. */
+    unequipAt(frame: number, slot: WardrobeSlot, end?: number | null): OutfitView {
+        const result = call<{ session: SessionData; outfit: OutfitView }>({
+            cmd: 'session.unequipAt',
+            session: this.state,
+            frame,
+            slot,
+            end: end ?? null,
+        });
+        this.state = result.session;
+        return result.outfit;
+    }
+
+    /** Whether an undo snapshot is available. */
+    get canUndo(): boolean {
+        return (this.state.undo?.length ?? 0) > 0;
+    }
+
+    /** Whether a redo snapshot is available. */
+    get canRedo(): boolean {
+        return (this.state.redo?.length ?? 0) > 0;
+    }
+
+    /** Restores the project before the last committed transaction. */
+    undo(): this {
+        const result = call<{ session: SessionData }>({ cmd: 'session.undo', session: this.state });
+        this.state = result.session;
+        return this;
+    }
+
+    /** Re-applies the last undone transaction. */
+    redo(): this {
+        const result = call<{ session: SessionData }>({ cmd: 'session.redo', session: this.state });
+        this.state = result.session;
+        return this;
+    }
+
+    /** Reports valid and invalid frame ranges of one hand-fix stroke on an instance. */
+    handFixReport(instance: string, fix: string): FixReport {
+        return call<{ report: FixReport }>({
+            cmd: 'session.handFixReport',
+            session: this.state,
+            instance,
+            fix,
+        }).report;
     }
 
     /** Cancels the pending transaction and restores the previous outfit. */

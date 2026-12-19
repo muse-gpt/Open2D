@@ -6,7 +6,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::Open2dError;
 use crate::eval::{FrameTable, evaluate};
-use crate::model::{Element, Project, WardrobeSlot, WardrobeState, validate_stage};
+use crate::fixes::{FixReport, hand_fix_report};
+use crate::model::{ComponentDef, Element, OutfitKey, Project, WardrobeSlot, WardrobeState, validate_stage};
 use crate::wardrobe::{resolve_outfit, slot_def, validate_assignment};
 
 /// Explicit and effective outfit of one role instance.
@@ -19,6 +20,9 @@ pub struct OutfitView {
     pub assignments: BTreeMap<WardrobeSlot, Option<String>>,
     /// Effective item id per declared slot.
     pub effective: BTreeMap<WardrobeSlot, Option<String>>,
+    /// Discrete outfit switch keys in the instance state.
+    #[serde(default)]
+    pub keys: Vec<OutfitKey>,
 }
 
 /// Draft outfit transaction checked against a project revision on commit.
@@ -121,7 +125,8 @@ fn outfit_view(
         .ok_or_else(|| Open2dError::not_found(format!("component `{component_id}` does not exist")))?;
     let effective = resolve_outfit(component, state).slots;
     let assignments = state.map(|state| state.assignments.clone()).unwrap_or_default();
-    Ok(OutfitView { instance: instance.to_owned(), assignments, effective })
+    let keys = state.map(|state| state.keys.clone()).unwrap_or_default();
+    Ok(OutfitView { instance: instance.to_owned(), assignments, effective, keys })
 }
 
 /// Reads the current outfit of one role instance.
@@ -145,6 +150,12 @@ pub struct Session {
     /// Pending wardrobe transaction, if any.
     #[serde(default)]
     pub pending: Option<WardrobeTransaction>,
+    /// Undo snapshots; one committed wardrobe transaction is one entry.
+    #[serde(default)]
+    pub undo: Vec<Project>,
+    /// Redo snapshots cleared by the next edit.
+    #[serde(default)]
+    pub redo: Vec<Project>,
 }
 
 impl Session {
@@ -154,7 +165,39 @@ impl Session {
         if !playhead.is_finite() || playhead < 0.0 {
             return Err(Open2dError::invalid_input("session playhead must be a finite non-negative frame"));
         }
-        Ok(Self { project, playhead, selection, pending: None })
+        Ok(Self { project, playhead, selection, pending: None, undo: Vec::new(), redo: Vec::new() })
+    }
+
+    fn pending_role(&self) -> Result<(InstanceLocation, ComponentDef), Open2dError> {
+        let txn = self
+            .pending
+            .as_ref()
+            .ok_or_else(|| Open2dError::invalid_input("no wardrobe transaction is pending"))?;
+        let location = resolve_instance(&self.project, &txn.instance)?;
+        let role = self
+            .project
+            .component(&location.component)
+            .ok_or_else(|| Open2dError::not_found(format!("component `{}` does not exist", location.component)))?
+            .clone();
+        Ok((location, role))
+    }
+
+    fn validate_key_frame(role: &ComponentDef, frame: u32, end: Option<u32>) -> Result<(), Open2dError> {
+        if frame >= role.duration_frames {
+            return Err(Open2dError::invalid_input(format!(
+                "outfit key frame {frame} is outside component `{}` duration {}",
+                role.id, role.duration_frames
+            )));
+        }
+        if let Some(end) = end
+            && (end <= frame || end > role.duration_frames)
+        {
+            return Err(Open2dError::invalid_input(format!(
+                "outfit key range [{frame}, {end}) must stay inside component `{}` duration {}",
+                role.id, role.duration_frames
+            )));
+        }
+        Ok(())
     }
 
     /// Moves the playhead without emitting external events.
@@ -250,6 +293,87 @@ impl Session {
         outfit_view(&self.project, &txn.instance, &location.component, Some(&txn.draft))
     }
 
+    /// Sets one slot at a discrete start frame on the pending draft.
+    pub fn equip_at(
+        &mut self,
+        frame: u32,
+        end: Option<u32>,
+        slot: WardrobeSlot,
+        item: &str,
+    ) -> Result<OutfitView, Open2dError> {
+        let (location, role) = self.pending_role()?;
+        slot_def(&role, slot)?;
+        validate_assignment(slot, Some(item), &self.project.wardrobe.items)?;
+        Self::validate_key_frame(&role, frame, end)?;
+        let txn = self.pending.as_mut().expect("pending transaction exists");
+        txn.draft.equip_at(frame, end, slot, Some(item.to_owned()));
+        outfit_view(&self.project, &txn.instance, &location.component, Some(&txn.draft))
+    }
+
+    /// Explicitly unequips one slot from a discrete start frame on the pending draft.
+    pub fn unequip_at(
+        &mut self,
+        frame: u32,
+        end: Option<u32>,
+        slot: WardrobeSlot,
+    ) -> Result<OutfitView, Open2dError> {
+        let (location, role) = self.pending_role()?;
+        slot_def(&role, slot)?;
+        Self::validate_key_frame(&role, frame, end)?;
+        let txn = self.pending.as_mut().expect("pending transaction exists");
+        txn.draft.equip_at(frame, end, slot, None);
+        outfit_view(&self.project, &txn.instance, &location.component, Some(&txn.draft))
+    }
+
+    /// Reports valid and invalid frame ranges of one hand-fix stroke on an instance.
+    pub fn hand_fix_report(&self, instance: &str, fix_id: &str) -> Result<FixReport, Open2dError> {
+        let (location, state) = instance_state(&self.project, instance)?;
+        let role = self
+            .project
+            .component(&location.component)
+            .ok_or_else(|| Open2dError::not_found(format!("component `{}` does not exist", location.component)))?;
+        let fix = role
+            .hand_fixes
+            .iter()
+            .find(|fix| fix.id == fix_id)
+            .ok_or_else(|| Open2dError::not_found(format!("hand fix `{fix_id}` does not exist in `{}`", role.id)))?;
+        Ok(hand_fix_report(role, state.as_ref(), instance, fix))
+    }
+
+    /// Whether an undo snapshot is available.
+    pub fn can_undo(&self) -> bool {
+        !self.undo.is_empty()
+    }
+
+    /// Whether a redo snapshot is available.
+    pub fn can_redo(&self) -> bool {
+        !self.redo.is_empty()
+    }
+
+    /// Restores the project before the last committed transaction.
+    pub fn undo(&mut self) -> Result<(), Open2dError> {
+        let previous = self
+            .undo
+            .pop()
+            .ok_or_else(|| Open2dError::invalid_input("nothing to undo"))?;
+        self.redo.push(self.project.clone());
+        self.project = previous;
+        self.pending = None;
+        Ok(())
+    }
+
+    /// Re-applies the last undone transaction.
+    pub fn redo(&mut self) -> Result<(), Open2dError> {
+        let next = self
+            .redo
+            .pop()
+            .ok_or_else(|| Open2dError::invalid_input("nothing to redo"))?;
+        self.undo.push(self.project.clone());
+        self.project = next;
+        self.pending = None;
+        Ok(())
+    }
+
     /// Cancels the pending transaction: the previous outfit is restored and
     /// playhead and selection stay untouched.
     pub fn cancel_wardrobe(&mut self) -> Result<OutfitView, Open2dError> {
@@ -286,6 +410,8 @@ impl Session {
             .checked_add(1)
             .ok_or_else(|| Open2dError::internal("project revision overflow"))?;
         validate_stage(&draft_project)?;
+        self.undo.push(self.project.clone());
+        self.redo.clear();
         self.project = draft_project;
         self.pending = None;
         instance_outfit(&self.project, &txn.instance)

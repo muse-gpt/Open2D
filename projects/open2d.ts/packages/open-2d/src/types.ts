@@ -235,6 +235,27 @@ export interface InstanceAttachment {
     offset?: [number, number];
 }
 
+export interface HandFix {
+    id: string;
+    name?: string;
+    item: string;
+    piece?: string | null;
+    start: number;
+    end: number;
+    points?: [number, number][];
+    color?: Rgba;
+    width?: number;
+}
+
+export interface FixReport {
+    fix: string;
+    instance: string;
+    item: string;
+    frameRange: [number, number];
+    validRanges: [number, number][];
+    invalidRanges: [number, number][];
+}
+
 export interface WardrobeItem {
     id: string;
     slot: WardrobeSlot;
@@ -338,6 +359,7 @@ export interface ComponentDef {
     drawSlots?: DrawSlotDef[];
     drawOrder?: DrawOrderConstraint[];
     parametric?: ParametricDef | null;
+    handFixes?: HandFix[];
 }
 
 export interface ProjectData {
@@ -571,6 +593,7 @@ export interface OutfitView {
     instance: string;
     assignments: Partial<Record<WardrobeSlot, string | null>>;
     effective: Partial<Record<WardrobeSlot, string | null>>;
+    keys?: OutfitKey[];
 }
 
 export interface WardrobeTransaction {
@@ -585,6 +608,8 @@ export interface SessionData {
     playhead: number;
     selection: string | null;
     pending: WardrobeTransaction | null;
+    undo?: ProjectData[];
+    redo?: ProjectData[];
 }
 
 export interface SessionInfo {
@@ -592,4 +617,6 @@ export interface SessionInfo {
     selection: string | null;
     revision: number;
     pending: boolean;
+    canUndo?: boolean;
+    canRedo?: boolean;
 }
