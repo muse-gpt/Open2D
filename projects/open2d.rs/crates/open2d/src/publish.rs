@@ -184,12 +184,29 @@ impl Project {
                 };
                 let instance_label = path.as_deref().unwrap_or(package.stage_root());
                 for slot in component.draw_slots.iter().filter(|slot| slot.required) {
-                    let present = table.layers.iter().any(|layer| {
+                    let direct = table.layers.iter().any(|layer| {
                         layer.component == *component_id
                             && layer.instance_path.as_deref() == path.as_deref()
                             && layer.key == slot.id
                     });
-                    if !present {
+                    let via_instance = !direct
+                        && component.layers.iter().find(|layer| layer.id == slot.id).is_some_and(|layer| {
+                            let parent_prefix = path.clone().unwrap_or_else(|| package.stage_root().to_owned());
+                            layer.frames.iter().flatten().any(|element_id| {
+                                let Some(Element::Instance { id: instance_id, .. }) =
+                                    component.elements.iter().find(|element| element.id() == element_id)
+                                else {
+                                    return false;
+                                };
+                                let child_prefix = format!("{parent_prefix}/{instance_id}");
+                                table.layers.iter().any(|entry| {
+                                    entry.instance_path.as_deref().is_some_and(|entry_path| {
+                                        entry_path == child_prefix || entry_path.starts_with(&format!("{child_prefix}/"))
+                                    })
+                                })
+                            })
+                        });
+                    if !direct && !via_instance {
                         return Err(Open2dError::missing_piece(format!(
                             "required draw slot `{}` in component `{}` at instance `{instance_label}` is missing at frame {frame} over action range [{}, {})",
                             slot.id, component_id, options.start_frame, options.end_frame
