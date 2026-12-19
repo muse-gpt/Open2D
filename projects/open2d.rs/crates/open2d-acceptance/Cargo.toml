@@ -1,0 +1,16 @@
+[package]
+name = "open2d-acceptance"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish = false
+description = "Open2D acceptance: hand-computed stage, runtime and wardrobe regressions owned by this product"
+
+[dev-dependencies]
+geometry = { workspace = true }
+media-image = { workspace = true }
+open2d = { path = "../open2d" }
+serde_json = { workspace = true }
