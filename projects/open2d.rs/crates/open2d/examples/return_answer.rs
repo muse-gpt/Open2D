@@ -37,8 +37,13 @@ fn main() -> Result<(), Box<dyn Error>> {
         frames.push(evaluate(&player, i)?);
     }
     let at = |f: usize, key: &str| frames[f].layers.iter().find(|l| l.key == key).unwrap();
-    // 152: the outer actor has moved, and both wrist and sleeve share that motion.
-    assert!((at(152, "hand-layer").x - at(152, "slot:gloves").x - 85.0).abs() < 0.01);
+    // The cuff overlaps the wrist, even as the camera pushes in and pulls back.
+    for f in 137..192 {
+        let hand = at(f, "hand-layer");
+        let cuff = at(f, "slot:gloves");
+        assert!((hand.x + 90.0 * hand.scale - cuff.x - 175.0 * cuff.scale).abs() < 0.01);
+        assert!((hand.y + 167.0 * hand.scale - cuff.y).abs() < 0.01);
+    }
     assert!(at(152, "slot:top").x > 250.0);
     assert_ne!(
         at(71, "face-0-0-0-0-layer").element,

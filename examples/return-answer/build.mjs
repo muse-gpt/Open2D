@@ -5,7 +5,7 @@ import { resolve } from 'node:path'
 import { spawnSync } from 'node:child_process'
 import { createRequire } from 'node:module'
 import { Project } from '../../projects/open2d.ts/packages/open-2d/dist/index.js'
-import { svg, sky, backHair, head, gown, sleeve, wing, mirror, wrist, drift, forearm } from './art.mjs'
+import { svg, sky, backHair, head, gown, sleeve, wing, mirror, hand, drift, forearm } from './art.mjs'
 const {Resvg}=createRequire(resolve('out/illustration/package.json'))('@resvg/resvg-js')
 const output=resolve('examples/return-answer/output')
 mkdirSync(output+'/cels',{recursive:true})
@@ -36,15 +36,15 @@ layer(performer,1,cel('wing-west',572,500,mirror(wing)),breeze(8,392,16))
 layer(performer,2,cel('wing-east',572,500,wing),breeze(782,392,-16))
 layer(performer,3,cel('tresses',740,1080,backHair),breeze(310,43,12))
 const gowns=['dusk','pearl'].map((id,i)=>({id,slot:'top',element:cel('silk-'+id,712,780,gown(!i),324,350)}))
-const lift=[[0,908,692],[120,908,692],[136,865,497],[137,865,497],[145,811,351],[152,789,337],[160,838,372],[170,908,692],[191,908,692]]
+const lift=[[0,813,583],[52,804,569],[75,817,586],[114,816,578],[125,855,561],[136,935,492],[137,941,485],[145,987,408],[152,1006,392],[158,980,408],[163,995,430],[170,896,529],[181,821,590],[191,813,583]]
 const bell={id:'bell',slot:'gloves',element:cel('bell-sleeve',350,355,sleeve)}
 project.wardrobe.items=[...gowns,bell]
 const faces=new Map()
 const exposure=Array.from({length:192},(_,f)=>{
  const blink=Math.max(0,...[38,70,116,163].map(n=>Math.max(0,2-Math.floor(Math.abs(f-n)/2))))
- const turn=+(f>=72&&f<177)
+ const turn=Math.min(1,Math.max(0,Math.floor((f-60)/3)/4),Math.max(0,Math.ceil((184-f)/3)/4))
  const voice=f>=80&&f<112?[1,2,2,1,0,1,2,1][Math.floor((f-80)/4)]:0
- const gaze=f>=48&&f<72?-5:0
+ const gaze=f>=52&&f<69?-7:0
  const id=['face',turn,blink,voice,gaze].join('-')
  if(!faces.has(id))faces.set(id,cel(id,470,464,head(turn,blink,voice,gaze)))
  return id
@@ -57,14 +57,17 @@ layer(performer,63,cel('forearm',105,320,forearm),lift.map(([f,x,y])=>{
     const k=Math.max(.42,Math.hypot(893-x,743-y)/277)
     return [f,x-40*k,y-5,deg,k]
 }))
-layer(performer,70,cel('hand',183,280,wrist),lift.map(([f,x,y])=>[f,x-90,y-150]))
+const greeting=cel('salute',183,280,hand(true))
+performer.elements.push(greeting)
+layer(performer,70,cel('hand',183,280,hand(false)),lift.map(([f,x,y])=>[f,x-90,y-150]),
+    exposure.map((_,f)=>f>=132&&f<169?'salute':'hand'))
 // Two matching exposures for the articulated cuff, with independent garment coverage.
 const slot=performer.wardrobeSlots.pop()
 const cuff={id:'cuff',fps:24,durationFrames:192,layers:[],elements:[],wardrobeSlots:[slot],defaultOutfit:{gloves:null}}
 project.components.push(cuff)
 layer(performer,72,{kind:'instance',id:'drape',component:'cuff',wardrobe:{assignments:{},keys:[{frame:137,assignments:{gloves:'bell'}}]}},lift.map(([f,x,y])=>[f,x-175,y+17]))
 const role={kind:'instance',id:'answer',component:'moon',wardrobe:{assignments:{top:'dusk'},keys:[{frame:137,assignments:{top:'pearl'}}]}}
-layer(stage,10,role,[[0,375,13],[48,347,4],[96,297,-5],[144,252,8],[191,375,13]])
+layer(stage,10,role,[[0,375,13],[48,318,0,0,1.08],[75,216,-13,0,1.23],[105,209,-8,0,1.24],[132,242,0,0,1.13],[152,268,4,0,1.08],[176,321,10,0,1.025],[191,375,13]])
 layer(stage,20,cel('sparks',570,450,drift),[[0,198,570],[96,354,364],[191,535,182]])
 stage.events=[{id:'answer',name:'answer',frame:80},{id:'dress',name:'dress',frame:137}]
 writeFileSync(output+'/project.json',JSON.stringify(project))
