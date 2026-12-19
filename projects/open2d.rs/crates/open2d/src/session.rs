@@ -8,7 +8,7 @@ use crate::Open2dError;
 use crate::eval::{FrameTable, evaluate};
 use crate::fixes::{FixReport, hand_fix_report};
 use crate::model::{ComponentDef, Element, OutfitKey, Project, WardrobeSlot, WardrobeState, validate_stage};
-use crate::wardrobe::{resolve_outfit, slot_def, validate_assignment};
+use crate::wardrobe::{resolve_outfit, resolve_outfit_at, slot_def, validate_assignment};
 
 /// Explicit and effective outfit of one role instance.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -37,6 +37,59 @@ pub struct WardrobeTransaction {
     pub previous: Option<WardrobeState>,
     /// Draft outfit state built by equip and unequip operations.
     pub draft: WardrobeState,
+}
+
+/// One effective slot replacement introduced by a wardrobe preview over a frame span.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WardrobePreviewChange {
+    /// Wardrobe slot whose effective item changes.
+    pub slot: WardrobeSlot,
+    /// Effective item before the draft.
+    pub before: Option<String>,
+    /// Effective item after the draft.
+    pub after: Option<String>,
+    /// Half-open frame span where this replacement applies.
+    pub frames: [u32; 2],
+}
+
+/// One evaluation problem found while previewing a wardrobe draft.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WardrobePreviewIssue {
+    /// Stable error code such as `missing_piece`.
+    pub code: String,
+    /// Human-readable error message.
+    pub message: String,
+    /// Contiguous affected frame ranges.
+    pub ranges: Vec<[u32; 2]>,
+}
+
+/// Structured preview of a pending wardrobe transaction before it is committed.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WardrobePreview {
+    /// Instance being dressed.
+    pub instance: String,
+    /// Effective slot replacements with their frame spans.
+    pub replacements: Vec<WardrobePreviewChange>,
+    /// Half-open frame ranges whose effective outfit differs from the previous state.
+    pub affected_frames: Vec<[u32; 2]>,
+    /// Hand-fix reports evaluated against the draft outfit.
+    pub fix_reports: Vec<FixReport>,
+    /// Evaluation issues discovered while checking the draft over the component duration.
+    pub issues: Vec<WardrobePreviewIssue>,
+}
+
+fn merge_frame_ranges(frames: &[u32]) -> Vec<[u32; 2]> {
+    let mut ranges: Vec<[u32; 2]> = Vec::new();
+    for &frame in frames {
+        match ranges.last_mut() {
+            Some([_, end]) if *end == frame => *end = frame + 1,
+            _ => ranges.push([frame, frame + 1]),
+        }
+    }
+    ranges
 }
 
 struct InstanceLocation {
@@ -323,6 +376,96 @@ impl Session {
         let txn = self.pending.as_mut().expect("pending transaction exists");
         txn.draft.equip_at(frame, end, slot, None);
         outfit_view(&self.project, &txn.instance, &location.component, Some(&txn.draft))
+    }
+
+    /// Builds a structured preview of the pending wardrobe transaction.
+    ///
+    /// Returns effective slot replacements with frame spans, all affected
+    /// frame ranges, per-fix validity reports against the draft outfit, and
+    /// evaluation issues such as missing pieces. It never mutates the project,
+    /// playhead, selection or history.
+    pub fn preview_wardrobe(&self) -> Result<WardrobePreview, Open2dError> {
+        let txn = self
+            .pending
+            .as_ref()
+            .ok_or_else(|| Open2dError::invalid_input("no wardrobe transaction is pending"))?;
+        let location = resolve_instance(&self.project, &txn.instance)?;
+        let role = self
+            .project
+            .component(&location.component)
+            .ok_or_else(|| Open2dError::not_found(format!("component `{}` does not exist", location.component)))?;
+        let previous = txn.previous.as_ref();
+        let draft = &txn.draft;
+        let frames = role.duration_frames;
+        let mut replacements = Vec::new();
+        let mut affected = Vec::new();
+        for slot_def in &role.wardrobe_slots {
+            let slot = slot_def.slot;
+            let mut run: Option<(u32, Option<String>, Option<String>)> = None;
+            for frame in 0..frames {
+                let before = resolve_outfit_at(role, previous, frame).slots.get(&slot).cloned().flatten();
+                let after = resolve_outfit_at(role, Some(draft), frame).slots.get(&slot).cloned().flatten();
+                if before != after {
+                    affected.push(frame);
+                }
+                if let Some((start, expected_before, expected_after)) = run.clone() {
+                    if before == expected_before && after == expected_after {
+                        continue;
+                    }
+                    replacements.push(WardrobePreviewChange {
+                        slot,
+                        before: expected_before,
+                        after: expected_after,
+                        frames: [start, frame],
+                    });
+                    run = None;
+                }
+                if before != after {
+                    run = Some((frame, before, after));
+                }
+            }
+            if let Some((start, before, after)) = run {
+                replacements.push(WardrobePreviewChange { slot, before, after, frames: [start, frames] });
+            }
+        }
+        affected.sort_unstable();
+        affected.dedup();
+        let fix_reports = role
+            .hand_fixes
+            .iter()
+            .map(|fix| hand_fix_report(role, Some(draft), &txn.instance, fix))
+            .filter(|report| report.pending || !report.invalid_ranges.is_empty())
+            .collect();
+        let mut draft_project = self.project.clone();
+        {
+            let wardrobe = instance_wardrobe_mut(&mut draft_project, &txn.instance)?;
+            *wardrobe = Some(txn.draft.clone());
+        }
+        validate_stage(&draft_project)?;
+        let mut issue_frames: BTreeMap<(String, String), Vec<u32>> = BTreeMap::new();
+        for frame in 0..frames {
+            if let Err(error) = evaluate(&draft_project, frame) {
+                issue_frames
+                    .entry((error.code().to_owned(), error.message().to_owned()))
+                    .or_default()
+                    .push(frame);
+            }
+        }
+        let issues = issue_frames
+            .into_iter()
+            .map(|((code, message), frames)| WardrobePreviewIssue {
+                code,
+                message,
+                ranges: merge_frame_ranges(&frames),
+            })
+            .collect();
+        Ok(WardrobePreview {
+            instance: txn.instance.clone(),
+            replacements,
+            affected_frames: merge_frame_ranges(&affected),
+            fix_reports,
+            issues,
+        })
     }
 
     /// Reports valid and invalid frame ranges of one hand-fix stroke on an instance.

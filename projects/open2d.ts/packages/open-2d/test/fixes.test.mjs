@@ -4,7 +4,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { Project, Runtime } from '../dist/index.js';
+import { Project, Runtime, Session } from '../dist/index.js';
 
 const YELLOW = [255, 255, 0, 255];
 const rect = (id, width, height, fill) => ({
@@ -84,6 +84,30 @@ test('pending hand-fix reports valid/pending ranges and never sticks to a swappe
     assert.deepEqual(player.renderPng(2), widePng, 'runtime render carries its own outfit state');
     player.destroy();
     assert.throws(() => player.renderPng(2), /destroyed/);
+});
+
+test('wardrobe preview returns replacements, affected frames and fix reports without committing', () => {
+    const project = buildProject({ kind: 'pending' });
+    const session = Session.create(project, { playhead: 0, selection: 'stage/inst-a' });
+    session.beginWardrobe('stage/inst-a');
+    session.equipAt(3, 'top', 'coat.wide');
+    const preview = session.previewWardrobe();
+    assert.deepEqual(preview.replacements, [
+        { slot: 'top', before: 'coat.short', after: 'coat.wide', frames: [3, 8] },
+    ]);
+    assert.deepEqual(preview.affectedFrames, [[3, 8]]);
+    assert.equal(preview.fixReports.length, 1);
+    const fix = preview.fixReports[0];
+    assert.equal(fix.fix, 'cuff-fix');
+    assert.deepEqual(fix.validRanges, [[1, 3]]);
+    assert.deepEqual(fix.invalidRanges, [[3, 6]]);
+    assert.deepEqual(fix.pendingRanges, [[3, 6]]);
+    assert.equal(fix.pending, true);
+    assert.deepEqual(preview.issues, []);
+    assert.equal(session.info().revision, 0, 'preview does not bump revision');
+    assert.equal(session.info().pending, true, 'transaction stays pending');
+    session.cancelWardrobe();
+    assert.equal(session.info().pending, false);
 });
 
 test('original-only, rebind, redraw and cancel resolve their own draw and pending state', () => {

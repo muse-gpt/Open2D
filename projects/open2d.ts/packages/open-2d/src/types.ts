@@ -268,6 +268,27 @@ export interface HandFix {
     width?: number;
 }
 
+export interface WardrobePreviewChange {
+    slot: WardrobeSlot;
+    before: string | null;
+    after: string | null;
+    frames: [number, number];
+}
+
+export interface WardrobePreviewIssue {
+    code: string;
+    message: string;
+    ranges: [number, number][];
+}
+
+export interface WardrobePreview {
+    instance: string;
+    replacements: WardrobePreviewChange[];
+    affectedFrames: [number, number][];
+    fixReports: FixReport[];
+    issues: WardrobePreviewIssue[];
+}
+
 export interface FixReport {
     fix: string;
     instance: string;

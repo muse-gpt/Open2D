@@ -610,6 +610,10 @@ pub fn execute(request_json: &str) -> Result<String, Open2dError> {
             session.redo()?;
             json!({ "session": session })
         }
+        "session.previewWardrobe" => {
+            let session = session_field(&request)?;
+            json!({ "preview": session.preview_wardrobe()? })
+        }
         "session.handFixReport" => {
             let session = session_field(&request)?;
             let instance = req_str(&request, "instance")?;

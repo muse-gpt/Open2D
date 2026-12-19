@@ -126,7 +126,7 @@ pub use publish::{
 };
 pub use render::{render_frame, render_frame_with, render_png, render_png_with};
 pub use runtime::{ClickResult, EmittedEvent, RuntimeState};
-pub use session::{OutfitView, Session, WardrobeTransaction};
+pub use session::{OutfitView, Session, WardrobePreview, WardrobePreviewChange, WardrobePreviewIssue, WardrobeTransaction};
 pub use skeleton::{
     AttachPointDef, BoneDef, BoneWeight, DeformedVertex, EvaluatedBone, EvaluatedSkeleton, SkeletonDef, SkeletonPose,
     SkeletonPoseKey, TwoBoneIkInput, TwoBoneIkSolution, WeightTable, WeightedVertex, assign_weight, evaluate_skeleton,

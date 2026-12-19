@@ -32,6 +32,7 @@ import type {
     TimelineEvent,
     Tween,
     WardrobeItem,
+    WardrobePreview,
     WardrobeSlot,
     WardrobeSlotDef,
 } from './types.js';
@@ -601,6 +602,14 @@ export class Session {
         const result = call<{ session: SessionData }>({ cmd: 'session.redo', session: this.state });
         this.state = result.session;
         return this;
+    }
+
+    /** Previews the pending wardrobe transaction without mutating project or history. */
+    previewWardrobe(): WardrobePreview {
+        return call<{ preview: WardrobePreview }>({
+            cmd: 'session.previewWardrobe',
+            session: this.state,
+        }).preview;
     }
 
     /** Reports valid and invalid frame ranges of one hand-fix stroke on an instance. */
