@@ -786,7 +786,9 @@ fn collect_component<S: Stage + ?Sized>(
                 else {
                     stage_affine.then(&bound_affine)
                 };
-                let child_affine = attached_base.then(&instance_transform.to_affine());
+                // Sample the containing layer just as for vector and bitmap cels.
+                // The child's own placement remains local to that animated layer.
+                let child_affine = attached_base.then(&transform.to_affine()).then(&instance_transform.to_affine());
                 let child_path = format!("{path_prefix}/{id}");
                 let mut child_parameters = parameters.clone();
                 if let Some(extra) = ctx.overrides.instance_parameters.get(&child_path) {
