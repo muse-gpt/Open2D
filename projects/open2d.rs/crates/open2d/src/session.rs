@@ -1,0 +1,293 @@
+//! Editor session state: playhead, selection and cancelable wardrobe transactions.
+
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+
+use crate::Open2dError;
+use crate::eval::{FrameTable, evaluate};
+use crate::model::{Element, Project, WardrobeSlot, WardrobeState, validate_stage};
+use crate::wardrobe::{resolve_outfit, slot_def, validate_assignment};
+
+/// Explicit and effective outfit of one role instance.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OutfitView {
+    /// Instance path the outfit belongs to.
+    pub instance: String,
+    /// Explicit per-slot assignments; missing keys inherit defaults, `null` unequips.
+    pub assignments: BTreeMap<WardrobeSlot, Option<String>>,
+    /// Effective item id per declared slot.
+    pub effective: BTreeMap<WardrobeSlot, Option<String>>,
+}
+
+/// Draft outfit transaction checked against a project revision on commit.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WardrobeTransaction {
+    /// Instance path being dressed.
+    pub instance: String,
+    /// Project revision the transaction started from.
+    pub base_revision: u32,
+    /// Outfit state before the transaction, if the instance had one.
+    pub previous: Option<WardrobeState>,
+    /// Draft outfit state built by equip and unequip operations.
+    pub draft: WardrobeState,
+}
+
+struct InstanceLocation {
+    parent_component: String,
+    element_id: String,
+    component: String,
+}
+
+fn resolve_instance(project: &Project, path: &str) -> Result<InstanceLocation, Open2dError> {
+    let segments: Vec<&str> = path.split('/').filter(|segment| !segment.is_empty()).collect();
+    if segments.len() < 2 || segments[0] != project.root {
+        return Err(Open2dError::not_found(format!(
+            "instance path `{path}` must start with `{}/` and name an instance",
+            project.root
+        )));
+    }
+    let mut current = project.root.clone();
+    for (index, segment) in segments.iter().enumerate().skip(1) {
+        let component = project
+            .component(&current)
+            .ok_or_else(|| Open2dError::not_found(format!("component `{current}` does not exist")))?;
+        let element = component
+            .elements
+            .iter()
+            .find(|element| element.id() == *segment)
+            .ok_or_else(|| Open2dError::not_found(format!("instance `{segment}` does not exist in `{current}`")))?;
+        let Element::Instance { component: next, .. } = element else {
+            return Err(Open2dError::invalid_input(format!(
+                "element `{segment}` in `{current}` is not an instance"
+            )));
+        };
+        if index + 1 == segments.len() {
+            return Ok(InstanceLocation {
+                parent_component: current,
+                element_id: (*segment).to_owned(),
+                component: next.clone(),
+            });
+        }
+        current = next.clone();
+    }
+    Err(Open2dError::not_found(format!("instance path `{path}` does not name an instance")))
+}
+
+fn instance_wardrobe_mut<'a>(project: &'a mut Project, path: &str) -> Result<&'a mut Option<WardrobeState>, Open2dError> {
+    let location = resolve_instance(project, path)?;
+    let component = project
+        .components
+        .iter_mut()
+        .find(|component| component.id == location.parent_component)
+        .ok_or_else(|| Open2dError::not_found(format!("component `{}` does not exist", location.parent_component)))?;
+    let element = component
+        .elements
+        .iter_mut()
+        .find(|element| element.id() == location.element_id)
+        .ok_or_else(|| Open2dError::not_found(format!("instance `{}` does not exist", location.element_id)))?;
+    match element {
+        Element::Instance { wardrobe, .. } => Ok(wardrobe),
+        _ => Err(Open2dError::invalid_input(format!("element `{}` is not an instance", location.element_id))),
+    }
+}
+
+fn instance_state(project: &Project, path: &str) -> Result<(InstanceLocation, Option<WardrobeState>), Open2dError> {
+    let location = resolve_instance(project, path)?;
+    let parent = project
+        .component(&location.parent_component)
+        .ok_or_else(|| Open2dError::not_found(format!("component `{}` does not exist", location.parent_component)))?;
+    let element = parent
+        .elements
+        .iter()
+        .find(|element| element.id() == location.element_id)
+        .ok_or_else(|| Open2dError::not_found(format!("instance `{}` does not exist", location.element_id)))?;
+    let Element::Instance { wardrobe, .. } = element else {
+        return Err(Open2dError::invalid_input(format!("element `{}` is not an instance", location.element_id)));
+    };
+    Ok((location, wardrobe.clone()))
+}
+
+fn outfit_view(
+    project: &Project,
+    instance: &str,
+    component_id: &str,
+    state: Option<&WardrobeState>,
+) -> Result<OutfitView, Open2dError> {
+    let component = project
+        .component(component_id)
+        .ok_or_else(|| Open2dError::not_found(format!("component `{component_id}` does not exist")))?;
+    let effective = resolve_outfit(component, state).slots;
+    let assignments = state.map(|state| state.assignments.clone()).unwrap_or_default();
+    Ok(OutfitView { instance: instance.to_owned(), assignments, effective })
+}
+
+/// Reads the current outfit of one role instance.
+pub fn instance_outfit(project: &Project, instance: &str) -> Result<OutfitView, Open2dError> {
+    let (location, state) = instance_state(project, instance)?;
+    outfit_view(project, instance, &location.component, state.as_ref())
+}
+
+/// Editable session over one project with playhead, selection and pending wardrobe work.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Session {
+    /// Project being edited.
+    pub project: Project,
+    /// Playhead position in root frames.
+    #[serde(default)]
+    pub playhead: f64,
+    /// Selected instance or object path.
+    #[serde(default)]
+    pub selection: Option<String>,
+    /// Pending wardrobe transaction, if any.
+    #[serde(default)]
+    pub pending: Option<WardrobeTransaction>,
+}
+
+impl Session {
+    /// Creates a session around a project.
+    pub fn create(project: Project, playhead: f64, selection: Option<String>) -> Result<Self, Open2dError> {
+        validate_stage(&project)?;
+        if !playhead.is_finite() || playhead < 0.0 {
+            return Err(Open2dError::invalid_input("session playhead must be a finite non-negative frame"));
+        }
+        Ok(Self { project, playhead, selection, pending: None })
+    }
+
+    /// Moves the playhead without emitting external events.
+    pub fn seek(&mut self, frame: f64) -> Result<(), Open2dError> {
+        if !frame.is_finite() || frame < 0.0 {
+            return Err(Open2dError::invalid_input("session playhead must be a finite non-negative frame"));
+        }
+        self.playhead = frame;
+        Ok(())
+    }
+
+    /// Sets or clears the selection.
+    pub fn select(&mut self, selection: Option<String>) {
+        self.selection = selection;
+    }
+
+    /// Replaces the session project (for host merges or reopen) while keeping pending state.
+    pub fn set_project(&mut self, project: Project) -> Result<(), Open2dError> {
+        validate_stage(&project)?;
+        self.project = project;
+        Ok(())
+    }
+
+    /// Evaluates the frame table at the current playhead.
+    pub fn frame_table(&self) -> Result<FrameTable, Open2dError> {
+        evaluate(&self.project, self.playhead.max(0.0).floor() as u32)
+    }
+
+    /// Current outfit of one role instance.
+    pub fn outfit(&self, instance: &str) -> Result<OutfitView, Open2dError> {
+        instance_outfit(&self.project, instance)
+    }
+
+    /// Starts a wardrobe transaction for one role instance.
+    pub fn begin_wardrobe(&mut self, instance: &str) -> Result<OutfitView, Open2dError> {
+        if self.pending.is_some() {
+            return Err(Open2dError::invalid_input("a wardrobe transaction is already pending"));
+        }
+        let (location, previous) = instance_state(&self.project, instance)?;
+        let role = self
+            .project
+            .component(&location.component)
+            .ok_or_else(|| Open2dError::not_found(format!("component `{}` does not exist", location.component)))?;
+        if role.wardrobe_slots.is_empty() {
+            return Err(Open2dError::invalid_input(format!(
+                "component `{}` declares no wardrobe slots",
+                role.id
+            )));
+        }
+        let draft = previous.clone().unwrap_or_default();
+        let view = outfit_view(&self.project, instance, &location.component, Some(&draft))?;
+        self.pending = Some(WardrobeTransaction {
+            instance: instance.to_owned(),
+            base_revision: self.project.revision,
+            previous,
+            draft,
+        });
+        Ok(view)
+    }
+
+    /// Equips one item on the pending transaction draft.
+    pub fn equip(&mut self, slot: WardrobeSlot, item: &str) -> Result<OutfitView, Open2dError> {
+        let txn = self
+            .pending
+            .as_ref()
+            .ok_or_else(|| Open2dError::invalid_input("no wardrobe transaction is pending"))?;
+        let location = resolve_instance(&self.project, &txn.instance)?;
+        let role = self
+            .project
+            .component(&location.component)
+            .ok_or_else(|| Open2dError::not_found(format!("component `{}` does not exist", location.component)))?;
+        slot_def(role, slot)?;
+        validate_assignment(slot, Some(item), &self.project.wardrobe.items)?;
+        let txn = self.pending.as_mut().expect("pending transaction exists");
+        txn.draft.equip(slot, item);
+        outfit_view(&self.project, &txn.instance, &location.component, Some(&txn.draft))
+    }
+
+    /// Explicitly unequips one slot on the pending transaction draft.
+    pub fn unequip(&mut self, slot: WardrobeSlot) -> Result<OutfitView, Open2dError> {
+        let txn = self
+            .pending
+            .as_ref()
+            .ok_or_else(|| Open2dError::invalid_input("no wardrobe transaction is pending"))?;
+        let location = resolve_instance(&self.project, &txn.instance)?;
+        let role = self
+            .project
+            .component(&location.component)
+            .ok_or_else(|| Open2dError::not_found(format!("component `{}` does not exist", location.component)))?;
+        slot_def(role, slot)?;
+        let txn = self.pending.as_mut().expect("pending transaction exists");
+        txn.draft.unequip(slot);
+        outfit_view(&self.project, &txn.instance, &location.component, Some(&txn.draft))
+    }
+
+    /// Cancels the pending transaction: the previous outfit is restored and
+    /// playhead and selection stay untouched.
+    pub fn cancel_wardrobe(&mut self) -> Result<OutfitView, Open2dError> {
+        let txn = self
+            .pending
+            .take()
+            .ok_or_else(|| Open2dError::invalid_input("no wardrobe transaction is pending"))?;
+        instance_outfit(&self.project, &txn.instance)
+    }
+
+    /// Commits the pending transaction.
+    ///
+    /// A stale base revision rolls the transaction back (pending is cleared)
+    /// without touching the project, playhead or selection.
+    pub fn commit_wardrobe(&mut self) -> Result<OutfitView, Open2dError> {
+        let txn = self
+            .pending
+            .clone()
+            .ok_or_else(|| Open2dError::invalid_input("no wardrobe transaction is pending"))?;
+        if self.project.revision != txn.base_revision {
+            self.pending = None;
+            return Err(Open2dError::stale(format!(
+                "project revision {} does not match wardrobe base {}; transaction rolled back",
+                self.project.revision, txn.base_revision
+            )));
+        }
+        let mut draft_project = self.project.clone();
+        {
+            let wardrobe = instance_wardrobe_mut(&mut draft_project, &txn.instance)?;
+            *wardrobe = Some(txn.draft.clone());
+        }
+        draft_project.revision = draft_project
+            .revision
+            .checked_add(1)
+            .ok_or_else(|| Open2dError::internal("project revision overflow"))?;
+        validate_stage(&draft_project)?;
+        self.project = draft_project;
+        self.pending = None;
+        instance_outfit(&self.project, &txn.instance)
+    }
+}

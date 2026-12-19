@@ -1,0 +1,1068 @@
+//! Project, component and runtime package model for Open2D.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use geometry::Affine2;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::Open2dError;
+
+/// Contract namespace for saved editor projects.
+pub const PROJECT_SCHEMA: &str = "open-2d.contract/v0";
+/// Contract namespace for published runtime packages.
+pub const PACKAGE_SCHEMA: &str = "open-2d.runtime/v0";
+
+fn default_one() -> f32 {
+    1.0
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_fps() -> u32 {
+    24
+}
+
+fn default_root() -> String {
+    "stage".to_owned()
+}
+
+/// One 2D affine placement: scale, then rotate, then translate.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Transform {
+    /// Horizontal translation.
+    #[serde(default)]
+    pub x: f32,
+    /// Vertical translation.
+    #[serde(default)]
+    pub y: f32,
+    /// Rotation in degrees, positive clockwise on a y-down stage.
+    #[serde(default)]
+    pub rotation: f32,
+    /// Uniform scale.
+    #[serde(default = "default_one")]
+    pub scale: f32,
+}
+
+impl Default for Transform {
+    fn default() -> Self {
+        Self { x: 0.0, y: 0.0, rotation: 0.0, scale: 1.0 }
+    }
+}
+
+impl Transform {
+    /// Builds the equivalent affine matrix `T(x, y) * R(rotation) * S(scale)`.
+    pub fn to_affine(&self) -> Affine2 {
+        Affine2::translate(self.x, self.y)
+            .then(&Affine2::rotate(self.rotation))
+            .then(&Affine2::scale(self.scale, self.scale))
+    }
+}
+
+/// One linear tween key at a component-local frame.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TweenKey {
+    /// Component-local timeline frame.
+    pub frame: u32,
+    /// Transform sampled at the key.
+    #[serde(default)]
+    pub transform: Transform,
+}
+
+/// Keyed transform tween evaluated in component-local frames.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct Tween {
+    /// Keys, sorted by frame during evaluation.
+    #[serde(default)]
+    pub keys: Vec<TweenKey>,
+}
+
+impl Tween {
+    /// Samples the tween at one component-local frame.
+    pub fn sample(&self, frame: f32) -> Transform {
+        if self.keys.is_empty() {
+            return Transform::default();
+        }
+        let mut keys: Vec<&TweenKey> = self.keys.iter().collect();
+        keys.sort_by_key(|key| key.frame);
+        if frame <= keys[0].frame as f32 {
+            return keys[0].transform;
+        }
+        for pair in keys.windows(2) {
+            let a = pair[0];
+            let b = pair[1];
+            if frame <= b.frame as f32 {
+                let span = (b.frame as f32 - a.frame as f32).max(1e-6);
+                let t = ((frame - a.frame as f32) / span).clamp(0.0, 1.0);
+                return lerp_transform(a.transform, b.transform, t);
+            }
+        }
+        keys[keys.len() - 1].transform
+    }
+}
+
+/// Linear blend of two transforms.
+pub fn lerp_transform(a: Transform, b: Transform, t: f32) -> Transform {
+    Transform {
+        x: a.x + (b.x - a.x) * t,
+        y: a.y + (b.y - a.y) * t,
+        rotation: a.rotation + (b.rotation - a.rotation) * t,
+        scale: a.scale + (b.scale - a.scale) * t,
+    }
+}
+
+/// Clip region in layer-local coordinates.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "kebab-case", rename_all_fields = "camelCase")]
+pub enum Mask {
+    /// Axis-aligned rectangle.
+    Rect {
+        /// Left edge.
+        x: f32,
+        /// Top edge.
+        y: f32,
+        /// Width.
+        width: f32,
+        /// Height.
+        height: f32,
+    },
+    /// Ellipse.
+    Ellipse {
+        /// Center x.
+        cx: f32,
+        /// Center y.
+        cy: f32,
+        /// Horizontal radius.
+        radius_x: f32,
+        /// Vertical radius.
+        radius_y: f32,
+    },
+    /// Closed polygon.
+    Polygon {
+        /// Polygon vertices.
+        points: Vec<[f32; 2]>,
+    },
+}
+
+/// Vector outline in element-local coordinates.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "kebab-case", rename_all_fields = "camelCase")]
+pub enum VectorShape {
+    /// Rectangle.
+    Rect {
+        /// Left edge.
+        #[serde(default)]
+        x: f32,
+        /// Top edge.
+        #[serde(default)]
+        y: f32,
+        /// Width.
+        width: f32,
+        /// Height.
+        height: f32,
+    },
+    /// Circle.
+    Circle {
+        /// Center x.
+        cx: f32,
+        /// Center y.
+        cy: f32,
+        /// Radius.
+        radius: f32,
+    },
+    /// Polygon.
+    Polygon {
+        /// Polygon vertices.
+        points: Vec<[f32; 2]>,
+    },
+}
+
+/// Optional vector stroke.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Stroke {
+    /// RGBA stroke color.
+    pub color: [u8; 4],
+    /// Stroke width in pixels.
+    pub width: f32,
+}
+
+/// One override applied to the direct child layers of an instance.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InstanceOverride {
+    /// Child layer id this override targets.
+    pub layer: String,
+    /// Hide or show the layer.
+    #[serde(default)]
+    pub visible: Option<bool>,
+    /// Replaces the layer opacity when present.
+    #[serde(default)]
+    pub opacity: Option<f32>,
+    /// Replaces the fill color of vector elements in the layer.
+    #[serde(default)]
+    pub fill: Option<[u8; 4]>,
+}
+
+/// One bitmap asset stored as inline RGBA8 rows.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BitmapAsset {
+    /// Stable asset id.
+    pub id: String,
+    /// Pixel width.
+    pub width: u32,
+    /// Pixel height.
+    pub height: u32,
+    /// Row-major RGBA8 bytes.
+    pub rgba: Vec<u8>,
+}
+
+/// Wardrobe slot categories shared by role components and outfit items.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum WardrobeSlot {
+    /// Hair behind the body.
+    BackHair,
+    /// Hair in front of the body.
+    FrontHair,
+    /// Hat or headwear.
+    Hat,
+    /// Rigid held item following its slot transform.
+    HeldItem,
+}
+
+impl WardrobeSlot {
+    /// Stable wire name of the slot.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::BackHair => "back-hair",
+            Self::FrontHair => "front-hair",
+            Self::Hat => "hat",
+            Self::HeldItem => "held-item",
+        }
+    }
+
+    /// Parses one wire slot name.
+    pub fn parse(value: &str) -> Result<Self, Open2dError> {
+        match value {
+            "back-hair" => Ok(Self::BackHair),
+            "front-hair" => Ok(Self::FrontHair),
+            "hat" => Ok(Self::Hat),
+            "held-item" => Ok(Self::HeldItem),
+            other => Err(Open2dError::invalid_input(format!(
+                "unknown wardrobe slot `{other}`; expected `back-hair`, `front-hair`, `hat` or `held-item`"
+            ))),
+        }
+    }
+}
+
+/// Explicit per-slot outfit assignments on a role instance.
+///
+/// A missing key inherits the role component default outfit; a key mapped to
+/// `null` explicitly unequips the slot.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct WardrobeState {
+    /// Explicit slot assignments.
+    #[serde(default)]
+    pub assignments: BTreeMap<WardrobeSlot, Option<String>>,
+}
+
+impl WardrobeState {
+    /// Sets one slot to an item id.
+    pub fn equip(&mut self, slot: WardrobeSlot, item: impl Into<String>) {
+        self.assignments.insert(slot, Some(item.into()));
+    }
+
+    /// Explicitly unequips one slot, distinct from an unspecified slot.
+    pub fn unequip(&mut self, slot: WardrobeSlot) {
+        self.assignments.insert(slot, None);
+    }
+}
+
+/// Role component slot declaration: draw order and rigid attachment transform.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WardrobeSlotDef {
+    /// Slot category.
+    pub slot: WardrobeSlot,
+    /// Draw order in the role component; lower numbers draw first.
+    pub order: i32,
+    /// Rigid attach transform in role-local coordinates.
+    #[serde(default)]
+    pub transform: Transform,
+}
+
+/// One wearable item in the project wardrobe catalog.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WardrobeItem {
+    /// Stable item id.
+    pub id: String,
+    /// Slot the item can occupy.
+    pub slot: WardrobeSlot,
+    /// Vector or bitmap drawing of the item.
+    pub element: Element,
+    /// Pivot in item-local coordinates that lands on the slot attach point.
+    #[serde(default)]
+    pub pivot: [f32; 2],
+    /// Asset revision string kept for save/reopen identity.
+    #[serde(default)]
+    pub revision: String,
+}
+
+/// Project wardrobe catalog.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct WardrobeCatalog {
+    /// Available items.
+    #[serde(default)]
+    pub items: Vec<WardrobeItem>,
+}
+
+/// One element placed on a component layer or inside a wardrobe item.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "kebab-case", rename_all_fields = "camelCase")]
+pub enum Element {
+    /// Vector shape drawing.
+    Vector {
+        /// Stable element id within the component.
+        id: String,
+        /// Outline geometry.
+        shape: VectorShape,
+        /// RGBA fill.
+        fill: [u8; 4],
+        /// Optional stroke.
+        #[serde(default)]
+        stroke: Option<Stroke>,
+    },
+    /// Bitmap drawing placed at a local box.
+    Bitmap {
+        /// Stable element id within the component.
+        id: String,
+        /// Asset id in the project assets.
+        asset: String,
+        /// Local left edge.
+        #[serde(default)]
+        x: f32,
+        /// Local top edge.
+        #[serde(default)]
+        y: f32,
+        /// Local width.
+        width: f32,
+        /// Local height.
+        height: f32,
+    },
+    /// Nested component instance.
+    Instance {
+        /// Stable element id within the parent component.
+        id: String,
+        /// Referenced component definition id.
+        component: String,
+        /// Independent local time offset in child timeline frames.
+        #[serde(default)]
+        time_offset: i32,
+        /// Placement transform in the parent component.
+        #[serde(default)]
+        transform: Transform,
+        /// Overrides applied to the direct child layers.
+        #[serde(default)]
+        overrides: Vec<InstanceOverride>,
+        /// Outfit state for role instances.
+        #[serde(default)]
+        wardrobe: Option<WardrobeState>,
+        /// Per-instance rigid slot transform overrides.
+        #[serde(default)]
+        slot_transforms: BTreeMap<WardrobeSlot, Transform>,
+    },
+}
+
+impl Element {
+    /// Stable element id.
+    pub fn id(&self) -> &str {
+        match self {
+            Self::Vector { id, .. } | Self::Bitmap { id, .. } | Self::Instance { id, .. } => id,
+        }
+    }
+}
+
+/// One layer of a component timeline.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Layer {
+    /// Stable layer id within the component.
+    pub id: String,
+    /// Display name.
+    #[serde(default)]
+    pub name: String,
+    /// Draw order within the component; lower numbers draw first.
+    #[serde(default)]
+    pub order: i32,
+    /// Element id shown at each component-local frame; `None` is an empty frame.
+    #[serde(default)]
+    pub frames: Vec<Option<String>>,
+    /// Static transform when no tween keys exist.
+    #[serde(default)]
+    pub transform: Transform,
+    /// Layer opacity.
+    #[serde(default = "default_one")]
+    pub opacity: f32,
+    /// Optional keyed transform tween.
+    #[serde(default)]
+    pub tween: Option<Tween>,
+    /// Optional layer mask in layer-local coordinates.
+    #[serde(default)]
+    pub mask: Option<Mask>,
+    /// Layer visibility.
+    #[serde(default = "default_true")]
+    pub visible: bool,
+}
+
+/// Frame comment label.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FrameLabel {
+    /// Label name.
+    pub name: String,
+    /// Component-local frame.
+    pub frame: u32,
+}
+
+/// Timeline event definition.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TimelineEvent {
+    /// Stable event id used for cycle de-duplication.
+    pub id: String,
+    /// Event name emitted to hosts.
+    pub name: String,
+    /// Component-local frame where the event occurs.
+    pub frame: u32,
+    /// Optional host payload.
+    #[serde(default)]
+    pub payload: Option<Value>,
+}
+
+/// Rectangle in component-local coordinates.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Rect2 {
+    /// Left edge.
+    pub x: f32,
+    /// Top edge.
+    pub y: f32,
+    /// Width.
+    pub width: f32,
+    /// Height.
+    pub height: f32,
+}
+
+/// Action performed when a hit region is clicked.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "kebab-case", rename_all_fields = "camelCase")]
+pub enum HitAction {
+    /// Jumps the runtime playhead to a root frame or label.
+    Jump {
+        /// Target root frame.
+        #[serde(default)]
+        frame: Option<u32>,
+        /// Target label resolved in the region component or root component.
+        #[serde(default)]
+        label: Option<String>,
+    },
+}
+
+/// Interactive hit region.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HitRegion {
+    /// Stable region id.
+    pub id: String,
+    /// Display name.
+    #[serde(default)]
+    pub name: String,
+    /// Rectangle in component-local coordinates.
+    pub rect: Rect2,
+    /// Action when clicked.
+    pub action: HitAction,
+}
+
+/// Reusable component definition: layers, exposures, events, labels and role slots.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ComponentDef {
+    /// Stable component id.
+    pub id: String,
+    /// Display name.
+    #[serde(default)]
+    pub name: String,
+    /// Component-local frame rate.
+    #[serde(default = "default_fps")]
+    pub fps: u32,
+    /// Component-local timeline duration in frames.
+    pub duration_frames: u32,
+    /// Whether nested instances of this component loop.
+    #[serde(default)]
+    pub loops: bool,
+    /// Ordered layer definitions, also sorted by layer order during evaluation.
+    #[serde(default)]
+    pub layers: Vec<Layer>,
+    /// Drawable elements referenced by layer exposure frames.
+    #[serde(default)]
+    pub elements: Vec<Element>,
+    /// Frame labels.
+    #[serde(default)]
+    pub labels: Vec<FrameLabel>,
+    /// Timeline events emitted by the root component during forward playback.
+    #[serde(default)]
+    pub events: Vec<TimelineEvent>,
+    /// Interactive hit regions.
+    #[serde(default)]
+    pub hit_regions: Vec<HitRegion>,
+    /// Role template wardrobe slots.
+    #[serde(default)]
+    pub wardrobe_slots: Vec<WardrobeSlotDef>,
+    /// Default outfit inherited by unspecified slots.
+    #[serde(default)]
+    pub default_outfit: BTreeMap<WardrobeSlot, Option<String>>,
+}
+
+impl ComponentDef {
+    /// Finds an element by id.
+    pub fn element(&self, id: &str) -> Option<&Element> {
+        self.elements.iter().find(|element| element.id() == id)
+    }
+
+    /// Finds a layer by id.
+    pub fn layer(&self, id: &str) -> Option<&Layer> {
+        self.layers.iter().find(|layer| layer.id == id)
+    }
+}
+
+/// Options for creating a fresh project.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectCreateOptions {
+    /// Project display name.
+    #[serde(default)]
+    pub name: String,
+    /// Stage width in pixels.
+    pub width: u32,
+    /// Stage height in pixels.
+    pub height: u32,
+    /// Root frame rate.
+    pub fps: u32,
+    /// Root duration in frames.
+    pub duration_frames: u32,
+    /// Whether root playback loops.
+    #[serde(default)]
+    pub loops: bool,
+}
+
+/// Editable editor project.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Project {
+    /// Contract namespace, always [`PROJECT_SCHEMA`].
+    pub schema: String,
+    /// Revision incremented by every accepted edit.
+    pub revision: u32,
+    /// Project name.
+    #[serde(default)]
+    pub name: String,
+    /// Stage width in pixels.
+    pub width: u32,
+    /// Stage height in pixels.
+    pub height: u32,
+    /// Root frame rate.
+    pub fps: u32,
+    /// Root duration in frames.
+    pub duration_frames: u32,
+    /// Whether root playback loops.
+    #[serde(default)]
+    pub loops: bool,
+    /// Root component id.
+    #[serde(default = "default_root")]
+    pub root: String,
+    /// Root and reusable component definitions.
+    pub components: Vec<ComponentDef>,
+    /// Bitmap assets.
+    #[serde(default)]
+    pub assets: Vec<BitmapAsset>,
+    /// Wardrobe catalog.
+    #[serde(default)]
+    pub wardrobe: WardrobeCatalog,
+}
+
+/// Self-contained runtime package published from a project.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RuntimePackage {
+    /// Contract namespace, always [`PACKAGE_SCHEMA`].
+    pub schema: String,
+    /// Project name.
+    #[serde(default)]
+    pub name: String,
+    /// Stage width in pixels.
+    pub width: u32,
+    /// Stage height in pixels.
+    pub height: u32,
+    /// Root frame rate.
+    pub fps: u32,
+    /// Root duration in frames.
+    pub duration_frames: u32,
+    /// Whether root playback loops.
+    #[serde(default)]
+    pub loops: bool,
+    /// Root component id.
+    #[serde(default = "default_root")]
+    pub root: String,
+    /// Root and reusable component definitions.
+    pub components: Vec<ComponentDef>,
+    /// Bitmap assets.
+    #[serde(default)]
+    pub assets: Vec<BitmapAsset>,
+    /// Wardrobe catalog.
+    #[serde(default)]
+    pub wardrobe: WardrobeCatalog,
+}
+
+/// Read-only stage view shared by editor projects and runtime packages.
+pub trait Stage {
+    /// Stage width in pixels.
+    fn stage_width(&self) -> u32;
+    /// Stage height in pixels.
+    fn stage_height(&self) -> u32;
+    /// Root frame rate.
+    fn stage_fps(&self) -> u32;
+    /// Root duration in frames.
+    fn stage_duration_frames(&self) -> u32;
+    /// Whether root playback loops.
+    fn stage_loops(&self) -> bool;
+    /// Root component id.
+    fn stage_root(&self) -> &str;
+    /// Component definitions.
+    fn stage_components(&self) -> &[ComponentDef];
+    /// Bitmap assets.
+    fn stage_assets(&self) -> &[BitmapAsset];
+    /// Wardrobe catalog.
+    fn stage_wardrobe(&self) -> &WardrobeCatalog;
+
+    /// Finds one component by id.
+    fn component(&self, id: &str) -> Option<&ComponentDef> {
+        self.stage_components().iter().find(|component| component.id == id)
+    }
+
+    /// Finds one asset by id.
+    fn asset(&self, id: &str) -> Option<&BitmapAsset> {
+        self.stage_assets().iter().find(|asset| asset.id == id)
+    }
+
+    /// Finds one wardrobe item by id.
+    fn wardrobe_item(&self, id: &str) -> Option<&WardrobeItem> {
+        self.stage_wardrobe().items.iter().find(|item| item.id == id)
+    }
+}
+
+macro_rules! impl_stage {
+    ($type:ty) => {
+        impl Stage for $type {
+            fn stage_width(&self) -> u32 {
+                self.width
+            }
+            fn stage_height(&self) -> u32 {
+                self.height
+            }
+            fn stage_fps(&self) -> u32 {
+                self.fps
+            }
+            fn stage_duration_frames(&self) -> u32 {
+                self.duration_frames
+            }
+            fn stage_loops(&self) -> bool {
+                self.loops
+            }
+            fn stage_root(&self) -> &str {
+                &self.root
+            }
+            fn stage_components(&self) -> &[ComponentDef] {
+                &self.components
+            }
+            fn stage_assets(&self) -> &[BitmapAsset] {
+                &self.assets
+            }
+            fn stage_wardrobe(&self) -> &WardrobeCatalog {
+                &self.wardrobe
+            }
+        }
+    };
+}
+
+impl_stage!(Project);
+impl_stage!(RuntimePackage);
+
+impl Project {
+    /// Creates a fresh project with an empty root component.
+    pub fn create(options: ProjectCreateOptions) -> Result<Self, Open2dError> {
+        if options.width == 0 || options.height == 0 {
+            return Err(Open2dError::invalid_input("project width and height must be positive"));
+        }
+        if options.fps == 0 {
+            return Err(Open2dError::invalid_input("project fps must be positive"));
+        }
+        if options.duration_frames == 0 {
+            return Err(Open2dError::invalid_input("project durationFrames must be positive"));
+        }
+        let root = ComponentDef {
+            id: "stage".to_owned(),
+            name: "Stage".to_owned(),
+            fps: options.fps,
+            duration_frames: options.duration_frames,
+            loops: options.loops,
+            layers: Vec::new(),
+            elements: Vec::new(),
+            labels: Vec::new(),
+            events: Vec::new(),
+            hit_regions: Vec::new(),
+            wardrobe_slots: Vec::new(),
+            default_outfit: BTreeMap::new(),
+        };
+        let project = Self {
+            schema: PROJECT_SCHEMA.to_owned(),
+            revision: 0,
+            name: if options.name.is_empty() { "Untitled".to_owned() } else { options.name },
+            width: options.width,
+            height: options.height,
+            fps: options.fps,
+            duration_frames: options.duration_frames,
+            loops: options.loops,
+            root: "stage".to_owned(),
+            components: vec![root],
+            assets: Vec::new(),
+            wardrobe: WardrobeCatalog::default(),
+        };
+        validate_stage(&project)?;
+        Ok(project)
+    }
+
+    /// Parses and validates a saved project JSON document.
+    pub fn open(json: &str) -> Result<Self, Open2dError> {
+        let project: Self = serde_json::from_str(json).map_err(|error| Open2dError::invalid_scene(format!("project json: {error}")))?;
+        if project.schema != PROJECT_SCHEMA {
+            return Err(Open2dError::invalid_scene(format!(
+                "unsupported project schema `{}`; expected `{PROJECT_SCHEMA}`",
+                project.schema
+            )));
+        }
+        validate_stage(&project)?;
+        Ok(project)
+    }
+
+    /// Serializes the project as canonical JSON text.
+    pub fn save(&self) -> Result<String, Open2dError> {
+        serde_json::to_string(self).map_err(Open2dError::from)
+    }
+
+    /// Publishes a self-contained runtime package without editor revision state.
+    pub fn publish(&self) -> RuntimePackage {
+        RuntimePackage {
+            schema: PACKAGE_SCHEMA.to_owned(),
+            name: self.name.clone(),
+            width: self.width,
+            height: self.height,
+            fps: self.fps,
+            duration_frames: self.duration_frames,
+            loops: self.loops,
+            root: self.root.clone(),
+            components: self.components.clone(),
+            assets: self.assets.clone(),
+            wardrobe: self.wardrobe.clone(),
+        }
+    }
+
+    /// Finds a component by id.
+    pub fn component(&self, id: &str) -> Option<&ComponentDef> {
+        Stage::component(self, id)
+    }
+
+    /// Finds a mutable component by id.
+    pub fn component_mut(&mut self, id: &str) -> Result<&mut ComponentDef, Open2dError> {
+        self.components
+            .iter_mut()
+            .find(|component| component.id == id)
+            .ok_or_else(|| Open2dError::not_found(format!("component `{id}` does not exist")))
+    }
+}
+
+impl RuntimePackage {
+    /// Parses and validates a published runtime package.
+    pub fn open(json: &str) -> Result<Self, Open2dError> {
+        let package: Self = serde_json::from_str(json).map_err(|error| Open2dError::invalid_scene(format!("runtime package json: {error}")))?;
+        if package.schema != PACKAGE_SCHEMA {
+            return Err(Open2dError::invalid_scene(format!(
+                "unsupported runtime package schema `{}`; expected `{PACKAGE_SCHEMA}`",
+                package.schema
+            )));
+        }
+        validate_stage(&package)?;
+        Ok(package)
+    }
+
+    /// Finds a component by id.
+    pub fn component(&self, id: &str) -> Option<&ComponentDef> {
+        Stage::component(self, id)
+    }
+}
+
+/// Validates invariants for both projects and runtime packages.
+pub fn validate_stage<S: Stage + ?Sized>(stage: &S) -> Result<(), Open2dError> {
+    if stage.stage_width() == 0 || stage.stage_height() == 0 {
+        return Err(Open2dError::invalid_scene("stage width and height must be positive"));
+    }
+    if stage.stage_fps() == 0 {
+        return Err(Open2dError::invalid_scene("stage fps must be positive"));
+    }
+    if stage.stage_duration_frames() == 0 {
+        return Err(Open2dError::invalid_scene("stage durationFrames must be positive"));
+    }
+    if stage.stage_components().is_empty() {
+        return Err(Open2dError::invalid_scene("stage needs at least one component"));
+    }
+    let mut component_ids = BTreeSet::new();
+    for component in stage.stage_components() {
+        if component.id.is_empty() {
+            return Err(Open2dError::invalid_scene("component id must not be empty"));
+        }
+        if !component_ids.insert(component.id.as_str()) {
+            return Err(Open2dError::invalid_scene(format!("duplicate component id `{}`", component.id)));
+        }
+        if component.fps == 0 {
+            return Err(Open2dError::invalid_scene(format!("component `{}` fps must be positive", component.id)));
+        }
+        if component.duration_frames == 0 {
+            return Err(Open2dError::invalid_scene(format!("component `{}` durationFrames must be positive", component.id)));
+        }
+    }
+    let root = stage
+        .component(stage.stage_root())
+        .ok_or_else(|| Open2dError::invalid_scene(format!("root component `{}` does not exist", stage.stage_root())))?;
+    if root.fps != stage.stage_fps() {
+        return Err(Open2dError::invalid_scene(format!(
+            "root component fps {} differs from stage fps {}",
+            root.fps,
+            stage.stage_fps()
+        )));
+    }
+    if root.duration_frames != stage.stage_duration_frames() {
+        return Err(Open2dError::invalid_scene(format!(
+            "root component durationFrames {} differs from stage durationFrames {}",
+            root.duration_frames,
+            stage.stage_duration_frames()
+        )));
+    }
+    for component in stage.stage_components() {
+        let mut element_ids = BTreeSet::new();
+        for element in &component.elements {
+            if element.id().is_empty() {
+                return Err(Open2dError::invalid_scene(format!("component `{}` has an element with an empty id", component.id)));
+            }
+            if !element_ids.insert(element.id()) {
+                return Err(Open2dError::invalid_scene(format!(
+                    "component `{}` has duplicate element id `{}`",
+                    component.id,
+                    element.id()
+                )));
+            }
+            if let Element::Instance { component: target, .. } = element
+                && stage.component(target).is_none()
+            {
+                return Err(Open2dError::invalid_scene(format!(
+                    "instance `{}` in `{}` references missing component `{target}`",
+                    element.id(),
+                    component.id
+                )));
+            }
+        }
+        let mut layer_ids = BTreeSet::new();
+        for layer in &component.layers {
+            if layer.id.is_empty() {
+                return Err(Open2dError::invalid_scene(format!("component `{}` has a layer with an empty id", component.id)));
+            }
+            if !layer_ids.insert(layer.id.as_str()) {
+                return Err(Open2dError::invalid_scene(format!(
+                    "component `{}` has duplicate layer id `{}`",
+                    component.id,
+                    layer.id
+                )));
+            }
+            for (frame, slot) in layer.frames.iter().enumerate() {
+                if let Some(element_id) = slot
+                    && component.element(element_id).is_none()
+                {
+                    return Err(Open2dError::invalid_scene(format!(
+                        "layer `{}` frame {frame} references missing element `{element_id}` in `{}`",
+                        layer.id, component.id
+                    )));
+                }
+            }
+            if layer.mask.is_some() {
+                // Masks are supported on direct vector and bitmap layers; an
+                // instance layer would need the mask applied after flattening.
+                for slot in &layer.frames {
+                    if let Some(element_id) = slot
+                        && matches!(component.element(element_id), Some(Element::Instance { .. }))
+                    {
+                        return Err(Open2dError::invalid_scene(format!(
+                            "layer `{}` in `{}` cannot mask an instance element",
+                            layer.id, component.id
+                        )));
+                    }
+                }
+            }
+        }
+        let mut label_names = BTreeSet::new();
+        for label in &component.labels {
+            if !label_names.insert(label.name.as_str()) {
+                return Err(Open2dError::invalid_scene(format!(
+                    "component `{}` has duplicate label `{}`",
+                    component.id, label.name
+                )));
+            }
+        }
+        let mut event_ids = BTreeSet::new();
+        for event in &component.events {
+            if event.id.is_empty() {
+                return Err(Open2dError::invalid_scene(format!("component `{}` has an event with an empty id", component.id)));
+            }
+            if !event_ids.insert(event.id.as_str()) {
+                return Err(Open2dError::invalid_scene(format!(
+                    "component `{}` has duplicate event id `{}`",
+                    component.id, event.id
+                )));
+            }
+            if event.frame >= component.duration_frames {
+                return Err(Open2dError::invalid_scene(format!(
+                    "event `{}` frame {} is outside `{}` duration {}",
+                    event.id, event.frame, component.id, component.duration_frames
+                )));
+            }
+        }
+        let mut region_ids = BTreeSet::new();
+        for region in &component.hit_regions {
+            if region.id.is_empty() {
+                return Err(Open2dError::invalid_scene(format!("component `{}` has a hit region with an empty id", component.id)));
+            }
+            if !region_ids.insert(region.id.as_str()) {
+                return Err(Open2dError::invalid_scene(format!(
+                    "component `{}` has duplicate hit region id `{}`",
+                    component.id, region.id
+                )));
+            }
+        }
+        let mut slots = BTreeSet::new();
+        for def in &component.wardrobe_slots {
+            if !slots.insert(def.slot) {
+                return Err(Open2dError::invalid_scene(format!(
+                    "component `{}` declares slot `{}` more than once",
+                    component.id,
+                    def.slot.as_str()
+                )));
+            }
+        }
+    }
+    // Reject instance reference cycles.
+    fn visit<S: Stage + ?Sized>(
+        stage: &S,
+        component_id: &str,
+        visiting: &mut BTreeSet<String>,
+        trail: &mut Vec<String>,
+    ) -> Result<(), Open2dError> {
+        if !visiting.insert(component_id.to_owned()) {
+            trail.push(component_id.to_owned());
+            return Err(Open2dError::invalid_scene(format!(
+                "component instance cycle: {}",
+                trail.join(" -> ")
+            )));
+        }
+        trail.push(component_id.to_owned());
+        if let Some(component) = stage.component(component_id) {
+            for element in &component.elements {
+                if let Element::Instance { component: target, .. } = element {
+                    visit(stage, target, visiting, trail)?;
+                }
+            }
+        }
+        trail.pop();
+        visiting.remove(component_id);
+        Ok(())
+    }
+    for component in stage.stage_components() {
+        let mut visiting: BTreeSet<String> = BTreeSet::new();
+        let mut trail = Vec::new();
+        visit(stage, &component.id, &mut visiting, &mut trail)?;
+    }
+    let mut asset_ids = BTreeSet::new();
+    for asset in stage.stage_assets() {
+        if !asset_ids.insert(asset.id.as_str()) {
+            return Err(Open2dError::invalid_scene(format!("duplicate asset id `{}`", asset.id)));
+        }
+        let expected = (asset.width as usize)
+            .checked_mul(asset.height as usize)
+            .and_then(|pixels| pixels.checked_mul(4))
+            .ok_or_else(|| Open2dError::invalid_scene(format!("asset `{}` dimensions overflow", asset.id)))?;
+        if asset.width == 0 || asset.height == 0 || asset.rgba.len() != expected {
+            return Err(Open2dError::invalid_scene(format!(
+                "asset `{}` expects {expected} RGBA bytes for {}x{}, got {}",
+                asset.id,
+                asset.width,
+                asset.height,
+                asset.rgba.len()
+            )));
+        }
+    }
+    let mut item_ids = BTreeSet::new();
+    for item in &stage.stage_wardrobe().items {
+        if item.id.is_empty() {
+            return Err(Open2dError::invalid_scene("wardrobe item id must not be empty"));
+        }
+        if !item_ids.insert(item.id.as_str()) {
+            return Err(Open2dError::invalid_scene(format!("duplicate wardrobe item id `{}`", item.id)));
+        }
+        if matches!(item.element, Element::Instance { .. }) {
+            return Err(Open2dError::invalid_scene(format!(
+                "wardrobe item `{}` must be a vector or bitmap element",
+                item.id
+            )));
+        }
+    }
+    // Bitmap layers must reference existing assets.
+    for component in stage.stage_components() {
+        for element in &component.elements {
+            if let Element::Bitmap { asset, id, .. } = element
+                && stage.asset(asset).is_none()
+            {
+                return Err(Open2dError::invalid_scene(format!(
+                    "bitmap element `{id}` in `{}` references missing asset `{asset}`",
+                    component.id
+                )));
+            }
+        }
+    }
+    for item in &stage.stage_wardrobe().items {
+        if let Element::Bitmap { asset, id, .. } = &item.element
+            && stage.asset(asset).is_none()
+        {
+            return Err(Open2dError::invalid_scene(format!(
+                "wardrobe item `{}` element `{id}` references missing asset `{asset}`",
+                item.id
+            )));
+        }
+    }
+    Ok(())
+}

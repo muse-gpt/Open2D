@@ -1,0 +1,32 @@
+[workspace]
+resolver = "2"
+members = [
+    "projects/open2d.rs/crates/open2d",
+    "projects/open2d.rs/crates/open2d-napi",
+    "projects/open2d.rs/crates/open2d-acceptance",
+]
+default-members = ["projects/open2d.rs/crates/open2d-napi"]
+
+[workspace.package]
+version = "0.0.1"
+edition = "2024"
+rust-version = "1.90"
+license = "Apache-2.0"
+authors = ["Open2D Authors"]
+repository = "https://github.com/muse-gpt/Open2D"
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# Cross-repo git dependencies must pin the full 40-character revision.
+wae = { git = "https://github.com/doki-land/wae-framework.git", rev = "f92f818fde7174154d77a87b55a5e44b367034c9", default-features = false }
+geometry = { git = "https://github.com/oovm/boost.rs.git", rev = "5fd11a5017890669c3884f468d66727915e7e95d" }
+media-types = { git = "https://github.com/oovm/boost.rs.git", rev = "5fd11a5017890669c3884f468d66727915e7e95d" }
+media-image = { git = "https://github.com/oovm/boost.rs.git", rev = "5fd11a5017890669c3884f468d66727915e7e95d" }
+media-raster = { git = "https://github.com/oovm/boost.rs.git", rev = "5fd11a5017890669c3884f468d66727915e7e95d" }
+media-canvas = { git = "https://github.com/oovm/boost.rs.git", rev = "5fd11a5017890669c3884f468d66727915e7e95d" }
+media-codec = { git = "https://github.com/oovm/boost.rs.git", rev = "5fd11a5017890669c3884f468d66727915e7e95d" }
+
+[profile.release]
+lto = true
+panic = "abort"

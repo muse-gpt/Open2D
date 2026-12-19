@@ -1,0 +1,19 @@
+[package]
+name = "open2d"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Open2D domain engine: 2D stage evaluation, runtime playback, rendering and wardrobe outfits"
+
+[dependencies]
+geometry = { workspace = true }
+media-types = { workspace = true }
+media-image = { workspace = true }
+media-raster = { workspace = true }
+media-canvas = { workspace = true }
+media-codec = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }

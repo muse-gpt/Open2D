@@ -1,0 +1,569 @@
+//! JSON command surface shared by native hosts and tests.
+
+use std::collections::BTreeMap;
+
+use serde::de::DeserializeOwned;
+use serde_json::{Value, json};
+
+use crate::Open2dError;
+use crate::eval::{evaluate, hit_test};
+use crate::model::{
+    BitmapAsset, ComponentDef, Element, FrameLabel, HitRegion, Layer, Mask, PACKAGE_SCHEMA, PROJECT_SCHEMA, Project,
+    ProjectCreateOptions, RuntimePackage, TimelineEvent, Tween, WardrobeItem, WardrobeSlot, WardrobeSlotDef, validate_stage,
+};
+use crate::runtime::{RuntimeState, validate_package};
+use crate::session::{Session, instance_outfit};
+
+fn req_str<'a>(value: &'a Value, key: &str) -> Result<&'a str, Open2dError> {
+    value
+        .get(key)
+        .and_then(Value::as_str)
+        .ok_or_else(|| Open2dError::invalid_input(format!("missing string field `{key}`")))
+}
+
+fn opt_str<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
+    value.get(key).and_then(Value::as_str)
+}
+
+fn req_u32(value: &Value, key: &str) -> Result<u32, Open2dError> {
+    let number = value
+        .get(key)
+        .and_then(Value::as_u64)
+        .ok_or_else(|| Open2dError::invalid_input(format!("missing integer field `{key}`")))?;
+    u32::try_from(number).map_err(|_| Open2dError::invalid_input(format!("field `{key}` is outside the u32 range")))
+}
+
+fn opt_u32(value: &Value, key: &str) -> Result<Option<u32>, Open2dError> {
+    match value.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(entry) => {
+            let number = entry
+                .as_u64()
+                .ok_or_else(|| Open2dError::invalid_input(format!("field `{key}` must be an integer")))?;
+            u32::try_from(number).map(Some).map_err(|_| Open2dError::invalid_input(format!("field `{key}` is outside the u32 range")))
+        }
+    }
+}
+
+fn req_f64(value: &Value, key: &str) -> Result<f64, Open2dError> {
+    value
+        .get(key)
+        .and_then(Value::as_f64)
+        .ok_or_else(|| Open2dError::invalid_input(format!("missing numeric field `{key}`")))
+}
+
+fn parse_field<T: DeserializeOwned>(value: &Value, key: &str) -> Result<T, Open2dError> {
+    let entry = value
+        .get(key)
+        .ok_or_else(|| Open2dError::invalid_input(format!("missing field `{key}`")))?;
+    serde_json::from_value(entry.clone()).map_err(|error| Open2dError::invalid_input(format!("field `{key}`: {error}")))
+}
+
+fn parse_optional_field<T: DeserializeOwned>(value: &Value, key: &str) -> Result<Option<T>, Open2dError> {
+    match value.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(entry) => serde_json::from_value(entry.clone())
+            .map(Some)
+            .map_err(|error| Open2dError::invalid_input(format!("field `{key}`: {error}"))),
+    }
+}
+
+fn parse_project_value(value: &Value) -> Result<Project, Open2dError> {
+    if let Some(text) = value.as_str() {
+        return Project::open(text);
+    }
+    let project: Project = serde_json::from_value(value.clone())
+        .map_err(|error| Open2dError::invalid_scene(format!("project json: {error}")))?;
+    if project.schema != PROJECT_SCHEMA {
+        return Err(Open2dError::invalid_scene(format!(
+            "unsupported project schema `{}`; expected `{PROJECT_SCHEMA}`",
+            project.schema
+        )));
+    }
+    validate_stage(&project)?;
+    Ok(project)
+}
+
+fn project_field(request: &Value) -> Result<Project, Open2dError> {
+    let entry = request
+        .get("project")
+        .ok_or_else(|| Open2dError::invalid_input("missing field `project`"))?;
+    parse_project_value(entry)
+}
+
+fn parse_package_value(value: &Value) -> Result<RuntimePackage, Open2dError> {
+    if let Some(text) = value.as_str() {
+        return RuntimePackage::open(text);
+    }
+    let package: RuntimePackage = serde_json::from_value(value.clone())
+        .map_err(|error| Open2dError::invalid_scene(format!("runtime package json: {error}")))?;
+    if package.schema != PACKAGE_SCHEMA {
+        return Err(Open2dError::invalid_scene(format!(
+            "unsupported runtime package schema `{}`; expected `{PACKAGE_SCHEMA}`",
+            package.schema
+        )));
+    }
+    validate_package(&package)?;
+    Ok(package)
+}
+
+fn package_field(request: &Value) -> Result<RuntimePackage, Open2dError> {
+    let entry = request
+        .get("package")
+        .ok_or_else(|| Open2dError::invalid_input("missing field `package`"))?;
+    parse_package_value(entry)
+}
+
+fn state_field(request: &Value) -> Result<RuntimeState, Open2dError> {
+    let entry = request
+        .get("state")
+        .ok_or_else(|| Open2dError::invalid_input("missing field `state`"))?;
+    serde_json::from_value(entry.clone()).map_err(|error| Open2dError::invalid_input(format!("field `state`: {error}")))
+}
+
+fn session_field(request: &Value) -> Result<Session, Open2dError> {
+    let entry = request
+        .get("session")
+        .ok_or_else(|| Open2dError::invalid_input("missing field `session`"))?;
+    serde_json::from_value(entry.clone()).map_err(|error| Open2dError::invalid_input(format!("field `session`: {error}")))
+}
+
+fn summary(project: &Project) -> Value {
+    let layers: usize = project.components.iter().map(|component| component.layers.len()).sum();
+    let elements: usize = project.components.iter().map(|component| component.elements.len()).sum();
+    let labels: usize = project.components.iter().map(|component| component.labels.len()).sum();
+    let events: usize = project.components.iter().map(|component| component.events.len()).sum();
+    let hit_regions: usize = project.components.iter().map(|component| component.hit_regions.len()).sum();
+    json!({
+        "name": project.name,
+        "revision": project.revision,
+        "width": project.width,
+        "height": project.height,
+        "fps": project.fps,
+        "durationFrames": project.duration_frames,
+        "loops": project.loops,
+        "root": project.root,
+        "components": project.components.len(),
+        "assets": project.assets.len(),
+        "layers": layers,
+        "elements": elements,
+        "labels": labels,
+        "events": events,
+        "hitRegions": hit_regions,
+        "wardrobeItems": project.wardrobe.items.len(),
+    })
+}
+
+fn apply_edit<F>(mut project: Project, base: Option<u32>, edit: F) -> Result<Value, Open2dError>
+where
+    F: FnOnce(&mut Project) -> Result<(), Open2dError>,
+{
+    if let Some(base) = base
+        && base != project.revision
+    {
+        return Err(Open2dError::stale(format!(
+            "project revision {} does not match base revision {base}",
+            project.revision
+        )));
+    }
+    let revision = project
+        .revision
+        .checked_add(1)
+        .ok_or_else(|| Open2dError::internal("project revision overflow"))?;
+    edit(&mut project)?;
+    project.revision = revision;
+    validate_stage(&project)?;
+    Ok(json!({ "project": project, "revision": project.revision }))
+}
+
+/// Executes one JSON command and returns the JSON result text.
+pub fn execute(request_json: &str) -> Result<String, Open2dError> {
+    let request: Value =
+        serde_json::from_str(request_json).map_err(|error| Open2dError::invalid_input(format!("request json: {error}")))?;
+    let cmd = req_str(&request, "cmd")?;
+    let result = match cmd {
+        "version" => json!({ "version": crate::version() }),
+        "project.create" => {
+            let options = ProjectCreateOptions {
+                name: opt_str(&request, "name").unwrap_or_default().to_owned(),
+                width: req_u32(&request, "width")?,
+                height: req_u32(&request, "height")?,
+                fps: req_u32(&request, "fps")?,
+                duration_frames: req_u32(&request, "durationFrames")?,
+                loops: request.get("loops").and_then(Value::as_bool).unwrap_or(false),
+            };
+            let project = Project::create(options)?;
+            json!({ "project": project })
+        }
+        "project.open" => {
+            let text = req_str(&request, "json")?;
+            let project = Project::open(text)?;
+            let info = summary(&project);
+            json!({ "project": project, "summary": info })
+        }
+        "project.save" => {
+            let project = project_field(&request)?;
+            json!({ "json": project.save()? })
+        }
+        "project.summary" => {
+            let project = project_field(&request)?;
+            json!({ "summary": summary(&project) })
+        }
+        "project.publish" => {
+            let project = project_field(&request)?;
+            json!({ "package": project.publish() })
+        }
+        "project.evaluate" => {
+            let project = project_field(&request)?;
+            let frame = req_u32(&request, "frame")?;
+            json!({ "table": evaluate(&project, frame)? })
+        }
+        "project.hitTest" => {
+            let project = project_field(&request)?;
+            let frame = req_u32(&request, "frame")?;
+            let x = req_f64(&request, "x")? as f32;
+            let y = req_f64(&request, "y")? as f32;
+            json!({ "hit": hit_test(&project, frame, x, y)? })
+        }
+        "project.addComponent" => {
+            let project = project_field(&request)?;
+            let component: ComponentDef = parse_field(&request, "component")?;
+            let base = opt_u32(&request, "baseRevision")?;
+            apply_edit(project, base, |project| {
+                if project.components.iter().any(|entry| entry.id == component.id) {
+                    return Err(Open2dError::invalid_input(format!("component `{}` already exists", component.id)));
+                }
+                project.components.push(component);
+                Ok(())
+            })?
+        }
+        "project.addAsset" => {
+            let project = project_field(&request)?;
+            let asset: BitmapAsset = parse_field(&request, "asset")?;
+            let base = opt_u32(&request, "baseRevision")?;
+            apply_edit(project, base, |project| {
+                if project.assets.iter().any(|entry| entry.id == asset.id) {
+                    return Err(Open2dError::invalid_input(format!("asset `{}` already exists", asset.id)));
+                }
+                project.assets.push(asset);
+                Ok(())
+            })?
+        }
+        "project.addElement" => {
+            let project = project_field(&request)?;
+            let component = req_str(&request, "component")?.to_owned();
+            let element: Element = parse_field(&request, "element")?;
+            let base = opt_u32(&request, "baseRevision")?;
+            apply_edit(project, base, |project| {
+                let target = project.component_mut(&component)?;
+                if target.elements.iter().any(|entry| entry.id() == element.id()) {
+                    return Err(Open2dError::invalid_input(format!("element `{}` already exists", element.id())));
+                }
+                target.elements.push(element);
+                Ok(())
+            })?
+        }
+        "project.addLayer" => {
+            let project = project_field(&request)?;
+            let component = req_str(&request, "component")?.to_owned();
+            let layer: Layer = parse_field(&request, "layer")?;
+            let base = opt_u32(&request, "baseRevision")?;
+            apply_edit(project, base, |project| {
+                let target = project.component_mut(&component)?;
+                if target.layers.iter().any(|entry| entry.id == layer.id) {
+                    return Err(Open2dError::invalid_input(format!("layer `{}` already exists", layer.id)));
+                }
+                target.layers.push(layer);
+                Ok(())
+            })?
+        }
+        "project.setLayerFrame" => {
+            let project = project_field(&request)?;
+            let component = req_str(&request, "component")?.to_owned();
+            let layer_id = req_str(&request, "layer")?.to_owned();
+            let frame = req_u32(&request, "frame")?;
+            let element = match request.get("element") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(id)) => Some(id.clone()),
+                Some(_) => return Err(Open2dError::invalid_input("field `element` must be a string or null")),
+            };
+            let base = opt_u32(&request, "baseRevision")?;
+            apply_edit(project, base, |project| {
+                let target = project.component_mut(&component)?;
+                if frame >= target.duration_frames {
+                    return Err(Open2dError::invalid_input(format!(
+                        "frame {frame} is outside component `{component}` duration {}",
+                        target.duration_frames
+                    )));
+                }
+                if let Some(element_id) = &element
+                    && target.element(element_id).is_none()
+                {
+                    return Err(Open2dError::not_found(format!(
+                        "element `{element_id}` does not exist in component `{component}`"
+                    )));
+                }
+                let layer = target
+                    .layers
+                    .iter_mut()
+                    .find(|layer| layer.id == layer_id)
+                    .ok_or_else(|| Open2dError::not_found(format!("layer `{layer_id}` does not exist in `{component}`")))?;
+                let length = layer.frames.len().max(frame as usize + 1);
+                layer.frames.resize(length, None);
+                layer.frames[frame as usize] = element;
+                Ok(())
+            })?
+        }
+        "project.setLayerTween" => {
+            let project = project_field(&request)?;
+            let component = req_str(&request, "component")?.to_owned();
+            let layer_id = req_str(&request, "layer")?.to_owned();
+            let tween: Option<Tween> = parse_optional_field(&request, "tween")?;
+            let base = opt_u32(&request, "baseRevision")?;
+            apply_edit(project, base, |project| {
+                let target = project.component_mut(&component)?;
+                let layer = target
+                    .layers
+                    .iter_mut()
+                    .find(|layer| layer.id == layer_id)
+                    .ok_or_else(|| Open2dError::not_found(format!("layer `{layer_id}` does not exist in `{component}`")))?;
+                layer.tween = tween;
+                Ok(())
+            })?
+        }
+        "project.setLayerMask" => {
+            let project = project_field(&request)?;
+            let component = req_str(&request, "component")?.to_owned();
+            let layer_id = req_str(&request, "layer")?.to_owned();
+            let mask: Option<Mask> = parse_optional_field(&request, "mask")?;
+            let base = opt_u32(&request, "baseRevision")?;
+            apply_edit(project, base, |project| {
+                let target = project.component_mut(&component)?;
+                let layer = target
+                    .layers
+                    .iter_mut()
+                    .find(|layer| layer.id == layer_id)
+                    .ok_or_else(|| Open2dError::not_found(format!("layer `{layer_id}` does not exist in `{component}`")))?;
+                layer.mask = mask;
+                Ok(())
+            })?
+        }
+        "project.addLabel" => {
+            let project = project_field(&request)?;
+            let component = req_str(&request, "component")?.to_owned();
+            let label: FrameLabel = parse_field(&request, "label")?;
+            let base = opt_u32(&request, "baseRevision")?;
+            apply_edit(project, base, |project| {
+                let target = project.component_mut(&component)?;
+                if target.labels.iter().any(|entry| entry.name == label.name) {
+                    return Err(Open2dError::invalid_input(format!("label `{}` already exists", label.name)));
+                }
+                target.labels.push(label);
+                Ok(())
+            })?
+        }
+        "project.addEvent" => {
+            let project = project_field(&request)?;
+            let component = req_str(&request, "component")?.to_owned();
+            let event: TimelineEvent = parse_field(&request, "event")?;
+            let base = opt_u32(&request, "baseRevision")?;
+            apply_edit(project, base, |project| {
+                let target = project.component_mut(&component)?;
+                if target.events.iter().any(|entry| entry.id == event.id) {
+                    return Err(Open2dError::invalid_input(format!("event `{}` already exists", event.id)));
+                }
+                target.events.push(event);
+                Ok(())
+            })?
+        }
+        "project.addHitRegion" => {
+            let project = project_field(&request)?;
+            let component = req_str(&request, "component")?.to_owned();
+            let region: HitRegion = parse_field(&request, "region")?;
+            let base = opt_u32(&request, "baseRevision")?;
+            apply_edit(project, base, |project| {
+                let target = project.component_mut(&component)?;
+                if target.hit_regions.iter().any(|entry| entry.id == region.id) {
+                    return Err(Open2dError::invalid_input(format!("hit region `{}` already exists", region.id)));
+                }
+                target.hit_regions.push(region);
+                Ok(())
+            })?
+        }
+        "project.addWardrobeItem" => {
+            let project = project_field(&request)?;
+            let item: WardrobeItem = parse_field(&request, "item")?;
+            let base = opt_u32(&request, "baseRevision")?;
+            apply_edit(project, base, |project| {
+                if project.wardrobe.items.iter().any(|entry| entry.id == item.id) {
+                    return Err(Open2dError::invalid_input(format!("wardrobe item `{}` already exists", item.id)));
+                }
+                project.wardrobe.items.push(item);
+                Ok(())
+            })?
+        }
+        "project.setWardrobeSlots" => {
+            let project = project_field(&request)?;
+            let component = req_str(&request, "component")?.to_owned();
+            let slots: Vec<WardrobeSlotDef> = parse_field(&request, "slots")?;
+            let default_outfit: Option<BTreeMap<WardrobeSlot, Option<String>>> = parse_optional_field(&request, "defaultOutfit")?;
+            let base = opt_u32(&request, "baseRevision")?;
+            apply_edit(project, base, |project| {
+                let target = project.component_mut(&component)?;
+                target.wardrobe_slots = slots;
+                if let Some(defaults) = default_outfit {
+                    target.default_outfit = defaults;
+                }
+                Ok(())
+            })?
+        }
+        "runtime.create" => {
+            let package = package_field(&request)?;
+            let state = RuntimeState::from_package(&package)?;
+            json!({ "state": state })
+        }
+        "runtime.evaluate" => {
+            let package = package_field(&request)?;
+            let frame = req_u32(&request, "frame")?;
+            json!({ "table": evaluate(&package, frame)? })
+        }
+        "runtime.advance" => {
+            let package = package_field(&request)?;
+            let mut state = state_field(&request)?;
+            let to = req_f64(&request, "to")?;
+            let events = state.advance(&package, to)?;
+            json!({ "state": state, "events": events })
+        }
+        "runtime.seek" => {
+            let package = package_field(&request)?;
+            let mut state = state_field(&request)?;
+            let frame = req_f64(&request, "frame")?;
+            let table = state.seek(&package, frame)?;
+            json!({ "state": state, "table": table, "frame": state.frame(&package), "cycle": state.cycle(&package) })
+        }
+        "runtime.scrub" => {
+            let package = package_field(&request)?;
+            let frame = req_f64(&request, "frame")?;
+            let table = match request.get("state") {
+                Some(Value::Null) | None => {
+                    if !frame.is_finite() {
+                        return Err(Open2dError::invalid_input("scrub frame must be finite"));
+                    }
+                    evaluate(&package, frame.max(0.0).floor() as u32)?
+                }
+                Some(_) => state_field(&request)?.scrub(&package, frame)?,
+            };
+            json!({ "table": table })
+        }
+        "runtime.hitTest" => {
+            let package = package_field(&request)?;
+            let state = state_field(&request)?;
+            let x = req_f64(&request, "x")? as f32;
+            let y = req_f64(&request, "y")? as f32;
+            let hit = state.hit_test(&package, x, y)?;
+            json!({ "hit": hit, "frame": state.frame(&package), "cycle": state.cycle(&package) })
+        }
+        "runtime.click" => {
+            let package = package_field(&request)?;
+            let mut state = state_field(&request)?;
+            let x = req_f64(&request, "x")? as f32;
+            let y = req_f64(&request, "y")? as f32;
+            let result = state.click(&package, x, y)?;
+            json!({ "state": state, "result": result })
+        }
+        "runtime.info" => {
+            let package = package_field(&request)?;
+            let state = state_field(&request)?;
+            json!({
+                "position": state.position(),
+                "frame": state.frame(&package),
+                "cycle": state.cycle(&package),
+                "log": state.log,
+            })
+        }
+        "runtime.eventLog" => {
+            let state = state_field(&request)?;
+            json!({ "log": state.log })
+        }
+        "session.create" => {
+            let project = project_field(&request)?;
+            let playhead = match request.get("playhead") {
+                None | Some(Value::Null) => 0.0,
+                Some(_) => req_f64(&request, "playhead")?,
+            };
+            let selection = opt_str(&request, "selection").map(str::to_owned);
+            let session = Session::create(project, playhead, selection)?;
+            json!({ "session": session })
+        }
+        "session.seek" => {
+            let mut session = session_field(&request)?;
+            let frame = req_f64(&request, "frame")?;
+            session.seek(frame)?;
+            json!({ "session": session })
+        }
+        "session.select" => {
+            let mut session = session_field(&request)?;
+            session.select(opt_str(&request, "instance").map(str::to_owned));
+            json!({ "session": session })
+        }
+        "session.setProject" => {
+            let mut session = session_field(&request)?;
+            let project = project_field(&request)?;
+            session.set_project(project)?;
+            json!({ "session": session })
+        }
+        "session.beginWardrobe" => {
+            let mut session = session_field(&request)?;
+            let instance = req_str(&request, "instance")?;
+            let outfit = session.begin_wardrobe(instance)?;
+            json!({ "session": session, "outfit": outfit })
+        }
+        "session.equip" => {
+            let mut session = session_field(&request)?;
+            let slot = WardrobeSlot::parse(req_str(&request, "slot")?)?;
+            let item = req_str(&request, "item")?;
+            let outfit = session.equip(slot, item)?;
+            json!({ "session": session, "outfit": outfit })
+        }
+        "session.unequip" => {
+            let mut session = session_field(&request)?;
+            let slot = WardrobeSlot::parse(req_str(&request, "slot")?)?;
+            let outfit = session.unequip(slot)?;
+            json!({ "session": session, "outfit": outfit })
+        }
+        "session.cancelWardrobe" => {
+            let mut session = session_field(&request)?;
+            let outfit = session.cancel_wardrobe()?;
+            json!({ "session": session, "outfit": outfit })
+        }
+        "session.commitWardrobe" => {
+            let mut session = session_field(&request)?;
+            let outfit = session.commit_wardrobe()?;
+            json!({ "session": session, "outfit": outfit })
+        }
+        "session.evaluate" => {
+            let session = session_field(&request)?;
+            json!({ "table": session.frame_table()? })
+        }
+        "session.info" => {
+            let session = session_field(&request)?;
+            json!({
+                "playhead": session.playhead,
+                "selection": session.selection,
+                "revision": session.project.revision,
+                "pending": session.pending.is_some(),
+            })
+        }
+        "session.project" => {
+            let session = session_field(&request)?;
+            json!({ "project": session.project })
+        }
+        "wardrobe.outfit" => {
+            let project = project_field(&request)?;
+            let instance = req_str(&request, "instance")?;
+            json!({ "outfit": instance_outfit(&project, instance)? })
+        }
+        other => return Err(Open2dError::invalid_input(format!("unknown command `{other}`"))),
+    };
+    Ok(serde_json::to_string(&result)?)
+}

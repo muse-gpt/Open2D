@@ -1,4 +1,20 @@
+# OS
+
+# IDE
 .idea/
 *.iml
 .vscode/
 .vs/
+.reference/
+
+# Rust
+.cargo/
+target/
+
+# TypeScript
+node_modules/
+dist/
+out/
+*.node
+*.wasm
+_screenshots/

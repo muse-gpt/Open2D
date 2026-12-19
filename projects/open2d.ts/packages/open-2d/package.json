@@ -1,0 +1,31 @@
+{
+    "name": "@wae/open-2d",
+    "version": "0.0.1",
+    "description": "Two-dimensional animation stage, runtime playback, rendering and wardrobe outfits",
+    "license": "Apache-2.0",
+    "type": "module",
+    "main": "./dist/index.js",
+    "types": "./dist/index.d.ts",
+    "exports": {
+        ".": { "types": "./dist/index.d.ts", "import": "./dist/index.js" }
+    },
+    "files": ["dist", "readme.md", "License.md"],
+    "scripts": {
+        "build": "tsc -p tsconfig.json",
+        "typecheck": "tsc -p tsconfig.json --noEmit",
+        "test": "node --test test/a1.test.mjs test/wardrobe.test.mjs"
+    },
+    "engines": { "node": ">=18" },
+    "repository": {
+        "type": "git",
+        "url": "git+https://github.com/muse-gpt/Open2D.git",
+        "directory": "projects/open2d.ts/packages/open-2d"
+    },
+    "optionalDependencies": {
+        "@wae/open-2d-win32-x64": "workspace:*"
+    },
+    "devDependencies": {
+        "@types/node": "^22.20.4",
+        "typescript": "^5.9.2"
+    }
+}

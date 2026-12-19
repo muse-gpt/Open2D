@@ -1,0 +1,494 @@
+/**
+ * `@wae/open-2d` — two-dimensional animation stage, runtime playback, rendering
+ * and paper-doll wardrobe outfits.
+ */
+import { native } from './native.js';
+import type {
+    BitmapAsset,
+    ClickResult,
+    ComponentDef,
+    Element,
+    EmittedEvent,
+    FrameLabel,
+    FrameTable,
+    HitRegion,
+    HitResult,
+    Layer,
+    Mask,
+    OutfitView,
+    ProjectCreateOptions,
+    ProjectData,
+    ProjectSummary,
+    RuntimeInfo,
+    RuntimePackageData,
+    RuntimeStateData,
+    SessionData,
+    SessionInfo,
+    TimelineEvent,
+    Tween,
+    WardrobeItem,
+    WardrobeSlot,
+    WardrobeSlotDef,
+} from './types.js';
+
+export type * from './types.js';
+export { native } from './native.js';
+export type { BuildInfo, NativeBinding } from './native.js';
+
+function call<T>(request: Record<string, unknown>): T {
+    return JSON.parse(native.command(JSON.stringify(request))) as T;
+}
+
+function clone<T>(value: T): T {
+    return JSON.parse(JSON.stringify(value)) as T;
+}
+
+interface RenderAnswer {
+    width: number;
+    height: number;
+    pngBase64: string;
+}
+
+function decodeRender(json: string): Uint8Array {
+    const answer = JSON.parse(json) as RenderAnswer;
+    return new Uint8Array(Buffer.from(answer.pngBase64, 'base64'));
+}
+
+/** Library version of the loaded native binding. */
+export function version(): string {
+    return call<{ version: string }>({ cmd: 'version' }).version;
+}
+
+/** An editable Open2D project. Every accepted edit bumps the revision. */
+export class Project {
+    private state: ProjectData;
+
+    private constructor(data: ProjectData) {
+        this.state = data;
+    }
+
+    /** Creates a fresh project with an empty root component. */
+    static create(options: ProjectCreateOptions): Project {
+        const result = call<{ project: ProjectData }>({ cmd: 'project.create', ...options });
+        return new Project(result.project);
+    }
+
+    /** Opens a saved project JSON document. */
+    static open(json: string): Project {
+        const result = call<{ project: ProjectData; summary: ProjectSummary }>({ cmd: 'project.open', json });
+        return new Project(result.project);
+    }
+
+    /** Re-validates a project data object as a fresh project instance. */
+    static fromData(data: ProjectData): Project {
+        return Project.open(JSON.stringify(data));
+    }
+
+    /** Current revision. */
+    get revision(): number {
+        return this.state.revision;
+    }
+
+    /** Stage width in pixels. */
+    get width(): number {
+        return this.state.width;
+    }
+
+    /** Stage height in pixels. */
+    get height(): number {
+        return this.state.height;
+    }
+
+    /** Root frame rate. */
+    get fps(): number {
+        return this.state.fps;
+    }
+
+    /** Root duration in frames. */
+    get durationFrames(): number {
+        return this.state.durationFrames;
+    }
+
+    /** Whether root playback loops. */
+    get loops(): boolean {
+        return this.state.loops;
+    }
+
+    /** A defensive copy of the project state. */
+    get data(): ProjectData {
+        return clone(this.state);
+    }
+
+    /** Serialized project JSON text. */
+    save(): string {
+        return call<{ json: string }>({ cmd: 'project.save', project: this.state }).json;
+    }
+
+    /** Summary counts of the current project revision. */
+    summary(): ProjectSummary {
+        return call<{ summary: ProjectSummary }>({ cmd: 'project.summary', project: this.state }).summary;
+    }
+
+    /** Publishes a self-contained runtime package without editor revision state. */
+    publish(): RuntimePackageData {
+        return call<{ package: RuntimePackageData }>({ cmd: 'project.publish', project: this.state }).package;
+    }
+
+    private edit<T extends Record<string, unknown>>(cmd: string, fields: T): this {
+        const result = call<{ project: ProjectData }>({ cmd, project: this.state, ...fields });
+        this.state = result.project;
+        return this;
+    }
+
+    /** Adds a reusable component definition. */
+    addComponent(component: ComponentDef): this {
+        return this.edit('project.addComponent', { component });
+    }
+
+    /** Adds a bitmap asset. */
+    addAsset(asset: BitmapAsset): this {
+        return this.edit('project.addAsset', { asset });
+    }
+
+    /** Adds a vector, bitmap or instance element to a component. */
+    addElement(component: string, element: Element): this {
+        return this.edit('project.addElement', { component, element });
+    }
+
+    /** Adds a layer to a component. */
+    addLayer(component: string, layer: Layer): this {
+        return this.edit('project.addLayer', { component, layer });
+    }
+
+    /** Assigns an element id (or empty frame) to one layer frame. */
+    setLayerFrame(component: string, layer: string, frame: number, element: string | null): this {
+        return this.edit('project.setLayerFrame', { component, layer, frame, element });
+    }
+
+    /** Sets or clears a layer tween. */
+    setLayerTween(component: string, layer: string, tween: Tween | null): this {
+        return this.edit('project.setLayerTween', { component, layer, tween });
+    }
+
+    /** Sets or clears a layer mask. */
+    setLayerMask(component: string, layer: string, mask: Mask | null): this {
+        return this.edit('project.setLayerMask', { component, layer, mask });
+    }
+
+    /** Adds a frame label. */
+    addLabel(component: string, label: FrameLabel): this {
+        return this.edit('project.addLabel', { component, label });
+    }
+
+    /** Adds a timeline event. */
+    addEvent(component: string, event: TimelineEvent): this {
+        return this.edit('project.addEvent', { component, event });
+    }
+
+    /** Adds an interactive hit region. */
+    addHitRegion(component: string, region: HitRegion): this {
+        return this.edit('project.addHitRegion', { component, region });
+    }
+
+    /** Adds a wardrobe item to the project catalog. */
+    addWardrobeItem(item: WardrobeItem): this {
+        return this.edit('project.addWardrobeItem', { item });
+    }
+
+    /** Declares wardrobe slots and an optional default outfit on a component. */
+    setWardrobeSlots(
+        component: string,
+        slots: WardrobeSlotDef[],
+        defaultOutfit?: Partial<Record<WardrobeSlot, string | null>>,
+    ): this {
+        return this.edit('project.setWardrobeSlots', {
+            component,
+            slots,
+            ...(defaultOutfit === undefined ? {} : { defaultOutfit }),
+        });
+    }
+
+    /** Evaluates one root frame without mutating state. */
+    frameTable(frame: number): FrameTable {
+        return call<{ table: FrameTable }>({ cmd: 'project.evaluate', project: this.state, frame }).table;
+    }
+
+    /** Hit tests one stage point at one root frame. */
+    hitTest(frame: number, x: number, y: number): HitResult | null {
+        return call<{ hit: HitResult | null }>({ cmd: 'project.hitTest', project: this.state, frame, x, y }).hit;
+    }
+
+    /** Renders one root frame to PNG bytes through the native engine. */
+    renderPng(frame: number): Uint8Array {
+        return decodeRender(native.renderPng(JSON.stringify({ project: this.state, frame })));
+    }
+}
+
+/** A playable runtime instance over a published package. */
+export class Runtime {
+    private pkg: RuntimePackageData;
+    private currentState: RuntimeStateData;
+
+    private constructor(pkg: RuntimePackageData, state: RuntimeStateData) {
+        this.pkg = pkg;
+        this.currentState = state;
+    }
+
+    /** Loads a published runtime package; the editor project is not needed. */
+    static fromPackage(pkg: RuntimePackageData | string): Runtime {
+        const data = typeof pkg === 'string' ? (JSON.parse(pkg) as RuntimePackageData) : pkg;
+        const state = call<{ state: RuntimeStateData }>({ cmd: 'runtime.create', package: data }).state;
+        return new Runtime(data, state);
+    }
+
+    /** Publishes a project and loads the resulting package. */
+    static fromProject(project: Project): Runtime {
+        return Runtime.fromPackage(project.publish());
+    }
+
+    /** Defensive copy of the loaded package. */
+    get package(): RuntimePackageData {
+        return clone(this.pkg);
+    }
+
+    /** Defensive copy of the playback state. */
+    get state(): RuntimeStateData {
+        return clone(this.currentState);
+    }
+
+    /** Current runtime info: global cursor, local frame, cycle and event log. */
+    info(): RuntimeInfo {
+        return call<RuntimeInfo>({ cmd: 'runtime.info', package: this.pkg, state: this.currentState });
+    }
+
+    /** Global cursor position in root frames. */
+    get position(): number {
+        return this.info().position;
+    }
+
+    /** Root-local frame at the current cursor. */
+    get frame(): number {
+        return this.info().frame;
+    }
+
+    /** Loop cycle at the current cursor. */
+    get cycle(): number {
+        return this.info().cycle;
+    }
+
+    /** Ordered external event log since runtime creation. */
+    get log(): EmittedEvent[] {
+        return this.info().log;
+    }
+
+    /** Evaluates one root frame purely. */
+    evaluate(frame: number): FrameTable {
+        return call<{ table: FrameTable }>({ cmd: 'runtime.evaluate', package: this.pkg, frame }).table;
+    }
+
+    /** Scrubs one frame without moving the cursor or emitting events. */
+    scrub(frame: number): FrameTable {
+        return call<{ table: FrameTable }>({ cmd: 'runtime.scrub', package: this.pkg, state: this.currentState, frame }).table;
+    }
+
+    /** Advances forward and returns events in `(last, now]`; backward movement is silent. */
+    advance(to: number): EmittedEvent[] {
+        const result = call<{ state: RuntimeStateData; events: EmittedEvent[] }>({
+            cmd: 'runtime.advance',
+            package: this.pkg,
+            state: this.currentState,
+            to,
+        });
+        this.currentState = result.state;
+        return result.events;
+    }
+
+    /** Moves the cursor without emitting events. */
+    seek(frame: number): FrameTable {
+        const result = call<{ state: RuntimeStateData; table: FrameTable }>({
+            cmd: 'runtime.seek',
+            package: this.pkg,
+            state: this.currentState,
+            frame,
+        });
+        this.currentState = result.state;
+        return result.table;
+    }
+
+    /** Hit tests one stage point at the current frame. */
+    hitTest(x: number, y: number): HitResult | null {
+        return call<{ hit: HitResult | null }>({ cmd: 'runtime.hitTest', package: this.pkg, state: this.currentState, x, y }).hit;
+    }
+
+    /** Clicks one stage point; jump regions move the cursor without emitting timeline events. */
+    click(x: number, y: number): ClickResult {
+        const result = call<{ state: RuntimeStateData; result: ClickResult }>({
+            cmd: 'runtime.click',
+            package: this.pkg,
+            state: this.currentState,
+            x,
+            y,
+        });
+        this.currentState = result.state;
+        return result.result;
+    }
+
+    /** Renders one frame of the package to PNG bytes. */
+    renderPng(frame: number = this.frame): Uint8Array {
+        return decodeRender(native.renderPng(JSON.stringify({ package: this.pkg, frame })));
+    }
+}
+
+/** Editor session state with playhead, selection and cancelable wardrobe work. */
+export class Session {
+    private state: SessionData;
+
+    private constructor(state: SessionData) {
+        this.state = state;
+    }
+
+    /** Creates a session around a project. */
+    static create(project: Project, options: { playhead?: number; selection?: string | null } = {}): Session {
+        const result = call<{ session: SessionData }>({
+            cmd: 'session.create',
+            project: project.data,
+            playhead: options.playhead ?? 0,
+            selection: options.selection ?? null,
+        });
+        return new Session(result.session);
+    }
+
+    /** Defensive copy of the session state. */
+    get data(): SessionData {
+        return clone(this.state);
+    }
+
+    /** Current playhead in root frames. */
+    get playhead(): number {
+        return this.state.playhead;
+    }
+
+    /** Current selection path. */
+    get selection(): string | null {
+        return this.state.selection;
+    }
+
+    /** Project revision inside the session. */
+    get revision(): number {
+        return this.state.project.revision;
+    }
+
+    /** Whether a wardrobe transaction is pending. */
+    get pending(): boolean {
+        return this.state.pending !== null;
+    }
+
+    /** Returns the project carried by the session. */
+    project(): Project {
+        return Project.fromData(this.state.project);
+    }
+
+    /** Session info snapshot. */
+    info(): SessionInfo {
+        return call<SessionInfo>({ cmd: 'session.info', session: this.state });
+    }
+
+    /** Moves the playhead. */
+    seek(frame: number): this {
+        const result = call<{ session: SessionData }>({ cmd: 'session.seek', session: this.state, frame });
+        this.state = result.session;
+        return this;
+    }
+
+    /** Sets or clears the selection. */
+    select(instance: string | null): this {
+        const result = call<{ session: SessionData }>({ cmd: 'session.select', session: this.state, instance });
+        this.state = result.session;
+        return this;
+    }
+
+    /** Replaces the session project while keeping playhead, selection and pending work. */
+    setProject(project: Project): this {
+        const result = call<{ session: SessionData }>({ cmd: 'session.setProject', session: this.state, project: project.data });
+        this.state = result.session;
+        return this;
+    }
+
+    /** Reads the outfit of one role instance. */
+    outfit(instance: string): OutfitView {
+        return call<{ outfit: OutfitView }>({ cmd: 'wardrobe.outfit', project: this.state.project, instance }).outfit;
+    }
+
+    /** Evaluates the frame table at the current playhead. */
+    evaluate(): FrameTable {
+        return call<{ table: FrameTable }>({ cmd: 'session.evaluate', session: this.state }).table;
+    }
+
+    /** Starts a wardrobe transaction for one role instance. */
+    beginWardrobe(instance: string): OutfitView {
+        const result = call<{ session: SessionData; outfit: OutfitView }>({
+            cmd: 'session.beginWardrobe',
+            session: this.state,
+            instance,
+        });
+        this.state = result.session;
+        return result.outfit;
+    }
+
+    /** Equips an item on the pending transaction draft. */
+    equip(slot: WardrobeSlot, item: string): OutfitView {
+        const result = call<{ session: SessionData; outfit: OutfitView }>({
+            cmd: 'session.equip',
+            session: this.state,
+            slot,
+            item,
+        });
+        this.state = result.session;
+        return result.outfit;
+    }
+
+    /** Explicitly unequips one slot on the pending transaction draft. */
+    unequip(slot: WardrobeSlot): OutfitView {
+        const result = call<{ session: SessionData; outfit: OutfitView }>({
+            cmd: 'session.unequip',
+            session: this.state,
+            slot,
+        });
+        this.state = result.session;
+        return result.outfit;
+    }
+
+    /** Cancels the pending transaction and restores the previous outfit. */
+    cancelWardrobe(): OutfitView {
+        const result = call<{ session: SessionData; outfit: OutfitView }>({
+            cmd: 'session.cancelWardrobe',
+            session: this.state,
+        });
+        this.state = result.session;
+        return result.outfit;
+    }
+
+    /** Commits the pending transaction; a stale revision rolls it back. */
+    commitWardrobe(): OutfitView {
+        try {
+            const result = call<{ session: SessionData; outfit: OutfitView }>({
+                cmd: 'session.commitWardrobe',
+                session: this.state,
+            });
+            this.state = result.session;
+            return result.outfit;
+        }
+        catch (error) {
+            const code = (error as { code?: string }).code;
+            const stale = code === 'stale_revision' || (error instanceof Error && error.message.includes('stale_revision'));
+            if (stale) {
+                const rolled = call<{ session: SessionData; outfit: OutfitView }>({
+                    cmd: 'session.cancelWardrobe',
+                    session: this.state,
+                });
+                this.state = rolled.session;
+            }
+            throw error;
+        }
+    }
+}

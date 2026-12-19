@@ -1,0 +1,10 @@
+{
+    "name": "@wae/open-2d-win32-x64",
+    "version": "0.0.1",
+    "description": "Open2D native addon for Windows x64",
+    "license": "Apache-2.0",
+    "os": ["win32"],
+    "cpu": ["x64"],
+    "main": "./open-2d.win32-x64.node",
+    "files": ["open-2d.win32-x64.node", "readme.md", "License.md"]
+}

@@ -1,0 +1,18 @@
+[package]
+name = "open2d-napi"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Open2D Node-API export: JSON command surface and raw frame output, no product logic"
+build = "build.rs"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+open2d = { path = "../open2d" }
+serde_json = { workspace = true }
+wae = { workspace = true }
