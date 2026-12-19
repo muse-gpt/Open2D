@@ -115,7 +115,7 @@ pub use model::{
     BitmapAsset, ComponentDef, DrawOrderConstraint as ComponentDrawOrderConstraint, Element, FixDisposition, FrameLabel,
     HandFix, HitAction,
     HitRegion, InstanceAttachment, InstanceOverride, Layer, LayerBinding, Mask, OutfitKey, PACKAGE_SCHEMA, PROJECT_SCHEMA,
-    ParameterDef,
+    ParameterDef, ParameterTrack, ParameterTrackKey, TrackInterpolation,
     ParametricCorrection, ParametricDef, ParametricElementKey, ParametricGridDef, ParametricGridKey, ParametricLayerDef,
     ParametricNodeCorrection, ParametricNodeKey, ParametricRotationNode, ParametricViewDef, Project, ProjectCreateOptions,
     Rect2, RuntimePackage, Stage, TimelineEvent, Transform, Tween, TweenKey, VectorShape, ViewPiece, WardrobeCatalog,

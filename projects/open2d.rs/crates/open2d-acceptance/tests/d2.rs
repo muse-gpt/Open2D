@@ -247,6 +247,7 @@ fn head_component(id: &str, fps: u32, duration: u32, missing_three_quarter: bool
                     view: None,
                 },
             ],
+            tracks: Vec::new(),
         }),
         hand_fixes: Vec::new(),
     }
@@ -483,6 +484,7 @@ fn attachment_project(attachment: InstanceAttachment) -> Project {
             views: Vec::new(),
             layers: Vec::new(),
             corrections: Vec::new(),
+            tracks: Vec::new(),
         }),
         hand_fixes: Vec::new(),
     };

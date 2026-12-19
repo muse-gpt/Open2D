@@ -198,6 +198,7 @@ fn combined_project() -> Project {
                 grid_keys: Vec::new(),
             }],
             corrections: Vec::new(),
+            tracks: Vec::new(),
         }),
         hand_fixes: Vec::new(),
     };
@@ -449,6 +450,7 @@ fn runtime_param_project() -> Project {
                 grid_keys: Vec::new(),
             }],
             corrections: Vec::new(),
+            tracks: Vec::new(),
         }),
         hand_fixes: Vec::new(),
     };

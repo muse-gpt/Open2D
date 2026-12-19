@@ -658,6 +658,41 @@ pub struct ParametricCorrection {
     pub view: Option<String>,
 }
 
+/// How a parameter track interpolates between adjacent keys.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum TrackInterpolation {
+    /// Piecewise-linear interpolation between frames.
+    #[default]
+    Linear,
+    /// Hold the previous key until the next key's frame.
+    Step,
+}
+
+/// One recorded parameter key on the component timeline.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ParameterTrackKey {
+    /// Local component frame.
+    pub frame: u32,
+    /// Recorded parameter value.
+    pub value: f32,
+}
+
+/// Recorded parameter animation layered under explicit runtime inputs.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ParameterTrack {
+    /// Parameter id driven by this track.
+    pub parameter: String,
+    /// Interpolation between keys; absent means linear.
+    #[serde(default)]
+    pub interpolation: TrackInterpolation,
+    /// Keys in ascending frame order.
+    #[serde(default)]
+    pub keys: Vec<ParameterTrackKey>,
+}
+
 /// Boneless parametric rig: parameters, view domains, key shapes and corrections.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
@@ -674,6 +709,9 @@ pub struct ParametricDef {
     /// Combined-angle corrections.
     #[serde(default)]
     pub corrections: Vec<ParametricCorrection>,
+    /// Recorded parameter tracks sampled per local frame; explicit runtime inputs override them.
+    #[serde(default)]
+    pub tracks: Vec<ParameterTrack>,
 }
 
 /// Binding of a component layer to the component skeleton.

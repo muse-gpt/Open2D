@@ -92,6 +92,7 @@ fn project(views: Vec<ParametricViewDef>, side_key: bool) -> Project {
                 grid_keys: Vec::new(),
             }],
             corrections: Vec::new(),
+            tracks: Vec::new(),
         }),
         hand_fixes: Vec::new(),
     };
@@ -141,6 +142,32 @@ fn missing_piece_in_a_frame_view_names_view_element_layer_and_parameter() {
     assert!(error.message().contains("view `side`"), "{}", error);
     assert!(error.message().contains("layer `eyes`"), "{}", error);
     assert!(error.message().contains("`yaw`"), "{}", error);
+}
+
+#[test]
+fn parameter_tracks_animate_below_explicit_runtime_inputs() {
+    let views = vec![view("front", Some([0, 3]), "eye.open"), view("side", Some([3, 6]), "eye.side")];
+    let mut project = project(views, true);
+    {
+        let parametric = project.component_mut("head").unwrap().parametric.as_mut().unwrap();
+        parametric.tracks.push(open2d::ParameterTrack {
+            parameter: "yaw".to_owned(),
+            interpolation: open2d::TrackInterpolation::Linear,
+            keys: vec![
+                open2d::ParameterTrackKey { frame: 0, value: 0.0 },
+                open2d::ParameterTrackKey { frame: 4, value: 1.0 },
+            ],
+        });
+    }
+    validate_stage(&project).expect("valid track");
+    let frame2 = open2d::evaluate(&project, 2).expect("frame 2");
+    assert!((frame2.parameters["stage/head-1"]["yaw"] - 0.5).abs() < 1e-5, "linear track at frame 2");
+    let frame5 = open2d::evaluate(&project, 5).expect("frame 5");
+    assert!((frame5.parameters["stage/head-1"]["yaw"] - 1.0).abs() < 1e-5, "holds last key");
+    let mut overrides = open2d::EvalOverrides::default();
+    overrides.instance_parameters.insert("stage/head-1".to_owned(), BTreeMap::from([("yaw".to_owned(), -0.25)]));
+    let driven = open2d::evaluate_with(&project, 2, &overrides).expect("override wins");
+    assert!((driven.parameters["stage/head-1"]["yaw"] + 0.25).abs() < 1e-5);
 }
 
 #[test]

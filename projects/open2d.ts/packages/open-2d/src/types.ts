@@ -185,11 +185,23 @@ export interface ParametricCorrection {
     view?: string | null;
 }
 
+export interface ParameterTrackKey {
+    frame: number;
+    value: number;
+}
+
+export interface ParameterTrack {
+    parameter: string;
+    interpolation?: 'linear' | 'step';
+    keys: ParameterTrackKey[];
+}
+
 export interface ParametricDef {
     parameters: ParameterDef[];
     views?: ParametricViewDef[];
     layers?: ParametricLayerDef[];
     corrections?: ParametricCorrection[];
+    tracks?: ParameterTrack[];
 }
 
 export type LayerBinding = { kind: 'bone'; bone: string } | { kind: 'attach'; point: string };

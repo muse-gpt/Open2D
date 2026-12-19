@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::Open2dError;
 use crate::eval::FrameDiagnostic;
-use crate::model::{ComponentDef, ParametricDef, ParametricLayerDef};
+use crate::model::{ComponentDef, ParametricDef, ParametricLayerDef, ParameterTrack, TrackInterpolation};
 
 const EPSILON: f32 = 1e-6;
 
@@ -172,6 +172,51 @@ pub fn validate_parametric(component: &ComponentDef, def: &ParametricDef) -> Res
                 "parameter `{}` neutral {} is outside [{}, {}]",
                 parameter.id, parameter.neutral, parameter.min, parameter.max
             )));
+        }
+    }
+    let mut track_parameters = BTreeSet::new();
+    for track in &def.tracks {
+        if !parameter_ids.contains(track.parameter.as_str()) {
+            return Err(Open2dError::invalid_scene(format!(
+                "parameter track references unknown parameter `{}`",
+                track.parameter
+            )));
+        }
+        if !track_parameters.insert(track.parameter.as_str()) {
+            return Err(Open2dError::invalid_scene(format!(
+                "parameter `{}` has more than one track",
+                track.parameter
+            )));
+        }
+        if track.keys.is_empty() {
+            return Err(Open2dError::invalid_scene(format!(
+                "parameter track `{}` must contain at least one key",
+                track.parameter
+            )));
+        }
+        let mut last_frame: Option<u32> = None;
+        for key in &track.keys {
+            check_parameter_value(
+                def,
+                &track.parameter,
+                key.value,
+                &format!("parameter track `{}` key", track.parameter),
+            )?;
+            if key.frame >= component.duration_frames {
+                return Err(Open2dError::invalid_scene(format!(
+                    "parameter track `{}` key frame {} is outside duration {}",
+                    track.parameter, key.frame, component.duration_frames
+                )));
+            }
+            if let Some(previous) = last_frame
+                && key.frame <= previous
+            {
+                return Err(Open2dError::invalid_scene(format!(
+                    "parameter track `{}` keys must be strictly ascending (frame {} after {})",
+                    track.parameter, key.frame, previous
+                )));
+            }
+            last_frame = Some(key.frame);
         }
     }
     if !def.views.is_empty() {
@@ -504,6 +549,38 @@ fn check_view_coverage(
     Ok(())
 }
 
+fn sample_track(track: &ParameterTrack, frame: u32) -> f32 {
+    let Some(first) = track.keys.first() else {
+        return 0.0;
+    };
+    if frame <= first.frame {
+        return first.value;
+    }
+    let last = track.keys.last().expect("non-empty track");
+    if frame >= last.frame {
+        return last.value;
+    }
+    for pair in track.keys.windows(2) {
+        let (a, b) = (&pair[0], &pair[1]);
+        if frame >= a.frame && frame <= b.frame {
+            return match track.interpolation {
+                TrackInterpolation::Step => a.value,
+                TrackInterpolation::Linear => {
+                    let span = (b.frame - a.frame) as f32;
+                    if span <= 0.0 {
+                        a.value
+                    }
+                    else {
+                        let t = (frame - a.frame) as f32 / span;
+                        a.value + (b.value - a.value) * t
+                    }
+                }
+            };
+        }
+    }
+    last.value
+}
+
 fn interpolate_scalar(keys: &[(f32, f32)], value: f32) -> f32 {
     if keys.is_empty() {
         return 0.0;
@@ -565,7 +642,10 @@ pub(crate) fn resolve_parametric(
                 }
                 *value
             }
-            None => parameter.neutral,
+            None => match def.tracks.iter().find(|track| track.parameter == parameter.id) {
+                Some(track) => sample_track(track, local_frame),
+                None => parameter.neutral,
+            },
         };
         let clamped = requested.clamp(parameter.min, parameter.max);
         if (requested - clamped).abs() > 1e-6 {
