@@ -6,7 +6,7 @@ use media_image::{Bitmap, Fit, Frame};
 use media_raster::{AlphaMatte, Paint};
 
 use crate::Open2dError;
-use crate::eval::{DrawLayer, EvalOverrides, ResolvedDraw, draws_for_render};
+use crate::eval::{DrawLayer, EvalOverrides, ResolvedFix, ResolvedDraw, collect_frame};
 use crate::model::{Element, Mask, Stage, Stroke, VectorShape};
 
 fn matrix_affine(matrix: [f32; 6]) -> Affine2 {
@@ -118,6 +118,18 @@ fn draw_mask(frame: &mut Frame, mask: &Mask, affine: &Affine2) {
     frame.fill_polygon(&points, Rgba([255, 255, 255, 255]), false);
 }
 
+fn draw_fix(frame: &mut Frame, fix: &ResolvedFix) {
+    if fix.points.len() < 2 || fix.width <= 0.0 {
+        return;
+    }
+    let Some(matrix) = fix.matrix else {
+        return;
+    };
+    let affine = matrix_affine(matrix);
+    let points = transform_points(&fix.points, &affine);
+    frame.stroke_polyline(&points, fix.width, Rgba(fix.color), 1.0, false);
+}
+
 /// Renders one root frame to an RGBA8 frame using CPU rasterisation.
 pub fn render_frame<S: Stage + ?Sized>(stage: &S, frame: u32) -> Result<Frame, Open2dError> {
     render_frame_with(stage, frame, &EvalOverrides::default())
@@ -129,7 +141,7 @@ pub fn render_frame_with<S: Stage + ?Sized>(
     frame: u32,
     overrides: &EvalOverrides,
 ) -> Result<Frame, Open2dError> {
-    let draws = draws_for_render(stage, frame, overrides)?;
+    let (table, draws) = collect_frame(stage, frame, overrides)?;
     let width = stage.stage_width();
     let height = stage.stage_height();
     let mut stack = LayerStack::new(width, height);
@@ -140,6 +152,11 @@ pub fn render_frame_with<S: Stage + ?Sized>(
             .layer_mut(index)
             .ok_or_else(|| Open2dError::internal("layer stack lost a freshly added layer"))?;
         draw_content(layer_frame, draw, stage)?;
+        for fix in &table.fixes {
+            if fix.affects_draw(draw.info.item.as_deref(), &draw.info.key, &draw.info.path) {
+                draw_fix(layer_frame, fix);
+            }
+        }
         if let Some(entry) = stack.layer_entry(index) {
             entry.opacity = draw.info.opacity.clamp(0.0, 1.0);
         }

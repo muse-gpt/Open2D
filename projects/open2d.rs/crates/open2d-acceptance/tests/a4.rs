@@ -121,6 +121,7 @@ fn combined_project() -> Project {
             id: "cuff-fix".to_owned(),
             name: "Old sleeve cuff retouch".to_owned(),
             item: "outfit.short".to_owned(),
+            disposition: open2d::FixDisposition::Pending,
             piece: None,
             start: 150,
             end: 154,

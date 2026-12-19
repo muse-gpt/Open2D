@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::Open2dError;
 use crate::draworder::{DrawNode, resolve_draw_order};
+use crate::fixes::effective_fix_target;
 use crate::model::{
     ComponentDef, Element, HitAction, InstanceAttachment, InstanceOverride, Layer, LayerBinding, Mask, Rect2, Stage, Transform,
     WardrobeSlot, WardrobeState, validate_stage,
@@ -209,15 +210,59 @@ pub struct ResolvedFix {
     pub id: String,
     /// Instance path that owns the stroke.
     pub instance: String,
-    /// Wardrobe item the stroke is bound to.
+    /// Wardrobe item the stroke was authored on.
     pub item: String,
-    /// Whether the stroke is valid at this frame.
+    /// Effective wardrobe item after applying the disposition strategy.
+    #[serde(default)]
+    pub target_item: String,
+    /// Effective garment piece slot, if any.
+    #[serde(default)]
+    pub target_piece: Option<String>,
+    /// Disposition label (`pending`, `original-only`, `redraw`, `cancel`, `rebind`).
+    #[serde(default)]
+    pub disposition: String,
+    /// Whether the stroke is drawn at this frame.
     pub valid: bool,
+    /// Whether this unequipped or redraw stroke still needs author action.
+    #[serde(default)]
+    pub pending: bool,
     /// Component-local frame sampled.
     pub frame: u32,
     /// Invalidation reason when invalid.
     #[serde(default)]
     pub reason: Option<String>,
+    /// Stroke points in piece-local coordinates.
+    #[serde(default)]
+    pub points: Vec<[f32; 2]>,
+    /// Stroke colour.
+    #[serde(default)]
+    pub color: [u8; 4],
+    /// Stroke width in piece-local pixels.
+    #[serde(default)]
+    pub width: f32,
+    /// Stage matrix of the matching target piece when valid.
+    #[serde(default)]
+    pub matrix: Option<[f32; 6]>,
+    /// Stable draw path of the matched target piece.
+    #[serde(default)]
+    pub draw_path: Option<String>,
+}
+
+impl ResolvedFix {
+    /// Whether this active stroke draws on the given resolved draw layer.
+    #[must_use]
+    pub fn affects_draw(&self, item: Option<&str>, key: &str, path: &str) -> bool {
+        if !self.valid || item != Some(self.target_item.as_str()) {
+            return false;
+        }
+        if let Some(draw_path) = &self.draw_path {
+            return draw_path == path;
+        }
+        match &self.target_piece {
+            None => true,
+            Some(piece) => key == piece || key == format!("slot:{piece}"),
+        }
+    }
 }
 
 /// Fully resolved frame table at one root frame.
@@ -970,25 +1015,6 @@ fn collect_component<S: Stage + ?Sized>(
 
     let _ = parameter_inputs;
 
-    if !component.hand_fixes.is_empty() {
-        let merged = merge_outfit_state(outfit_state, ctx.overrides.outfits.get(path_prefix));
-        let resolved = resolve_outfit_at(component, merged.as_ref(), local_frame);
-        for fix in &component.hand_fixes {
-            if local_frame < fix.start || local_frame >= fix.end {
-                continue;
-            }
-            let equipped = resolved.slots.values().any(|value| value.as_deref() == Some(fix.item.as_str()));
-            ctx.fixes.push(ResolvedFix {
-                id: fix.id.clone(),
-                instance: path_prefix.to_owned(),
-                item: fix.item.clone(),
-                valid: equipped,
-                frame: local_frame,
-                reason: if equipped { None } else { Some(format!("item `{}` is not equipped", fix.item)) },
-            });
-        }
-    }
-
     let draw_nodes: Vec<DrawNode> = nodes
         .iter()
         .map(|node| DrawNode { key: node.key.clone(), base_order: node.base_order, seq: node.seq })
@@ -1004,6 +1030,74 @@ fn collect_component<S: Stage + ?Sized>(
             }
         }
     }
+
+    if !component.hand_fixes.is_empty() {
+        let merged = merge_outfit_state(outfit_state, ctx.overrides.outfits.get(path_prefix));
+        let resolved_outfit = resolve_outfit_at(component, merged.as_ref(), local_frame);
+        for fix in &component.hand_fixes {
+            if local_frame < fix.start || local_frame >= fix.end {
+                continue;
+            }
+            let target = effective_fix_target(fix);
+            let equipped = resolved_outfit.slots.values().any(|value| value.as_deref() == Some(target.item.as_str()));
+            let draw = draws.iter().find(|draw| {
+                draw.info.item.as_deref() == Some(target.item.as_str())
+                    && match &target.piece {
+                        None => true,
+                        Some(piece) => draw.info.key == *piece || draw.info.key == format!("slot:{piece}"),
+                    }
+            });
+            let drawn = equipped && target.drawable && draw.is_some();
+            let pending = if drawn {
+                false
+            }
+            else if equipped {
+                matches!(fix.disposition, crate::model::FixDisposition::Redraw)
+            }
+            else {
+                target.pending_when_missing
+            };
+            let reason = if drawn {
+                None
+            }
+            else if matches!(fix.disposition, crate::model::FixDisposition::Cancel) {
+                Some("stroke cancelled".to_owned())
+            }
+            else if matches!(fix.disposition, crate::model::FixDisposition::Redraw) {
+                Some("stroke requires redraw on the replacement garment".to_owned())
+            }
+            else if equipped && !target.drawable {
+                Some(format!("stroke is hidden by `{}` strategy", target.disposition))
+            }
+            else if !equipped {
+                Some(format!("item `{}` is not equipped", target.item))
+            }
+            else {
+                Some(match &target.piece {
+                    Some(piece) => format!("target piece `{piece}` of item `{}` is not drawn", target.item),
+                    None => format!("target item `{}` is not drawn", target.item),
+                })
+            };
+            ctx.fixes.push(ResolvedFix {
+                id: fix.id.clone(),
+                instance: path_prefix.to_owned(),
+                item: fix.item.clone(),
+                target_item: target.item,
+                target_piece: target.piece,
+                disposition: target.disposition.to_owned(),
+                valid: drawn,
+                pending,
+                frame: local_frame,
+                reason,
+                points: fix.points.clone(),
+                color: fix.color,
+                width: fix.width,
+                matrix: if drawn { draw.map(|draw| draw.info.matrix) } else { None },
+                draw_path: if drawn { draw.map(|draw| draw.info.path.clone()) } else { None },
+            });
+        }
+    }
+
     collect_hit_regions(component, root, &stage_affine, path_prefix, &mut ctx.hits);
     Ok(draws)
 }
@@ -1042,7 +1136,7 @@ fn deform_vertices(
     Ok(points)
 }
 
-fn collect_frame<S: Stage + ?Sized>(
+pub(crate) fn collect_frame<S: Stage + ?Sized>(
     stage: &S,
     frame: u32,
     overrides: &EvalOverrides,
@@ -1125,15 +1219,6 @@ pub fn evaluate_with<S: Stage + ?Sized>(
     overrides: &EvalOverrides,
 ) -> Result<FrameTable, Open2dError> {
     collect_frame(stage, frame, overrides).map(|(table, _)| table)
-}
-
-/// Resolved draw entries for rendering, with their source elements attached.
-pub(crate) fn draws_for_render<S: Stage + ?Sized>(
-    stage: &S,
-    frame: u32,
-    overrides: &EvalOverrides,
-) -> Result<Vec<ResolvedDraw>, Open2dError> {
-    collect_frame(stage, frame, overrides).map(|(_, draws)| draws)
 }
 
 /// Hit tests one stage point at one root frame. Topmost region wins.

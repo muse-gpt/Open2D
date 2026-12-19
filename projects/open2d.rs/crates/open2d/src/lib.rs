@@ -110,9 +110,10 @@ pub use eval::{
     DrawLayer, EvalOverrides, FrameDiagnostic, FrameEvent, FrameTable, HitResult, ResolvedAttachPoint, ResolvedFix,
     ResolvedLocalBone, ResolvedNode, ResolvedPose, evaluate, evaluate_with, hit_test, hit_test_with,
 };
-pub use fixes::{FixReport, hand_fix_report};
+pub use fixes::{FixReport, FixTarget, effective_fix_target, hand_fix_report};
 pub use model::{
-    BitmapAsset, ComponentDef, DrawOrderConstraint as ComponentDrawOrderConstraint, Element, FrameLabel, HandFix, HitAction,
+    BitmapAsset, ComponentDef, DrawOrderConstraint as ComponentDrawOrderConstraint, Element, FixDisposition, FrameLabel,
+    HandFix, HitAction,
     HitRegion, InstanceAttachment, InstanceOverride, Layer, LayerBinding, Mask, OutfitKey, PACKAGE_SCHEMA, PROJECT_SCHEMA,
     ParameterDef,
     ParametricCorrection, ParametricDef, ParametricElementKey, ParametricGridDef, ParametricGridKey, ParametricLayerDef,

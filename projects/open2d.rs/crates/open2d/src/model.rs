@@ -340,6 +340,43 @@ impl WardrobeState {
     }
 }
 
+/// How a hand-fix stroke behaves when its bound garment is not the one worn.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(tag = "kind", rename_all = "kebab-case", rename_all_fields = "camelCase")]
+pub enum FixDisposition {
+    /// Keep the stroke pending: never silently move it onto a different garment.
+    #[default]
+    Pending,
+    /// Show the stroke only on the original garment; hide it without a pending flag elsewhere.
+    OriginalOnly,
+    /// Mark the stroke as needing a redraw on the replacement garment; never draw the old stroke.
+    Redraw,
+    /// Explicitly cancel the stroke; never draw it and report no pending work.
+    Cancel,
+    /// Rebind the stroke to another garment item/piece explicitly.
+    Rebind {
+        /// Replacement wardrobe item id.
+        item: String,
+        /// Replacement garment piece slot; omitted means the item's primary element.
+        #[serde(default)]
+        piece: Option<String>,
+    },
+}
+
+impl FixDisposition {
+    /// Stable label for reports and frame tables.
+    #[must_use]
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::OriginalOnly => "original-only",
+            Self::Redraw => "redraw",
+            Self::Cancel => "cancel",
+            Self::Rebind { .. } => "rebind",
+        }
+    }
+}
+
 /// Hand-drawn fix stroke bound to one wardrobe item and frame range `[start, end)`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -351,6 +388,9 @@ pub struct HandFix {
     pub name: String,
     /// Wardrobe item the stroke is bound to.
     pub item: String,
+    /// Explicit behavior when the bound item is swapped; omitted keeps it pending.
+    #[serde(default)]
+    pub disposition: FixDisposition,
     /// Optional garment piece slot within the item.
     #[serde(default)]
     pub piece: Option<String>,
@@ -1377,6 +1417,42 @@ pub fn validate_stage<S: Stage + ?Sized>(stage: &S) -> Result<(), Open2dError> {
                     "hand fix `{}` in `{}` targets item `{}` whose slot `{}` is not declared",
                     fix.id, component.id, fix.item, item.slot.as_str()
                 )));
+            }
+            if let FixDisposition::Rebind { item: target, piece } = &fix.disposition {
+                if target.is_empty() {
+                    return Err(Open2dError::invalid_scene(format!(
+                        "hand fix `{}` in `{}` rebinds to an empty item id",
+                        fix.id, component.id
+                    )));
+                }
+                let Some(target_item) = stage.wardrobe_item(target) else {
+                    return Err(Open2dError::missing_dependency(format!(
+                        "hand fix `{}` in `{}` rebinds to missing wardrobe item `{target}`",
+                        fix.id, component.id
+                    )));
+                };
+                if !component.wardrobe_slots.iter().any(|def| def.slot == target_item.slot) {
+                    return Err(Open2dError::invalid_scene(format!(
+                        "hand fix `{}` in `{}` rebinds to item `{target}` whose slot `{}` is not declared",
+                        fix.id,
+                        component.id,
+                        target_item.slot.as_str()
+                    )));
+                }
+                if let Some(piece) = piece {
+                    let has_piece = if target_item.pieces.is_empty() {
+                        target_item.element.is_some()
+                    }
+                    else {
+                        target_item.pieces.iter().any(|entry| &entry.slot == piece)
+                    };
+                    if !has_piece {
+                        return Err(Open2dError::invalid_scene(format!(
+                            "hand fix `{}` in `{}` rebinds to missing piece `{piece}` of item `{target}`",
+                            fix.id, component.id
+                        )));
+                    }
+                }
             }
             if fix.start >= fix.end || fix.end > component.duration_frames {
                 return Err(Open2dError::invalid_scene(format!(

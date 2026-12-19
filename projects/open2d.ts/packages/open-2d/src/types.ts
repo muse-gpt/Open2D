@@ -235,10 +235,18 @@ export interface InstanceAttachment {
     offset?: [number, number];
 }
 
+export type FixDisposition =
+    | { kind: 'pending' }
+    | { kind: 'original-only' }
+    | { kind: 'redraw' }
+    | { kind: 'cancel' }
+    | { kind: 'rebind'; item: string; piece?: string | null };
+
 export interface HandFix {
     id: string;
     name?: string;
     item: string;
+    disposition?: FixDisposition;
     piece?: string | null;
     start: number;
     end: number;
@@ -251,9 +259,14 @@ export interface FixReport {
     fix: string;
     instance: string;
     item: string;
+    targetItem: string;
+    targetPiece?: string | null;
+    disposition: string;
+    pending: boolean;
     frameRange: [number, number];
     validRanges: [number, number][];
     invalidRanges: [number, number][];
+    pendingRanges: [number, number][];
 }
 
 export interface WardrobeItem {
@@ -533,9 +546,18 @@ export interface ResolvedFix {
     id: string;
     instance: string;
     item: string;
+    targetItem: string;
+    targetPiece?: string | null;
+    disposition: string;
     valid: boolean;
+    pending: boolean;
     frame: number;
     reason: string | null;
+    points?: [number, number][];
+    color?: Rgba;
+    width?: number;
+    matrix?: [number, number, number, number, number, number] | null;
+    drawPath?: string | null;
 }
 
 export interface FrameEvent {
