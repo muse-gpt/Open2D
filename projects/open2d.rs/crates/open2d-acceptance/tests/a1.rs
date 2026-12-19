@@ -30,6 +30,7 @@ fn layer(id: &str, order: i32, frames: Vec<Option<&str>>) -> Layer {
         mask: None,
         binding: None,
         visible: true,
+        ..Layer::default()
     }
 }
 

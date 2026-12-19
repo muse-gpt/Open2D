@@ -145,6 +145,125 @@ fn validate_grid(def: &ParametricDef, layer: &ParametricLayerDef) -> Result<(), 
     Ok(())
 }
 
+fn validate_node_corrections(
+    nodes: &[crate::model::ParametricNodeCorrection],
+    layer: &ParametricLayerDef,
+    label: &str,
+) -> Result<(), Open2dError> {
+    for node in nodes {
+        if !layer.nodes.iter().any(|entry| entry.id == node.node) {
+            return Err(Open2dError::invalid_scene(format!(
+                "{label} references unknown node `{}` on layer `{}`",
+                node.node, layer.layer
+            )));
+        }
+        finite(node.rotation, &format!("{label} node rotation"))?;
+        finite_pair(node.offset, &format!("{label} node offset"))?;
+    }
+    Ok(())
+}
+
+fn validate_correction_grid_offsets(offsets: &[[f32; 2]], layer: &ParametricLayerDef, label: &str) -> Result<(), Open2dError> {
+    if offsets.is_empty() {
+        return Ok(());
+    }
+    let Some(grid) = &layer.grid else {
+        return Err(Open2dError::invalid_scene(format!(
+            "{label} has grid offsets but layer `{}` has no rest grid",
+            layer.layer
+        )));
+    };
+    if offsets.len() != grid.rest.len() {
+        return Err(Open2dError::invalid_scene(format!(
+            "{label} has {} grid offsets but the grid has {} vertices",
+            offsets.len(),
+            grid.rest.len()
+        )));
+    }
+    for (index, offset) in offsets.iter().enumerate() {
+        finite_pair(*offset, &format!("{label} grid offset {index}"))?;
+    }
+    Ok(())
+}
+
+fn validate_correction_poses(
+    def: &ParametricDef,
+    correction: &crate::model::ParametricCorrection,
+    layer: &ParametricLayerDef,
+) -> Result<(), Open2dError> {
+    let poses = &correction.poses;
+    if poses.is_empty() {
+        return Ok(());
+    }
+    let label = format!("parametric correction `{}` pose", correction.id);
+    let Some(first) = poses.first() else {
+        return Ok(());
+    };
+    if first.at.is_empty() {
+        return Err(Open2dError::invalid_scene(format!("{label} 0 needs at least one parameter value")));
+    }
+    let mut names: Vec<String> = first.at.keys().cloned().collect();
+    names.sort();
+    for (index, pose) in poses.iter().enumerate() {
+        if pose.at.len() != names.len() || !names.iter().all(|name| pose.at.contains_key(name)) {
+            return Err(Open2dError::invalid_scene(format!(
+                "{label} {index} must use the same parameters [{}]",
+                names.join(", ")
+            )));
+        }
+        for (parameter, value) in &pose.at {
+            check_parameter_value(def, parameter, *value, &format!("{label} {index}"))?;
+        }
+        validate_node_corrections(&pose.nodes, layer, &format!("{label} {index}"))?;
+        validate_correction_grid_offsets(&pose.grid_offsets, layer, &format!("{label} {index}"))?;
+    }
+    let mut axis_values: BTreeMap<String, Vec<f32>> = BTreeMap::new();
+    for name in &names {
+        let mut values: Vec<f32> = poses
+            .iter()
+            .map(|pose| pose.at[name])
+            .collect();
+        values.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        values.dedup_by(|a, b| (*a - *b).abs() <= 1e-6);
+        axis_values.insert(name.clone(), values);
+    }
+    let mut expected: usize = 1;
+    for values in axis_values.values() {
+        expected = expected.checked_mul(values.len()).ok_or_else(|| {
+            Open2dError::invalid_scene(format!("{label} grid size overflows"))
+        })?;
+    }
+    if poses.len() != expected {
+        return Err(Open2dError::invalid_scene(format!(
+            "{label} declares {} poses but the parameter grid needs {expected} combinations",
+            poses.len()
+        )));
+    }
+    let mut seen: BTreeSet<Vec<u32>> = BTreeSet::new();
+    for (index, pose) in poses.iter().enumerate() {
+        let mut key = Vec::with_capacity(axis_values.len());
+        for (name, values) in &axis_values {
+            let value = pose.at[name];
+            let position = values
+                .iter()
+                .position(|entry| (*entry - value).abs() <= 1e-6)
+                .ok_or_else(|| Open2dError::invalid_scene(format!("{label} {index} has an unknown axis value")))?;
+            key.push(position as u32);
+        }
+        if !seen.insert(key) {
+            return Err(Open2dError::invalid_scene(format!(
+                "{label} {index} duplicates a parameter combination"
+            )));
+        }
+    }
+    if poses.iter().any(|pose| !pose.grid_offsets.is_empty()) && poses.iter().any(|pose| pose.grid_offsets.is_empty()) {
+        return Err(Open2dError::invalid_scene(format!(
+            "{label} poses must all declare grid offsets or none of them"
+        )));
+    }
+    Ok(())
+}
+
 /// Validates one boneless parametric rig against its owning component.
 pub fn validate_parametric(component: &ComponentDef, def: &ParametricDef) -> Result<(), Open2dError> {
     if def.parameters.is_empty() {
@@ -396,14 +515,36 @@ pub fn validate_parametric(component: &ComponentDef, def: &ParametricDef) -> Res
         if !correction_ids.insert(correction.id.as_str()) {
             return Err(Open2dError::invalid_scene(format!("duplicate parametric correction `{}`", correction.id)));
         }
-        if correction.at.is_empty() {
+        if correction.at.is_empty() && correction.region.is_empty() && correction.poses.is_empty() {
             return Err(Open2dError::invalid_scene(format!(
-                "parametric correction `{}` needs at least one parameter condition",
+                "parametric correction `{}` needs at least one exact value, region or pose",
                 correction.id
             )));
         }
         for (parameter, value) in &correction.at {
             check_parameter_value(def, parameter, *value, &format!("correction `{}`", correction.id))?;
+        }
+        for (parameter, range) in &correction.region {
+            let Some(entry) = def.parameters.iter().find(|entry| &entry.id == parameter) else {
+                return Err(Open2dError::invalid_scene(format!(
+                    "correction `{}` region references unknown parameter `{parameter}`",
+                    correction.id
+                )));
+            };
+            finite(range[0], &format!("correction `{}` region `{parameter}` min", correction.id))?;
+            finite(range[1], &format!("correction `{}` region `{parameter}` max", correction.id))?;
+            if range[0] > range[1] {
+                return Err(Open2dError::invalid_scene(format!(
+                    "correction `{}` region `{parameter}` min {} exceeds max {}",
+                    correction.id, range[0], range[1]
+                )));
+            }
+            if range[0] < entry.min - EPSILON || range[1] > entry.max + EPSILON {
+                return Err(Open2dError::invalid_scene(format!(
+                    "correction `{}` region `{parameter}` [{}, {}] exceeds parameter range [{}, {}]",
+                    correction.id, range[0], range[1], entry.min, entry.max
+                )));
+            }
         }
         let Some(layer) = def.layers.iter().find(|layer| layer.layer == correction.layer) else {
             return Err(Open2dError::invalid_scene(format!(
@@ -419,35 +560,13 @@ pub fn validate_parametric(component: &ComponentDef, def: &ParametricDef) -> Res
                 correction.id
             )));
         }
-        if !correction.grid_offsets.is_empty() {
-            let Some(grid) = &layer.grid else {
-                return Err(Open2dError::invalid_scene(format!(
-                    "parametric correction `{}` has grid offsets but layer `{}` has no rest grid",
-                    correction.id, layer.layer
-                )));
-            };
-            if correction.grid_offsets.len() != grid.rest.len() {
-                return Err(Open2dError::invalid_scene(format!(
-                    "parametric correction `{}` has {} grid offsets but the grid has {} vertices",
-                    correction.id,
-                    correction.grid_offsets.len(),
-                    grid.rest.len()
-                )));
-            }
-            for (index, offset) in correction.grid_offsets.iter().enumerate() {
-                finite_pair(*offset, &format!("correction `{}` grid offset {index}", correction.id))?;
-            }
-        }
-        for node in &correction.nodes {
-            if !layer.nodes.iter().any(|entry| entry.id == node.node) {
-                return Err(Open2dError::invalid_scene(format!(
-                    "parametric correction `{}` references unknown node `{}` on layer `{}`",
-                    correction.id, node.node, layer.layer
-                )));
-            }
-            finite(node.rotation, &format!("correction `{}` node rotation", correction.id))?;
-            finite_pair(node.offset, &format!("correction `{}` node offset", correction.id))?;
-        }
+        validate_correction_grid_offsets(
+            &correction.grid_offsets,
+            layer,
+            &format!("parametric correction `{}`", correction.id),
+        )?;
+        validate_node_corrections(&correction.nodes, layer, &format!("parametric correction `{}`", correction.id))?;
+        validate_correction_poses(def, correction, layer)?;
         check_view_ref(def, correction.view.as_deref(), &format!("parametric correction `{}`", correction.id))?;
     }
     Ok(())
@@ -611,12 +730,90 @@ fn interpolate_pair(keys: &[(f32, [f32; 2])], value: f32) -> [f32; 2] {
 }
 
 fn correction_matches(correction: &crate::model::ParametricCorrection, parameters: &BTreeMap<String, f32>) -> bool {
-    correction.at.iter().all(|(parameter, expected)| {
+    let exact = correction.at.iter().all(|(parameter, expected)| {
         parameters
             .get(parameter)
             .map(|value| (value - expected).abs() <= 1e-4)
             .unwrap_or(false)
+    });
+    if !exact {
+        return false;
+    }
+    correction.region.iter().all(|(parameter, range)| {
+        parameters
+            .get(parameter)
+            .map(|value| *value >= range[0] - 1e-4 && *value <= range[1] + 1e-4)
+            .unwrap_or(false)
     })
+}
+
+fn correction_pose_weights(
+    correction: &crate::model::ParametricCorrection,
+    parameters: &BTreeMap<String, f32>,
+) -> Vec<f32> {
+    let poses = &correction.poses;
+    if poses.is_empty() {
+        return Vec::new();
+    }
+    let mut names: Vec<String> = poses[0].at.keys().cloned().collect();
+    names.sort();
+    let mut axes: Vec<(String, Vec<f32>)> = Vec::with_capacity(names.len());
+    for name in names {
+        let mut values: Vec<f32> = poses.iter().map(|pose| pose.at[&name]).collect();
+        values.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        values.dedup_by(|a, b| (*a - *b).abs() <= 1e-6);
+        axes.push((name, values));
+    }
+    let brackets: Vec<(usize, usize, f32)> = axes
+        .iter()
+        .map(|(name, values)| {
+            let value = parameters[name];
+            if value <= values[0] {
+                (0, 0, 0.0)
+            }
+            else if value >= values[values.len() - 1] {
+                let last = values.len() - 1;
+                (last, last, 0.0)
+            }
+            else {
+                let mut low = 0usize;
+                for index in 0..values.len() - 1 {
+                    if value >= values[index] && value <= values[index + 1] {
+                        low = index;
+                        break;
+                    }
+                }
+                let high = low + 1;
+                let span = (values[high] - values[low]).max(1e-9);
+                (low, high, ((value - values[low]) / span).clamp(0.0, 1.0))
+            }
+        })
+        .collect();
+    let mut weights = vec![0.0_f32; poses.len()];
+    for (index, pose) in poses.iter().enumerate() {
+        let mut weight = 1.0_f32;
+        for (axis_index, (name, values)) in axes.iter().enumerate() {
+            let (low, high, fraction) = brackets[axis_index];
+            let axis_value = pose.at[name];
+            let at_low = (axis_value - values[low]).abs() <= 1e-6;
+            let at_high = (axis_value - values[high]).abs() <= 1e-6;
+            let coefficient = if low == high {
+                if at_low { 1.0 } else { 0.0 }
+            }
+            else if at_low {
+                1.0 - fraction
+            }
+            else if at_high {
+                fraction
+            }
+            else {
+                0.0
+            };
+            weight *= coefficient;
+        }
+        weights[index] = weight;
+    }
+    weights
 }
 
 /// Resolves parameters, active view, layer key shapes and corrections for one
@@ -784,13 +981,12 @@ pub(crate) fn resolve_parametric(
             if let Some(replacement) = &correction.element {
                 element = Some(replacement.clone());
             }
+            let mut node_deltas: BTreeMap<&str, (f32, [f32; 2])> = BTreeMap::new();
             for node_correction in &correction.nodes {
-                if let Some(node) = nodes.iter_mut().find(|node| node.id == node_correction.node) {
-                    node.rotation += node_correction.rotation;
-                    node.offset[0] += node_correction.offset[0];
-                    node.offset[1] += node_correction.offset[1];
-                    node.local_matrix = node_matrix(node.pivot, node.rotation, node.offset);
-                }
+                let entry = node_deltas.entry(node_correction.node.as_str()).or_insert((0.0, [0.0, 0.0]));
+                entry.0 += node_correction.rotation;
+                entry.1[0] += node_correction.offset[0];
+                entry.1[1] += node_correction.offset[1];
             }
             if !correction.grid_offsets.is_empty()
                 && let Some(points) = grid.as_mut()
@@ -798,6 +994,36 @@ pub(crate) fn resolve_parametric(
                 for (index, point) in points.iter_mut().enumerate() {
                     point[0] += correction.grid_offsets[index][0];
                     point[1] += correction.grid_offsets[index][1];
+                }
+            }
+            if !correction.poses.is_empty() {
+                let weights = correction_pose_weights(correction, &parameters);
+                for (pose, weight) in correction.poses.iter().zip(weights.iter()) {
+                    if *weight == 0.0 || !weight.is_finite() {
+                        continue;
+                    }
+                    for node_correction in &pose.nodes {
+                        let entry = node_deltas.entry(node_correction.node.as_str()).or_insert((0.0, [0.0, 0.0]));
+                        entry.0 += node_correction.rotation * weight;
+                        entry.1[0] += node_correction.offset[0] * weight;
+                        entry.1[1] += node_correction.offset[1] * weight;
+                    }
+                    if !pose.grid_offsets.is_empty()
+                        && let Some(points) = grid.as_mut()
+                    {
+                        for (index, point) in points.iter_mut().enumerate() {
+                            point[0] += pose.grid_offsets[index][0] * weight;
+                            point[1] += pose.grid_offsets[index][1] * weight;
+                        }
+                    }
+                }
+            }
+            for (node_id, (rotation, offset)) in node_deltas {
+                if let Some(node) = nodes.iter_mut().find(|node| node.id == node_id) {
+                    node.rotation += rotation;
+                    node.offset[0] += offset[0];
+                    node.offset[1] += offset[1];
+                    node.local_matrix = node_matrix(node.pivot, node.rotation, node.offset);
                 }
             }
         }

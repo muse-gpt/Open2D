@@ -9,8 +9,9 @@ use serde_json::Value;
 use crate::Open2dError;
 use crate::draworder::validate_constraints;
 pub use crate::draworder::{DrawOrderConstraint, DrawSlotDef};
+use crate::deform::validate_layer_deformers;
 use crate::parametric::validate_parametric;
-use crate::skeleton::{AttachPointDef, SkeletonDef, validate_skeleton};
+use crate::skeleton::{AttachPointDef, BoneWeight, SkeletonDef, validate_skeleton};
 use crate::wardrobe::{GarmentPiece, LocalBoneDef, validate_item_against_skeleton, validate_item_pieces};
 
 /// Contract namespace for saved editor projects.
@@ -195,6 +196,62 @@ pub struct Stroke {
     pub color: [u8; 4],
     /// Stroke width in pixels.
     pub width: f32,
+}
+
+/// One vertex of a UV deformation mesh in layer-local coordinates.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MeshVertex {
+    /// Rest position in layer-local coordinates.
+    pub rest: [f32; 2],
+    /// Normalized source coordinate in `0..=1` (bitmap space, `u` right, `v` down).
+    pub uv: [f32; 2],
+}
+
+/// Triangle topology over UV mesh vertices.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MeshDef {
+    /// Mesh vertices in declaration order.
+    pub vertices: Vec<MeshVertex>,
+    /// Non-degenerate triangles of vertex indices in declaration order.
+    #[serde(default)]
+    pub triangles: Vec<[u32; 3]>,
+}
+
+/// One ordered step of a layer deformer stack.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "kebab-case", rename_all_fields = "camelCase")]
+pub enum LayerDeformer {
+    /// Local UV mesh source in layer-local coordinates; must be the first deformer.
+    Mesh {
+        /// UV mesh vertices and triangles.
+        mesh: MeshDef,
+    },
+    /// Linear blend skinning for every current mesh vertex against the component skeleton.
+    Skin {
+        /// One weight list per current mesh vertex; an empty list keeps the vertex unweighted.
+        #[serde(default)]
+        weights: Vec<Vec<BoneWeight>>,
+    },
+    /// Applies the resolved component parametric grid offsets and named rotation nodes.
+    Parametric {
+        /// Adds the resolved parametric grid offsets to the current mesh vertices.
+        #[serde(default)]
+        grid: bool,
+        /// Parametric rotation node ids applied in declaration order.
+        #[serde(default)]
+        nodes: Vec<String>,
+    },
+    /// Local affine step around a pivot: scale, rotate, then translate around `pivot`.
+    Transform {
+        /// Translation, rotation and uniform scale applied around `pivot`.
+        #[serde(default)]
+        transform: Transform,
+        /// Pivot in the current working coordinates.
+        #[serde(default)]
+        pivot: [f32; 2],
+    },
 }
 
 /// One override applied to the direct child layers of an instance.
@@ -633,8 +690,23 @@ pub struct ParametricNodeCorrection {
     pub offset: [f32; 2],
 }
 
-/// Combined-angle correction active when all listed parameter values match exactly.
+/// One authored correction pose at a combined parameter point.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ParametricCorrectionPose {
+    /// Combined parameter values of this pose.
+    #[serde(default)]
+    pub at: BTreeMap<String, f32>,
+    /// Additive node corrections.
+    #[serde(default)]
+    pub nodes: Vec<ParametricNodeCorrection>,
+    /// Additive grid vertex offsets.
+    #[serde(default)]
+    pub grid_offsets: Vec<[f32; 2]>,
+}
+
+/// Combined-parameter correction: exact trigger, region gate and interpolated poses.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct ParametricCorrection {
     /// Stable correction id.
@@ -656,6 +728,12 @@ pub struct ParametricCorrection {
     /// Optional view restriction; absent applies to every view.
     #[serde(default)]
     pub view: Option<String>,
+    /// Optional inclusive parameter regions that must contain every listed value.
+    #[serde(default)]
+    pub region: BTreeMap<String, [f32; 2]>,
+    /// Optional authored poses forming a full parameter grid interpolated multilinearly.
+    #[serde(default)]
+    pub poses: Vec<ParametricCorrectionPose>,
 }
 
 /// How a parameter track interpolates between adjacent keys.
@@ -835,6 +913,27 @@ pub struct Layer {
     /// Layer visibility.
     #[serde(default = "default_true")]
     pub visible: bool,
+    /// Ordered deformer stack; when non-empty the layer must expose bitmap elements and start with a mesh.
+    #[serde(default)]
+    pub deformers: Vec<LayerDeformer>,
+}
+
+impl Default for Layer {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            name: String::new(),
+            order: 0,
+            frames: Vec::new(),
+            transform: Transform::default(),
+            opacity: 1.0,
+            tween: None,
+            mask: None,
+            binding: None,
+            visible: true,
+            deformers: Vec::new(),
+        }
+    }
 }
 
 /// Frame comment label.
@@ -970,6 +1069,30 @@ impl ComponentDef {
     /// Finds a layer by id.
     pub fn layer(&self, id: &str) -> Option<&Layer> {
         self.layers.iter().find(|layer| layer.id == id)
+    }
+}
+
+impl Default for ComponentDef {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            name: String::new(),
+            fps: 24,
+            duration_frames: 1,
+            loops: false,
+            layers: Vec::new(),
+            elements: Vec::new(),
+            labels: Vec::new(),
+            events: Vec::new(),
+            hit_regions: Vec::new(),
+            wardrobe_slots: Vec::new(),
+            default_outfit: BTreeMap::new(),
+            skeleton: None,
+            draw_slots: Vec::new(),
+            draw_order: Vec::new(),
+            parametric: None,
+            hand_fixes: Vec::new(),
+        }
     }
 }
 
@@ -1531,6 +1654,12 @@ pub fn validate_stage<S: Stage + ?Sized>(stage: &S) -> Result<(), Open2dError> {
                     layer.id
                 )));
             }
+            validate_layer_deformers(component, layer).map_err(|error| {
+                Open2dError::invalid_scene(format!(
+                    "component `{}` layer `{}` deformers: {}",
+                    component.id, layer.id, error.message()
+                ))
+            })?;
             for (frame, slot) in layer.frames.iter().enumerate() {
                 if let Some(element_id) = slot
                     && component.element(element_id).is_none()

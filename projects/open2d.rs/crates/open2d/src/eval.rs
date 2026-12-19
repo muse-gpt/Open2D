@@ -7,6 +7,7 @@ use geometry::Affine2;
 use serde::{Deserialize, Serialize};
 
 use crate::Open2dError;
+use crate::deform::{MeshEvaluation, resolve_layer_mesh};
 use crate::draworder::{DrawNode, resolve_draw_order};
 use crate::fixes::effective_fix_target;
 use crate::model::{
@@ -52,6 +53,18 @@ pub struct ResolvedNode {
     pub local_matrix: [f32; 6],
     /// Node matrix mapped into stage coordinates.
     pub matrix: [f32; 6],
+}
+
+/// Resolved bitmap UV mesh in stage coordinates.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResolvedUvMesh {
+    /// Deformed vertices in stage pixels.
+    pub vertices: Vec<[f32; 2]>,
+    /// Normalized source coordinates matching `vertices`.
+    pub uvs: Vec<[f32; 2]>,
+    /// Triangles of vertex indices.
+    pub triangles: Vec<[u32; 3]>,
 }
 
 /// One resolved drawable layer in stage coordinates, ordered back to front.
@@ -102,6 +115,9 @@ pub struct DrawLayer {
     /// Deformed mesh or grid points in stage coordinates, if any.
     #[serde(default)]
     pub mesh: Option<Vec<[f32; 2]>>,
+    /// Deformed UV mesh sampled by bitmap deformer layers, if any.
+    #[serde(default)]
+    pub uv_mesh: Option<ResolvedUvMesh>,
 }
 
 /// Evaluated skeleton pose exposed in the frame table.
@@ -525,6 +541,7 @@ fn direct_draw_info(
         fill,
         nodes: Vec::new(),
         mesh: None,
+        uv_mesh: None,
     }
 }
 
@@ -696,6 +713,26 @@ fn collect_component<S: Stage + ?Sized>(
         else {
             Affine2::IDENTITY
         };
+        let rest_bound_affine = if let Some(binding) = &layer.binding {
+            let skeleton = rest_skeleton.as_ref().ok_or_else(|| {
+                Open2dError::invalid_scene(format!(
+                    "layer `{}` in `{}` binds to a skeleton but the component declares none",
+                    layer.id, component.id
+                ))
+            })?;
+            match binding {
+                LayerBinding::Bone { bone } => skeleton
+                    .bone_art(bone)
+                    .ok_or_else(|| Open2dError::invalid_scene(format!("layer `{}` references unknown bone `{bone}`", layer.id)))?,
+                LayerBinding::Attach { point } => {
+                    let points = &component.skeleton.as_ref().expect("skeleton exists when bound").attach_points;
+                    resolve_attach_affine(skeleton, points, point)?
+                }
+            }
+        }
+        else {
+            Affine2::IDENTITY
+        };
         let entry_affine = stage_affine.then(&bound_affine).then(&transform.to_affine());
         let opacity = override_entry.and_then(|entry| entry.opacity).unwrap_or(layer.opacity);
         let base_order = draw_slot_order(component, &layer.id, layer.order);
@@ -718,6 +755,29 @@ fn collect_component<S: Stage + ?Sized>(
         let resolved_mesh: Option<Vec<[f32; 2]>> = parametric_layer
             .and_then(|entry| entry.grid.as_ref())
             .map(|points| points.iter().map(|point| entry_affine.apply(*point)).collect());
+        let resolved_uv_mesh = if !layer.deformers.is_empty() {
+            if !matches!(element, Element::Bitmap { .. }) {
+                return Err(Open2dError::invalid_scene(format!(
+                    "layer `{}` in `{}` has deformers but exposes non-bitmap element `{element_id}`",
+                    layer.id, component.id
+                )));
+            }
+            let evaluation = MeshEvaluation {
+                component,
+                layer,
+                layer_transform: transform,
+                parametric_layer,
+                rest_skeleton: rest_skeleton.as_ref(),
+                posed_skeleton: pose_skeleton.as_ref(),
+                rest_bound: rest_bound_affine,
+                posed_bound: bound_affine,
+                stage_affine: &stage_affine,
+            };
+            Some(resolve_layer_mesh(&evaluation)?)
+        }
+        else {
+            None
+        };
         match element {
             Element::Vector { id, fill, .. } => {
                 let effective_fill = override_entry.and_then(|entry| entry.fill).unwrap_or(*fill);
@@ -754,6 +814,7 @@ fn collect_component<S: Stage + ?Sized>(
                 );
                 info.nodes = resolved_nodes;
                 info.mesh = resolved_mesh;
+                info.uv_mesh = resolved_uv_mesh;
                 stage_draw(info, element.clone(), base_order, index, &mut nodes);
             }
             Element::Instance {
@@ -956,6 +1017,7 @@ fn collect_component<S: Stage + ?Sized>(
                         fill,
                         nodes: Vec::new(),
                         mesh,
+                        uv_mesh: None,
                     };
                     let node_seq = seq_base + piece_index;
                     nodes.push(LocalNode {
@@ -1005,6 +1067,7 @@ fn collect_component<S: Stage + ?Sized>(
                 fill,
                 nodes: Vec::new(),
                 mesh: None,
+                uv_mesh: None,
             };
             nodes.push(LocalNode {
                 key: info.key.clone(),

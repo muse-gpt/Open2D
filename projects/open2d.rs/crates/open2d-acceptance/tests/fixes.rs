@@ -31,6 +31,7 @@ fn layer(id: &str, order: i32, frame: &str, duration: u32) -> Layer {
         mask: None,
         binding: None,
         visible: true,
+        ..Layer::default()
     }
 }
 

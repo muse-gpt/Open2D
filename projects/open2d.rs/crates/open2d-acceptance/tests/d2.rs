@@ -28,6 +28,7 @@ fn layer(id: &str, order: i32, frames: Vec<Option<&str>>, transform: Transform) 
         mask: None,
         binding: None,
         visible: true,
+        ..Layer::default()
     }
 }
 
@@ -237,6 +238,7 @@ fn head_component(id: &str, fps: u32, duration: u32, missing_three_quarter: bool
                     nodes: vec![ParametricNodeCorrection { node: "tilt".to_owned(), rotation: 5.0, offset: [1.0, 0.0] }],
                     grid_offsets: Vec::new(),
                     view: None,
+                    ..Default::default()
                 },
                 ParametricCorrection {
                     id: "yaw-blink-half-foreshorten".to_owned(),
@@ -246,6 +248,7 @@ fn head_component(id: &str, fps: u32, duration: u32, missing_three_quarter: bool
                     nodes: Vec::new(),
                     grid_offsets: Vec::new(),
                     view: None,
+                    ..Default::default()
                 },
             ],
             tracks: Vec::new(),

@@ -16,7 +16,9 @@ import type {
     HitRegion,
     HitResult,
     Layer,
+    LayerDeformer,
     Mask,
+    MeshDef,
     OutfitView,
     ProjectCreateOptions,
     ProjectData,
@@ -189,6 +191,16 @@ export class Project {
     /** Sets or clears a layer mask. */
     setLayerMask(component: string, layer: string, mask: Mask | null): this {
         return this.edit('project.setLayerMask', { component, layer, mask });
+    }
+
+    /** Replaces the ordered deformer stack of one layer. */
+    setLayerDeformers(component: string, layer: string, deformers: LayerDeformer[]): this {
+        return this.edit('project.setLayerDeformers', { component, layer, deformers });
+    }
+
+    /** Sets one bitmap UV mesh on a layer, clearing any deeper deformer stack. */
+    setLayerMesh(component: string, layer: string, mesh: MeshDef | null): this {
+        return this.edit('project.setLayerMesh', { component, layer, mesh });
     }
 
     /** Adds a frame label. */

@@ -29,6 +29,7 @@ fn layer(id: &str, frames: Vec<Option<&str>>) -> Layer {
         mask: None,
         binding: None,
         visible: true,
+        ..Layer::default()
     }
 }
 

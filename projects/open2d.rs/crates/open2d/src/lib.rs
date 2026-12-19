@@ -92,6 +92,7 @@ impl From<serde_json::Error> for Open2dError {
 }
 
 pub mod command;
+pub mod deform;
 pub mod draworder;
 pub mod eval;
 pub mod fixes;
@@ -105,18 +106,21 @@ pub mod skeleton;
 pub mod wardrobe;
 
 pub use command::execute;
+pub use deform::{validate_layer_deformers, validate_mesh};
 pub use draworder::{DrawNode, DrawOrderConstraint, DrawSlotDef, resolve_draw_order};
 pub use eval::{
     DrawLayer, EvalOverrides, FrameDiagnostic, FrameEvent, FrameTable, HitResult, ResolvedAttachPoint, ResolvedFix,
-    ResolvedLocalBone, ResolvedNode, ResolvedPose, evaluate, evaluate_with, hit_test, hit_test_with,
+    ResolvedLocalBone, ResolvedNode, ResolvedPose, ResolvedUvMesh, evaluate, evaluate_with, hit_test, hit_test_with,
 };
 pub use fixes::{FixReport, FixTarget, effective_fix_target, hand_fix_report};
 pub use model::{
     BitmapAsset, ComponentDef, DrawOrderConstraint as ComponentDrawOrderConstraint, Element, FixDisposition, FrameLabel,
     HandFix, HitAction,
-    HitRegion, InstanceAttachment, InstanceOverride, Layer, LayerBinding, Mask, OutfitKey, PACKAGE_SCHEMA, PROJECT_SCHEMA,
+    HitRegion, InstanceAttachment, InstanceOverride, Layer, LayerBinding, LayerDeformer, Mask, MeshDef, MeshVertex, OutfitKey,
+    PACKAGE_SCHEMA, PROJECT_SCHEMA,
     ParameterDef, ParameterTrack, ParameterTrackKey, TrackInterpolation,
-    ParametricCorrection, ParametricDef, ParametricElementKey, ParametricGridDef, ParametricGridKey, ParametricLayerDef,
+    ParametricCorrection, ParametricCorrectionPose, ParametricDef, ParametricElementKey, ParametricGridDef, ParametricGridKey,
+    ParametricLayerDef,
     ParametricNodeCorrection, ParametricNodeKey, ParametricRotationNode, ParametricViewDef, Project, ProjectCreateOptions,
     Rect2, RuntimePackage, Stage, TimelineEvent, Transform, Tween, TweenKey, VectorShape, ViewPiece, WardrobeCatalog,
     WardrobeItem, WardrobeSlot, WardrobeSlotDef, WardrobeState,

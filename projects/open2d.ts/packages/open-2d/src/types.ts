@@ -37,6 +37,22 @@ export interface Stroke {
     width: number;
 }
 
+export interface MeshVertex {
+    rest: [number, number];
+    uv: [number, number];
+}
+
+export interface MeshDef {
+    vertices: MeshVertex[];
+    triangles?: [number, number, number][];
+}
+
+export type LayerDeformer =
+    | { kind: 'mesh'; mesh: MeshDef }
+    | { kind: 'skin'; weights?: BoneWeight[][] }
+    | { kind: 'parametric'; grid?: boolean; nodes?: string[] }
+    | { kind: 'transform'; transform?: TransformInput; pivot?: [number, number] };
+
 export type WardrobeSlot =
     | 'back-hair'
     | 'front-hair'
@@ -175,14 +191,22 @@ export interface ParametricNodeCorrection {
     offset?: [number, number];
 }
 
+export interface ParametricCorrectionPose {
+    at?: Record<string, number>;
+    nodes?: ParametricNodeCorrection[];
+    gridOffsets?: [number, number][];
+}
+
 export interface ParametricCorrection {
     id: string;
-    at: Record<string, number>;
+    at?: Record<string, number>;
     layer: string;
     element?: string | null;
     nodes?: ParametricNodeCorrection[];
     gridOffsets?: [number, number][];
     view?: string | null;
+    region?: Record<string, [number, number]>;
+    poses?: ParametricCorrectionPose[];
 }
 
 export interface ParameterTrackKey {
@@ -359,6 +383,7 @@ export interface Layer {
     mask?: Mask | null;
     binding?: LayerBinding | null;
     visible?: boolean;
+    deformers?: LayerDeformer[];
 }
 
 export interface FrameLabel {
@@ -500,6 +525,12 @@ export interface ResolvedNode {
     matrix: [number, number, number, number, number, number];
 }
 
+export interface ResolvedUvMesh {
+    vertices: [number, number][];
+    uvs: [number, number][];
+    triangles: [number, number, number][];
+}
+
 export interface DrawLayer {
     path: string;
     key: string;
@@ -522,6 +553,7 @@ export interface DrawLayer {
     fill: Rgba | null;
     nodes: ResolvedNode[];
     mesh: [number, number][] | null;
+    uvMesh?: ResolvedUvMesh | null;
 }
 
 export interface TransformData {

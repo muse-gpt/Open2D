@@ -6,8 +6,8 @@ use media_image::{Bitmap, Fit, Frame};
 use media_raster::{AlphaMatte, Paint};
 
 use crate::Open2dError;
-use crate::eval::{DrawLayer, EvalOverrides, ResolvedFix, ResolvedDraw, collect_frame};
-use crate::model::{Element, Mask, Stage, Stroke, VectorShape};
+use crate::eval::{DrawLayer, EvalOverrides, ResolvedDraw, ResolvedFix, ResolvedUvMesh, collect_frame};
+use crate::model::{BitmapAsset, Element, Mask, Stage, Stroke, VectorShape};
 
 fn matrix_affine(matrix: [f32; 6]) -> Affine2 {
     Affine2 { a: matrix[0], b: matrix[1], c: matrix[2], d: matrix[3], tx: matrix[4], ty: matrix[5] }
@@ -72,6 +72,126 @@ fn draw_stroke(frame: &mut Frame, points: &[[f32; 2]], stroke: &Stroke) {
     frame.stroke_polyline(&closed, stroke.width, Rgba(stroke.color), 1.0, false);
 }
 
+#[inline]
+fn cross2(a: [f32; 2], b: [f32; 2]) -> f32 {
+    a[0] * b[1] - a[1] * b[0]
+}
+
+/// Bilinear source sample that premultiplies alpha before interpolation and
+/// returns `[premultiplied r, g, b, straight alpha]`; straight RGB never picks
+/// up the colour of transparent neighbours.
+fn sample_asset_premultiplied(asset: &BitmapAsset, u: f32, v: f32) -> [f32; 4] {
+    let max_x = asset.width.saturating_sub(1) as f32;
+    let max_y = asset.height.saturating_sub(1) as f32;
+    let x = (u.clamp(0.0, 1.0) * max_x).clamp(0.0, max_x);
+    let y = (v.clamp(0.0, 1.0) * max_y).clamp(0.0, max_y);
+    let x0 = x.floor() as u32;
+    let y0 = y.floor() as u32;
+    let fx = x - x0 as f32;
+    let fy = y - y0 as f32;
+    let x1 = (x0 + 1).min(asset.width.saturating_sub(1));
+    let y1 = (y0 + 1).min(asset.height.saturating_sub(1));
+    let at = |px: u32, py: u32| -> [f32; 4] {
+        let index = ((py * asset.width + px) as usize) * 4;
+        let alpha = f32::from(asset.rgba[index + 3]);
+        let factor = alpha / 255.0;
+        [
+            f32::from(asset.rgba[index]) * factor,
+            f32::from(asset.rgba[index + 1]) * factor,
+            f32::from(asset.rgba[index + 2]) * factor,
+            alpha,
+        ]
+    };
+    let (c00, c10, c01, c11) = (at(x0, y0), at(x1, y0), at(x0, y1), at(x1, y1));
+    let mut out = [0.0f32; 4];
+    for channel in 0..4 {
+        let top = c00[channel] * (1.0 - fx) + c10[channel] * fx;
+        let bottom = c01[channel] * (1.0 - fx) + c11[channel] * fx;
+        out[channel] = top * (1.0 - fy) + bottom * fy;
+    }
+    out
+}
+
+fn rasterize_uv_mesh(frame: &mut Frame, asset: &BitmapAsset, mesh: &ResolvedUvMesh) -> Result<(), Open2dError> {
+    if asset.width == 0 || asset.height == 0 {
+        return Err(Open2dError::invalid_scene(format!("bitmap asset `{}` has empty dimensions", asset.id)));
+    }
+    if mesh.vertices.len() != mesh.uvs.len() {
+        return Err(Open2dError::internal("uv mesh vertices and uvs differ in length"));
+    }
+    let mut painted = vec![false; (frame.width as usize) * (frame.height as usize)];
+    for triangle in &mesh.triangles {
+        let mut indices = [triangle[0] as usize, triangle[1] as usize, triangle[2] as usize];
+        for index in indices {
+            if index >= mesh.vertices.len() {
+                return Err(Open2dError::invalid_scene(format!(
+                    "uv mesh triangle references vertex {index} out of {} vertices",
+                    mesh.vertices.len()
+                )));
+            }
+        }
+        let p0 = mesh.vertices[indices[0]];
+        let mut p1 = mesh.vertices[indices[1]];
+        let mut p2 = mesh.vertices[indices[2]];
+        let uv0 = mesh.uvs[indices[0]];
+        let mut uv1 = mesh.uvs[indices[1]];
+        let mut uv2 = mesh.uvs[indices[2]];
+        let mut area = cross2([p1[0] - p0[0], p1[1] - p0[1]], [p2[0] - p0[0], p2[1] - p0[1]]);
+        if area < 0.0 {
+            std::mem::swap(&mut p1, &mut p2);
+            std::mem::swap(&mut uv1, &mut uv2);
+            indices.swap(1, 2);
+            area = -area;
+        }
+        if area <= 1e-9 {
+            continue;
+        }
+        let min_x = p0[0].min(p1[0]).min(p2[0]);
+        let max_x = p0[0].max(p1[0]).max(p2[0]);
+        let min_y = p0[1].min(p1[1]).min(p2[1]);
+        let max_y = p0[1].max(p1[1]).max(p2[1]);
+        let x_start = ((min_x - 0.5).floor() as i64).max(0);
+        let x_end = ((max_x - 0.5).ceil() as i64).min(i64::from(frame.width) - 1);
+        let y_start = ((min_y - 0.5).floor() as i64).max(0);
+        let y_end = ((max_y - 0.5).ceil() as i64).min(i64::from(frame.height) - 1);
+        if x_end < x_start || y_end < y_start {
+            continue;
+        }
+        for py in y_start..=y_end {
+            for px in x_start..=x_end {
+                let sample = [px as f32 + 0.5, py as f32 + 0.5];
+                let w0 = cross2([p1[0] - sample[0], p1[1] - sample[1]], [p2[0] - sample[0], p2[1] - sample[1]]) / area;
+                let w1 = cross2([p2[0] - sample[0], p2[1] - sample[1]], [p0[0] - sample[0], p0[1] - sample[1]]) / area;
+                let w2 = cross2([p0[0] - sample[0], p0[1] - sample[1]], [p1[0] - sample[0], p1[1] - sample[1]]) / area;
+                if w0 < -1e-6 || w1 < -1e-6 || w2 < -1e-6 {
+                    continue;
+                }
+                let index = py as u32 * frame.width + px as u32;
+                if painted[index as usize] {
+                    continue;
+                }
+                let u = (w0 * uv0[0] + w1 * uv1[0] + w2 * uv2[0]).clamp(0.0, 1.0);
+                let v = (w0 * uv0[1] + w1 * uv1[1] + w2 * uv2[1]).clamp(0.0, 1.0);
+                let texel = sample_asset_premultiplied(asset, u, v);
+                let alpha = texel[3];
+                if alpha <= 0.0 {
+                    continue;
+                }
+                let inverse = 255.0 / alpha;
+                let color = Rgba([
+                    (texel[0] * inverse).clamp(0.0, 255.0).round() as u8,
+                    (texel[1] * inverse).clamp(0.0, 255.0).round() as u8,
+                    (texel[2] * inverse).clamp(0.0, 255.0).round() as u8,
+                    alpha.clamp(0.0, 255.0).round() as u8,
+                ]);
+                frame.blend(px as u32, py as u32, color);
+                painted[index as usize] = true;
+            }
+        }
+    }
+    Ok(())
+}
+
 fn draw_content<S: Stage + ?Sized>(frame: &mut Frame, draw: &ResolvedDraw, stage: &S) -> Result<(), Open2dError> {
     let info = &draw.info;
     let affine = effective_affine(info);
@@ -98,6 +218,10 @@ fn draw_content<S: Stage + ?Sized>(frame: &mut Frame, draw: &ResolvedDraw, stage
             let source = stage
                 .asset(asset)
                 .ok_or_else(|| Open2dError::invalid_scene(format!("missing bitmap asset `{asset}`")))?;
+            if let Some(mesh) = &info.uv_mesh {
+                rasterize_uv_mesh(frame, source, mesh)?;
+                return Ok(());
+            }
             let bitmap = Bitmap::new(source.width, source.height, source.rgba.clone());
             let mut local = Frame::new(frame.width, frame.height);
             local.draw_bitmap_cropped(&bitmap, *x, *y, *width, *height, Fit::Stretch, 1.0, 0.0, None);
