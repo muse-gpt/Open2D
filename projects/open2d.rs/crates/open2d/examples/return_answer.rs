@@ -5,6 +5,27 @@ use std::{env, error::Error, fs, path::PathBuf};
 fn main() -> Result<(), Box<dyn Error>> {
     let out = PathBuf::from(env::args().nth(1).expect("project directory"));
     let project = Project::open(&fs::read_to_string(out.join("project.json"))?)?;
+    let report = project.validate_publish(&open2d::PublishOptions {
+        start_frame: 0,
+        end_frame: 192,
+    })?;
+    fs::write(
+        out.join("publish-report.json"),
+        serde_json::to_vec_pretty(&report)?,
+    )?;
+    let mut original = project.clone();
+    for component in &mut original.components {
+        for element in &mut component.elements {
+            if let open2d::Element::Instance {
+                wardrobe: Some(state),
+                ..
+            } = element
+            {
+                state.keys.clear();
+            }
+        }
+    }
+    fs::write(out.join("base-project.json"), original.save()?)?;
     let data = serde_json::to_string(&project.publish())?;
     fs::write(out.join("runtime-package.json"), &data)?;
     let player = RuntimePackage::open(&data)?;
@@ -27,6 +48,12 @@ fn main() -> Result<(), Box<dyn Error>> {
     for i in key {
         let bytes = render_png(&player, i)?;
         assert_eq!(bytes, render_png(&project, i)?);
+        if matches!(i, 137 | 152) {
+            let before = render_png(&original, i)?;
+            assert_ne!(before, bytes, "wardrobe switch must be visible");
+            fs::write(out.join(format!("contrast-{i}-base.png")), before)?;
+            fs::write(out.join(format!("contrast-{i}-switched.png")), &bytes)?;
+        }
         fs::write(out.join(format!("keyframes/frame-{i:03}.png")), bytes)?;
         println!("proof {i}");
     }

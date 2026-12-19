@@ -77,5 +77,6 @@ const proof=process.argv.includes('--proof')
 run(resolve('target/release/examples/return_answer'),[output,...(proof?['--proof']:[])])
 if(!proof){
  run('ffmpeg',['-loglevel','error','-y','-framerate','24','-i',output+'/frames/frame-%03d.png','-frames:v','192','-c:v','libx264','-pix_fmt','yuv420p','-crf','16','-movflags','+faststart',output+'/return-answer.mp4'])
+ run('ffmpeg',['-loglevel','error','-y','-i',output+'/return-answer.mp4','-vf','scale=960:-2','-plays','0','-f','apng',output+'/return-answer.apng'])
  writeFileSync(output+'/play.html','<!doctype html><meta charset="utf-8"><title>回头应答 · 月汐</title><body style="margin:0;background:#10111c"><video style="width:100%;height:100vh" controls autoplay muted loop src="return-answer.mp4"></video>')
 }
