@@ -28,6 +28,7 @@ fn layer(id: &str, order: i32, frames: Vec<Option<&str>>) -> Layer {
         opacity: 1.0,
         tween: None,
         mask: None,
+        binding: None,
         visible: true,
     }
 }
@@ -46,6 +47,9 @@ fn component(id: &str, fps: u32, duration_frames: u32, loops: bool) -> Component
         hit_regions: Vec::new(),
         wardrobe_slots: Vec::new(),
         default_outfit: BTreeMap::new(),
+        skeleton: None,
+        draw_slots: Vec::new(),
+        draw_order: Vec::new(),
     }
 }
 
@@ -138,6 +142,8 @@ fn nested_instances_map_24fps_parent_to_12fps_child_with_phase() {
         overrides: Vec::new(),
         wardrobe: None,
         slot_transforms: BTreeMap::new(),
+        parameters: BTreeMap::new(),
+        attachment: None,
     });
     stage.elements.push(Element::Instance {
         id: "inst-b".to_owned(),
@@ -147,6 +153,8 @@ fn nested_instances_map_24fps_parent_to_12fps_child_with_phase() {
         overrides: Vec::new(),
         wardrobe: None,
         slot_transforms: BTreeMap::new(),
+        parameters: BTreeMap::new(),
+        attachment: None,
     });
     stage.layers.push(layer(
         "layer-a",
@@ -214,6 +222,8 @@ fn tween_and_per_instance_overrides_resolve_independently() {
         }],
         wardrobe: None,
         slot_transforms: BTreeMap::new(),
+        parameters: BTreeMap::new(),
+        attachment: None,
     });
     stage.elements.push(Element::Instance {
         id: "inst-b".to_owned(),
@@ -223,6 +233,8 @@ fn tween_and_per_instance_overrides_resolve_independently() {
         overrides: Vec::new(),
         wardrobe: None,
         slot_transforms: BTreeMap::new(),
+        parameters: BTreeMap::new(),
+        attachment: None,
     });
     let mut mover = layer("mover", 10, vec![Some("box"); 5]);
     mover.tween = Some(Tween {
@@ -333,6 +345,8 @@ fn save_reopen_and_runtime_package_match_frame_tables_and_event_logs() {
         overrides: Vec::new(),
         wardrobe: None,
         slot_transforms: BTreeMap::new(),
+        parameters: BTreeMap::new(),
+        attachment: None,
     });
     stage.elements.push(Element::Instance {
         id: "inst-b".to_owned(),
@@ -342,6 +356,8 @@ fn save_reopen_and_runtime_package_match_frame_tables_and_event_logs() {
         overrides: Vec::new(),
         wardrobe: None,
         slot_transforms: BTreeMap::new(),
+        parameters: BTreeMap::new(),
+        attachment: None,
     });
     let mut hero = layer("hero-layer", 10, vec![Some("hero"); 8]);
     hero.mask = Some(Mask::Rect { x: 0.0, y: 0.0, width: 4.0, height: 6.0 });

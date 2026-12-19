@@ -7,6 +7,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::Open2dError;
+use crate::draworder::validate_constraints;
+pub use crate::draworder::{DrawOrderConstraint, DrawSlotDef};
+use crate::skeleton::{AttachPointDef, SkeletonDef, validate_skeleton};
+use crate::wardrobe::{GarmentPiece, LocalBoneDef, validate_item_against_skeleton, validate_item_pieces};
 
 /// Contract namespace for saved editor projects.
 pub const PROJECT_SCHEMA: &str = "open-2d.contract/v0";
@@ -235,6 +239,14 @@ pub enum WardrobeSlot {
     Hat,
     /// Rigid held item following its slot transform.
     HeldItem,
+    /// Top garment or complete outfit.
+    Top,
+    /// Bottom garment.
+    Bottom,
+    /// Gloves or hand coverings.
+    Gloves,
+    /// Shoes or footwear.
+    Shoes,
 }
 
 impl WardrobeSlot {
@@ -245,6 +257,10 @@ impl WardrobeSlot {
             Self::FrontHair => "front-hair",
             Self::Hat => "hat",
             Self::HeldItem => "held-item",
+            Self::Top => "top",
+            Self::Bottom => "bottom",
+            Self::Gloves => "gloves",
+            Self::Shoes => "shoes",
         }
     }
 
@@ -255,11 +271,29 @@ impl WardrobeSlot {
             "front-hair" => Ok(Self::FrontHair),
             "hat" => Ok(Self::Hat),
             "held-item" => Ok(Self::HeldItem),
+            "top" => Ok(Self::Top),
+            "bottom" => Ok(Self::Bottom),
+            "gloves" => Ok(Self::Gloves),
+            "shoes" => Ok(Self::Shoes),
             other => Err(Open2dError::invalid_input(format!(
-                "unknown wardrobe slot `{other}`; expected `back-hair`, `front-hair`, `hat` or `held-item`"
+                "unknown wardrobe slot `{other}`; expected `back-hair`, `front-hair`, `hat`, `held-item`, `top`, `bottom`, `gloves` or `shoes`"
             ))),
         }
     }
+}
+
+/// One discrete outfit switch key active over `[frame, end)`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OutfitKey {
+    /// Inclusive start frame of the switch.
+    pub frame: u32,
+    /// Exclusive end frame; `None` holds until the next key or the end of the timeline.
+    #[serde(default)]
+    pub end: Option<u32>,
+    /// Per-slot assignments applied while the key is active.
+    #[serde(default)]
+    pub assignments: BTreeMap<WardrobeSlot, Option<String>>,
 }
 
 /// Explicit per-slot outfit assignments on a role instance.
@@ -272,6 +306,9 @@ pub struct WardrobeState {
     /// Explicit slot assignments.
     #[serde(default)]
     pub assignments: BTreeMap<WardrobeSlot, Option<String>>,
+    /// Discrete outfit switch keys resolved as half-open steps by frame.
+    #[serde(default)]
+    pub keys: Vec<OutfitKey>,
 }
 
 impl WardrobeState {
@@ -283,6 +320,22 @@ impl WardrobeState {
     /// Explicitly unequips one slot, distinct from an unspecified slot.
     pub fn unequip(&mut self, slot: WardrobeSlot) {
         self.assignments.insert(slot, None);
+    }
+
+    /// Sets one slot at a discrete start frame, creating or patching that key.
+    pub fn equip_at(&mut self, frame: u32, end: Option<u32>, slot: WardrobeSlot, item: Option<String>) {
+        let key = match self.keys.iter_mut().find(|key| key.frame == frame) {
+            Some(key) => key,
+            None => {
+                self.keys.push(OutfitKey { frame, end, assignments: BTreeMap::new() });
+                self.keys.sort_by_key(|key| key.frame);
+                self.keys.iter_mut().find(|key| key.frame == frame).expect("inserted key exists")
+            }
+        };
+        if end.is_some() {
+            key.end = end;
+        }
+        key.assignments.insert(slot, item);
     }
 }
 
@@ -307,8 +360,18 @@ pub struct WardrobeItem {
     pub id: String,
     /// Slot the item can occupy.
     pub slot: WardrobeSlot,
-    /// Vector or bitmap drawing of the item.
-    pub element: Element,
+    /// Single vector or bitmap drawing for rigid items.
+    #[serde(default)]
+    pub element: Option<Element>,
+    /// Multi-piece garment mapping pieces to draw slots and skeleton bindings.
+    #[serde(default)]
+    pub pieces: Vec<GarmentPiece>,
+    /// Extra local bones owned by the garment, e.g. a cuff chain.
+    #[serde(default)]
+    pub local_bones: Vec<LocalBoneDef>,
+    /// Attach points owned by the garment.
+    #[serde(default)]
+    pub attach_points: Vec<AttachPointDef>,
     /// Pivot in item-local coordinates that lands on the slot attach point.
     #[serde(default)]
     pub pivot: [f32; 2],
@@ -324,6 +387,37 @@ pub struct WardrobeCatalog {
     /// Available items.
     #[serde(default)]
     pub items: Vec<WardrobeItem>,
+}
+
+/// Attachment of a nested instance to a bone or attach point of the parent skeleton.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InstanceAttachment {
+    /// Parent skeleton bone id; exactly one of `bone` or `point` is used.
+    #[serde(default)]
+    pub bone: Option<String>,
+    /// Parent skeleton attach point id.
+    #[serde(default)]
+    pub point: Option<String>,
+    /// Local offset applied in the attached bone or point frame.
+    #[serde(default)]
+    pub offset: [f32; 2],
+}
+
+/// Binding of a component layer to the component skeleton.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "kebab-case", rename_all_fields = "camelCase")]
+pub enum LayerBinding {
+    /// Layer art follows one skeleton bone in bone-art coordinates.
+    Bone {
+        /// Bone id.
+        bone: String,
+    },
+    /// Layer art follows one skeleton attach point.
+    Attach {
+        /// Attach point id.
+        point: String,
+    },
 }
 
 /// One element placed on a component layer or inside a wardrobe item.
@@ -380,6 +474,12 @@ pub enum Element {
         /// Per-instance rigid slot transform overrides.
         #[serde(default)]
         slot_transforms: BTreeMap<WardrobeSlot, Transform>,
+        /// Per-instance parametric input values.
+        #[serde(default)]
+        parameters: BTreeMap<String, f32>,
+        /// Optional parent skeleton attachment; applied once before the instance transform.
+        #[serde(default)]
+        attachment: Option<InstanceAttachment>,
     },
 }
 
@@ -419,6 +519,9 @@ pub struct Layer {
     /// Optional layer mask in layer-local coordinates.
     #[serde(default)]
     pub mask: Option<Mask>,
+    /// Optional skeleton binding; the layer transform is applied inside the binding frame.
+    #[serde(default)]
+    pub binding: Option<LayerBinding>,
     /// Layer visibility.
     #[serde(default = "default_true")]
     pub visible: bool,
@@ -531,6 +634,15 @@ pub struct ComponentDef {
     /// Default outfit inherited by unspecified slots.
     #[serde(default)]
     pub default_outfit: BTreeMap<WardrobeSlot, Option<String>>,
+    /// Optional 2D skeleton.
+    #[serde(default)]
+    pub skeleton: Option<SkeletonDef>,
+    /// Stable draw slots declared by a role template.
+    #[serde(default)]
+    pub draw_slots: Vec<DrawSlotDef>,
+    /// Discrete draw-order constraints active over frame intervals.
+    #[serde(default)]
+    pub draw_order: Vec<DrawOrderConstraint>,
 }
 
 impl ComponentDef {
@@ -732,6 +844,9 @@ impl Project {
             hit_regions: Vec::new(),
             wardrobe_slots: Vec::new(),
             default_outfit: BTreeMap::new(),
+            skeleton: None,
+            draw_slots: Vec::new(),
+            draw_order: Vec::new(),
         };
         let project = Self {
             schema: PROJECT_SCHEMA.to_owned(),
@@ -882,13 +997,114 @@ pub fn validate_stage<S: Stage + ?Sized>(stage: &S) -> Result<(), Open2dError> {
             if let Element::Instance { component: target, .. } = element
                 && stage.component(target).is_none()
             {
-                return Err(Open2dError::invalid_scene(format!(
+                return Err(Open2dError::missing_dependency(format!(
                     "instance `{}` in `{}` references missing component `{target}`",
                     element.id(),
                     component.id
                 )));
             }
+            if let Element::Instance { attachment: Some(attachment), .. } = element {
+                let Some(skeleton) = &component.skeleton else {
+                    return Err(Open2dError::invalid_scene(format!(
+                        "instance `{}` in `{}` attaches to a skeleton but the parent component declares none",
+                        element.id(),
+                        component.id
+                    )));
+                };
+                if attachment.bone.is_some() == attachment.point.is_some() {
+                    return Err(Open2dError::invalid_scene(format!(
+                        "instance `{}` in `{}` must declare exactly one of `bone` or `point`",
+                        element.id(),
+                        component.id
+                    )));
+                }
+                if !attachment.offset[0].is_finite() || !attachment.offset[1].is_finite() {
+                    return Err(Open2dError::invalid_scene(format!(
+                        "instance `{}` in `{}` attachment offset must be finite",
+                        element.id(),
+                        component.id
+                    )));
+                }
+                if let Some(bone) = &attachment.bone
+                    && !skeleton.bones.iter().any(|entry| &entry.id == bone)
+                {
+                    return Err(Open2dError::invalid_scene(format!(
+                        "instance `{}` in `{}` attaches to unknown bone `{bone}`",
+                        element.id(),
+                        component.id
+                    )));
+                }
+                if let Some(point) = &attachment.point
+                    && !skeleton.attach_points.iter().any(|entry| &entry.id == point)
+                {
+                    return Err(Open2dError::invalid_scene(format!(
+                        "instance `{}` in `{}` attaches to unknown attach point `{point}`",
+                        element.id(),
+                        component.id
+                    )));
+                }
+            }
         }
+        if let Some(skeleton) = &component.skeleton {
+            validate_skeleton(skeleton, component.duration_frames).map_err(|error| {
+                Open2dError::invalid_scene(format!("component `{}` skeleton: {}", component.id, error.message()))
+            })?;
+        }
+        for layer in &component.layers {
+            if let Some(binding) = &layer.binding {
+                let Some(skeleton) = &component.skeleton else {
+                    return Err(Open2dError::invalid_scene(format!(
+                        "layer `{}` in `{}` binds to a skeleton but the component declares none",
+                        layer.id, component.id
+                    )));
+                };
+                match binding {
+                    LayerBinding::Bone { bone } => {
+                        if !skeleton.bones.iter().any(|entry| &entry.id == bone) {
+                            return Err(Open2dError::invalid_scene(format!(
+                                "layer `{}` in `{}` binds to unknown bone `{bone}`",
+                                layer.id, component.id
+                            )));
+                        }
+                    }
+                    LayerBinding::Attach { point } => {
+                        if !skeleton.attach_points.iter().any(|entry| &entry.id == point) {
+                            return Err(Open2dError::invalid_scene(format!(
+                                "layer `{}` in `{}` binds to unknown attach point `{point}`",
+                                layer.id, component.id
+                            )));
+                        }
+                    }
+                }
+            }
+        }
+        let mut draw_slot_ids = BTreeSet::new();
+        for def in &component.draw_slots {
+            if def.id.is_empty() {
+                return Err(Open2dError::invalid_scene(format!(
+                    "component `{}` has a draw slot with an empty id",
+                    component.id
+                )));
+            }
+            if !draw_slot_ids.insert(def.id.as_str()) {
+                return Err(Open2dError::invalid_scene(format!(
+                    "component `{}` declares draw slot `{}` more than once",
+                    component.id, def.id
+                )));
+            }
+        }
+        let mut known_draw_keys: BTreeSet<String> = draw_slot_ids.iter().map(|id| (*id).to_owned()).collect();
+        for layer in &component.layers {
+            known_draw_keys.insert(layer.id.clone());
+        }
+        for item in &stage.stage_wardrobe().items {
+            for piece in &item.pieces {
+                known_draw_keys.insert(piece.slot.clone());
+            }
+        }
+        validate_constraints(&component.draw_order, &known_draw_keys, component.duration_frames).map_err(|error| {
+            Open2dError::invalid_scene(format!("component `{}` draw order: {}", component.id, error.message()))
+        })?;
         let mut layer_ids = BTreeSet::new();
         for layer in &component.layers {
             if layer.id.is_empty() {
@@ -1034,11 +1250,30 @@ pub fn validate_stage<S: Stage + ?Sized>(stage: &S) -> Result<(), Open2dError> {
         if !item_ids.insert(item.id.as_str()) {
             return Err(Open2dError::invalid_scene(format!("duplicate wardrobe item id `{}`", item.id)));
         }
-        if matches!(item.element, Element::Instance { .. }) {
+        validate_item_pieces(item)?;
+        if let Some(element) = &item.element
+            && matches!(element, Element::Instance { .. })
+        {
             return Err(Open2dError::invalid_scene(format!(
                 "wardrobe item `{}` must be a vector or bitmap element",
                 item.id
             )));
+        }
+        for piece in &item.pieces {
+            if matches!(piece.element, Element::Instance { .. }) {
+                return Err(Open2dError::invalid_scene(format!(
+                    "wardrobe item `{}` piece `{}` must be a vector or bitmap element",
+                    item.id, piece.slot
+                )));
+            }
+            if let Element::Bitmap { asset, id, .. } = &piece.element
+                && stage.asset(asset).is_none()
+            {
+                return Err(Open2dError::missing_dependency(format!(
+                    "wardrobe item `{}` piece `{}` bitmap `{id}` references missing asset `{asset}`",
+                    item.id, piece.slot
+                )));
+            }
         }
     }
     // Bitmap layers must reference existing assets.
@@ -1047,7 +1282,7 @@ pub fn validate_stage<S: Stage + ?Sized>(stage: &S) -> Result<(), Open2dError> {
             if let Element::Bitmap { asset, id, .. } = element
                 && stage.asset(asset).is_none()
             {
-                return Err(Open2dError::invalid_scene(format!(
+                return Err(Open2dError::missing_dependency(format!(
                     "bitmap element `{id}` in `{}` references missing asset `{asset}`",
                     component.id
                 )));
@@ -1055,13 +1290,90 @@ pub fn validate_stage<S: Stage + ?Sized>(stage: &S) -> Result<(), Open2dError> {
         }
     }
     for item in &stage.stage_wardrobe().items {
-        if let Element::Bitmap { asset, id, .. } = &item.element
+        if let Some(Element::Bitmap { asset, id, .. }) = &item.element
             && stage.asset(asset).is_none()
         {
-            return Err(Open2dError::invalid_scene(format!(
+            return Err(Open2dError::missing_dependency(format!(
                 "wardrobe item `{}` element `{id}` references missing asset `{asset}`",
                 item.id
             )));
+        }
+    }
+    // Component skeletons constrain equippable garment bindings and role slots.
+    for component in stage.stage_components() {
+        let Some(skeleton) = &component.skeleton else {
+            continue;
+        };
+        for def in &component.wardrobe_slots {
+            for item in &stage.stage_wardrobe().items {
+                if item.slot == def.slot {
+                    validate_item_against_skeleton(item, skeleton).map_err(|error| {
+                        Open2dError::invalid_scene(format!("component `{}`: {}", component.id, error.message()))
+                    })?;
+                }
+            }
+        }
+    }
+    // Instance outfit assignments and discrete keys must name existing items of the right slot.
+    for component in stage.stage_components() {
+        for element in &component.elements {
+            let Element::Instance { id, component: target_id, wardrobe, .. } = element else {
+                continue;
+            };
+            let Some(target) = stage.component(target_id) else {
+                continue;
+            };
+            let check_assignment = |slot: WardrobeSlot, item: &Option<String>, context: &str| -> Result<(), Open2dError> {
+                if !target.wardrobe_slots.iter().any(|def| def.slot == slot) {
+                    return Err(Open2dError::invalid_input(format!(
+                        "instance `{id}` in `{}` {context} targets slot `{}` not declared by `{target_id}`",
+                        component.id,
+                        slot.as_str()
+                    )));
+                }
+                let found = item.as_deref();
+                if let Some(item_id) = found {
+                    let Some(entry) = stage.wardrobe_item(item_id) else {
+                        return Err(Open2dError::missing_dependency(format!(
+                            "instance `{id}` in `{}` {context} references missing wardrobe item `{item_id}`",
+                            component.id
+                        )));
+                    };
+                    if entry.slot != slot {
+                        return Err(Open2dError::invalid_input(format!(
+                            "wardrobe item `{item_id}` occupies slot `{}`, not `{}`",
+                            entry.slot.as_str(),
+                            slot.as_str()
+                        )));
+                    }
+                }
+                Ok(())
+            };
+            let Some(state) = wardrobe else {
+                continue;
+            };
+            for (slot, item) in &state.assignments {
+                check_assignment(*slot, item, "assignment")?;
+            }
+            for key in &state.keys {
+                if key.frame >= target.duration_frames {
+                    return Err(Open2dError::invalid_scene(format!(
+                        "instance `{id}` in `{}` outfit key frame {} is outside `{target_id}` duration {}",
+                        component.id, key.frame, target.duration_frames
+                    )));
+                }
+                if let Some(end) = key.end
+                    && end <= key.frame
+                {
+                    return Err(Open2dError::invalid_scene(format!(
+                        "instance `{id}` in `{}` outfit key at frame {} has empty range [{}, {end})",
+                        component.id, key.frame, key.frame
+                    )));
+                }
+                for (slot, item) in &key.assignments {
+                    check_assignment(*slot, item, &format!("outfit key at frame {}", key.frame))?;
+                }
+            }
         }
     }
     Ok(())

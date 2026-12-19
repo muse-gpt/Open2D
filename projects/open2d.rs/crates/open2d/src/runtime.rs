@@ -6,8 +6,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::Open2dError;
-use crate::eval::{FrameTable, HitResult, evaluate, hit_test};
-use crate::model::{HitAction, RuntimePackage, Stage, validate_stage};
+use crate::eval::{FrameTable, HitResult, child_frame, evaluate, hit_test};
+use crate::model::{ComponentDef, Element, HitAction, RuntimePackage, Stage, TimelineEvent, validate_stage};
 
 const EVENT_EPSILON: f64 = 1e-9;
 
@@ -21,6 +21,9 @@ pub struct EmittedEvent {
     pub name: String,
     /// Root-local frame declared on the timeline.
     pub frame: u32,
+    /// Instance path when the event comes from a nested component instance.
+    #[serde(default)]
+    pub instance: Option<String>,
     /// Loop cycle that produced this occurrence.
     pub cycle: i64,
     /// Global root frame position of the occurrence.
@@ -170,7 +173,7 @@ impl RuntimeState {
         let root = package
             .component(package.stage_root())
             .ok_or_else(|| Open2dError::invalid_scene("root component missing"))?;
-        let mut occurrences: Vec<(f64, usize, i64)> = Vec::new();
+        let mut occurrences: Vec<PendingOccurrence> = Vec::new();
         for (index, event) in root.events.iter().enumerate() {
             let frame = event.frame as f64;
             if loops {
@@ -182,33 +185,72 @@ impl RuntimeState {
                 for cycle in c_min..=c_max {
                     let at = cycle as f64 * duration + frame;
                     if at > from + EVENT_EPSILON && at <= to + EVENT_EPSILON {
-                        occurrences.push((at, index, cycle));
+                        occurrences.push(PendingOccurrence {
+                            at,
+                            order: index,
+                            cycle,
+                            identity: (event.id.clone(), cycle),
+                            event: event.clone(),
+                            instance: None,
+                        });
                     }
                 }
             }
             else {
                 let at = frame;
                 if at > from + EVENT_EPSILON && at <= to + EVENT_EPSILON {
-                    occurrences.push((at, index, 0));
+                    occurrences.push(PendingOccurrence {
+                        at,
+                        order: index,
+                        cycle: 0,
+                        identity: (event.id.clone(), 0),
+                        event: event.clone(),
+                        instance: None,
+                    });
                 }
             }
         }
-        occurrences.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal).then(a.1.cmp(&b.1)));
+        // Nested component events are evaluated on integer global frames crossed
+        // by this step. Each occurrence is identified by its instance path and
+        // global frame so step boundaries and loop seams never repeat it.
+        let scan_start = (from.floor() as i64) + 1;
+        let scan_end = if loops { to.floor() as i64 } else { (to.floor() as i64).min(duration as i64 - 1) };
+        if scan_end >= scan_start {
+            for global_frame in scan_start..=scan_end {
+                let root_local = Self::frame_at(package, global_frame as f64);
+                let cycle = Self::cycle_at(package, global_frame as f64);
+                let mut nested = Vec::new();
+                collect_nested_events(package, root, root_local, package.stage_root(), &mut nested, 0);
+                for (offset, (path, event)) in nested.into_iter().enumerate() {
+                    let identity = (format!("{path}:{}", event.id), global_frame);
+                    occurrences.push(PendingOccurrence {
+                        at: global_frame as f64,
+                        order: 1000 + offset,
+                        cycle,
+                        identity,
+                        event,
+                        instance: Some(path),
+                    });
+                }
+            }
+        }
+        occurrences.sort_by(|a, b| {
+            a.at.partial_cmp(&b.at).unwrap_or(std::cmp::Ordering::Equal).then(a.order.cmp(&b.order))
+        });
         let mut delivered = Vec::new();
-        for (at, index, cycle) in occurrences {
-            let event = &root.events[index];
-            let identity = (event.id.clone(), cycle);
-            if !self.emitted.insert(identity) {
+        for occurrence in occurrences {
+            if !self.emitted.insert(occurrence.identity) {
                 continue;
             }
             let emitted = EmittedEvent {
-                id: event.id.clone(),
-                name: event.name.clone(),
-                frame: event.frame,
-                cycle,
-                at,
-                time: at / fps,
-                payload: event.payload.clone(),
+                id: occurrence.event.id.clone(),
+                name: occurrence.event.name.clone(),
+                frame: occurrence.event.frame,
+                instance: occurrence.instance,
+                cycle: occurrence.cycle,
+                at: occurrence.at,
+                time: occurrence.at / fps,
+                payload: occurrence.event.payload.clone(),
             };
             self.log.push(emitted.clone());
             delivered.push(emitted);
@@ -252,6 +294,44 @@ impl RuntimeState {
             frame: self.frame(package),
             cycle: self.cycle(package),
         })
+    }
+}
+
+struct PendingOccurrence {
+    at: f64,
+    order: usize,
+    cycle: i64,
+    identity: (String, i64),
+    event: TimelineEvent,
+    instance: Option<String>,
+}
+
+fn collect_nested_events(
+    package: &RuntimePackage,
+    component: &ComponentDef,
+    local_frame: u32,
+    path: &str,
+    out: &mut Vec<(String, TimelineEvent)>,
+    depth: usize,
+) {
+    if depth > 32 {
+        return;
+    }
+    for element in &component.elements {
+        let Element::Instance { id, component: child_id, time_offset, .. } = element else {
+            continue;
+        };
+        let Some(child) = package.component(child_id) else {
+            continue;
+        };
+        let child_path = format!("{path}/{id}");
+        let mapped = child_frame(local_frame, component.fps, child, *time_offset);
+        for event in &child.events {
+            if event.frame == mapped {
+                out.push((child_path.clone(), event.clone()));
+            }
+        }
+        collect_nested_events(package, child, mapped, &child_path, out, depth + 1);
     }
 }
 

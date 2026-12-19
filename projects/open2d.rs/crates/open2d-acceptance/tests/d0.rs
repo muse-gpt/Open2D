@@ -33,6 +33,7 @@ fn layer(id: &str, order: i32, frames: Vec<Option<&str>>) -> Layer {
         opacity: 1.0,
         tween: None,
         mask: None,
+        binding: None,
         visible: true,
     }
 }
@@ -69,6 +70,9 @@ fn wardrobes() -> Project {
             },
         ],
         default_outfit: BTreeMap::from([(WardrobeSlot::FrontHair, Some("hair.front.default".to_owned()))]),
+        skeleton: None,
+        draw_slots: Vec::new(),
+        draw_order: Vec::new(),
     };
     project.components.push(role);
     let stage = project.component_mut("stage").expect("stage");
@@ -80,6 +84,8 @@ fn wardrobes() -> Project {
         overrides: Vec::new(),
         wardrobe: None,
         slot_transforms: BTreeMap::new(),
+        parameters: BTreeMap::new(),
+        attachment: None,
     });
     stage.elements.push(Element::Instance {
         id: "inst-b".to_owned(),
@@ -89,59 +95,64 @@ fn wardrobes() -> Project {
         overrides: Vec::new(),
         wardrobe: None,
         slot_transforms: BTreeMap::new(),
+        parameters: BTreeMap::new(),
+        attachment: None,
     });
     stage.layers.push(layer("layer-a", 10, vec![Some("inst-a"); 4]));
     stage.layers.push(layer("layer-b", 20, vec![Some("inst-b"); 4]));
+    let item = |id: &str, slot: WardrobeSlot, element: Element, pivot: [f32; 2]| WardrobeItem {
+        id: id.to_owned(),
+        slot,
+        element: Some(element),
+        pieces: Vec::new(),
+        local_bones: Vec::new(),
+        attach_points: Vec::new(),
+        pivot,
+        revision: "1".to_owned(),
+    };
     project.wardrobe.items = vec![
-        WardrobeItem {
-            id: "hair.back.a".to_owned(),
-            slot: WardrobeSlot::BackHair,
-            element: vector_rect("hair-back", 0.0, 0.0, 4.0, 20.0, [0, 0, 255, 255]),
-            pivot: [0.0, 0.0],
-            revision: "1".to_owned(),
-        },
-        WardrobeItem {
-            id: "hair.front.default".to_owned(),
-            slot: WardrobeSlot::FrontHair,
-            element: vector_rect("hair-front-default", 0.0, 0.0, 10.0, 4.0, [255, 0, 0, 255]),
-            pivot: [0.0, 0.0],
-            revision: "1".to_owned(),
-        },
-        WardrobeItem {
-            id: "hair.front.b".to_owned(),
-            slot: WardrobeSlot::FrontHair,
-            element: vector_rect("hair-front-b", 0.0, 0.0, 10.0, 4.0, [160, 80, 40, 255]),
-            pivot: [0.0, 0.0],
-            revision: "1".to_owned(),
-        },
-        WardrobeItem {
-            id: "hat.a".to_owned(),
-            slot: WardrobeSlot::Hat,
-            element: vector_rect("hat-a", 0.0, 0.0, 10.0, 2.0, [0, 255, 0, 255]),
-            pivot: [0.0, 0.0],
-            revision: "1".to_owned(),
-        },
-        WardrobeItem {
-            id: "hat.b".to_owned(),
-            slot: WardrobeSlot::Hat,
-            element: vector_rect("hat-b", 0.0, 0.0, 10.0, 2.0, [0, 128, 255, 255]),
-            pivot: [0.0, 0.0],
-            revision: "1".to_owned(),
-        },
-        WardrobeItem {
-            id: "item.sword".to_owned(),
-            slot: WardrobeSlot::HeldItem,
-            element: vector_rect("sword", 0.0, 0.0, 2.0, 8.0, [255, 255, 0, 255]),
-            pivot: [2.0, 0.0],
-            revision: "1".to_owned(),
-        },
-        WardrobeItem {
-            id: "item.lantern".to_owned(),
-            slot: WardrobeSlot::HeldItem,
-            element: vector_rect("lantern", 0.0, 0.0, 4.0, 4.0, [255, 128, 0, 255]),
-            pivot: [0.0, 0.0],
-            revision: "1".to_owned(),
-        },
+        item(
+            "hair.back.a",
+            WardrobeSlot::BackHair,
+            vector_rect("hair-back", 0.0, 0.0, 4.0, 20.0, [0, 0, 255, 255]),
+            [0.0, 0.0],
+        ),
+        item(
+            "hair.front.default",
+            WardrobeSlot::FrontHair,
+            vector_rect("hair-front-default", 0.0, 0.0, 10.0, 4.0, [255, 0, 0, 255]),
+            [0.0, 0.0],
+        ),
+        item(
+            "hair.front.b",
+            WardrobeSlot::FrontHair,
+            vector_rect("hair-front-b", 0.0, 0.0, 10.0, 4.0, [160, 80, 40, 255]),
+            [0.0, 0.0],
+        ),
+        item(
+            "hat.a",
+            WardrobeSlot::Hat,
+            vector_rect("hat-a", 0.0, 0.0, 10.0, 2.0, [0, 255, 0, 255]),
+            [0.0, 0.0],
+        ),
+        item(
+            "hat.b",
+            WardrobeSlot::Hat,
+            vector_rect("hat-b", 0.0, 0.0, 10.0, 2.0, [0, 128, 255, 255]),
+            [0.0, 0.0],
+        ),
+        item(
+            "item.sword",
+            WardrobeSlot::HeldItem,
+            vector_rect("sword", 0.0, 0.0, 2.0, 8.0, [255, 255, 0, 255]),
+            [2.0, 0.0],
+        ),
+        item(
+            "item.lantern",
+            WardrobeSlot::HeldItem,
+            vector_rect("lantern", 0.0, 0.0, 4.0, 4.0, [255, 128, 0, 255]),
+            [0.0, 0.0],
+        ),
     ];
     validate_stage(&project).expect("valid wardrobe fixture");
     project

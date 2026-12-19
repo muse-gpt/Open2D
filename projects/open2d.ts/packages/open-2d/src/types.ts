@@ -37,10 +37,25 @@ export interface Stroke {
     width: number;
 }
 
-export type WardrobeSlot = 'back-hair' | 'front-hair' | 'hat' | 'held-item';
+export type WardrobeSlot =
+    | 'back-hair'
+    | 'front-hair'
+    | 'hat'
+    | 'held-item'
+    | 'top'
+    | 'bottom'
+    | 'gloves'
+    | 'shoes';
+
+export interface OutfitKey {
+    frame: number;
+    end?: number | null;
+    assignments: Partial<Record<WardrobeSlot, string | null>>;
+}
 
 export interface WardrobeState {
     assignments: Partial<Record<WardrobeSlot, string | null>>;
+    keys?: OutfitKey[];
 }
 
 export interface WardrobeSlotDef {
@@ -49,10 +64,99 @@ export interface WardrobeSlotDef {
     transform?: TransformInput;
 }
 
+export interface BoneDef {
+    id: string;
+    parent?: string | null;
+    rest?: TransformInput;
+    pivot?: [number, number];
+}
+
+export interface AttachPointDef {
+    id: string;
+    bone: string;
+    local?: [number, number];
+}
+
+export interface SkeletonPoseKey {
+    frame: number;
+    name?: string | null;
+    locals?: Record<string, TransformInput>;
+}
+
+export interface BoneWeight {
+    bone: string;
+    weight: number;
+}
+
+export interface WeightedVertex {
+    id: string;
+    rest: [number, number];
+    weights?: BoneWeight[];
+    locked?: boolean;
+}
+
+export interface WeightTable {
+    vertices?: WeightedVertex[];
+}
+
+export interface SkeletonDef {
+    bones: BoneDef[];
+    attachPoints?: AttachPointDef[];
+    poseKeys?: SkeletonPoseKey[];
+    weights?: WeightTable | null;
+}
+
+export type LayerBinding = { kind: 'bone'; bone: string } | { kind: 'attach'; point: string };
+
+export type PieceBinding =
+    | { kind: 'rigid'; bone: string }
+    | { kind: 'attach'; point: string }
+    | { kind: 'local-bone'; bone: string }
+    | { kind: 'weighted'; vertices: WeightedVertex[] };
+
+export interface GarmentPiece {
+    slot: string;
+    element: Element;
+    binding: PieceBinding;
+    transform?: TransformInput;
+    order?: number | null;
+    mask?: Mask | null;
+}
+
+export interface LocalBoneDef {
+    id: string;
+    parent: string;
+    rest?: TransformInput;
+    pivot?: [number, number];
+}
+
+export interface DrawSlotDef {
+    id: string;
+    order: number;
+    required?: boolean;
+}
+
+export interface DrawOrderConstraint {
+    id: string;
+    before: string;
+    after: string;
+    start?: number;
+    end?: number | null;
+}
+
+export interface InstanceAttachment {
+    bone?: string | null;
+    point?: string | null;
+    offset?: [number, number];
+}
+
 export interface WardrobeItem {
     id: string;
     slot: WardrobeSlot;
-    element: Element;
+    element?: Element | null;
+    pieces?: GarmentPiece[];
+    localBones?: LocalBoneDef[];
+    attachPoints?: AttachPointDef[];
     pivot?: [number, number];
     revision?: string;
 }
@@ -80,6 +184,8 @@ export type Element =
           overrides?: InstanceOverride[];
           wardrobe?: WardrobeState | null;
           slotTransforms?: Partial<Record<WardrobeSlot, TransformInput>>;
+          parameters?: Record<string, number>;
+          attachment?: InstanceAttachment | null;
       };
 
 export interface BitmapAsset {
@@ -98,6 +204,7 @@ export interface Layer {
     opacity?: number;
     tween?: Tween | null;
     mask?: Mask | null;
+    binding?: LayerBinding | null;
     visible?: boolean;
 }
 
@@ -142,6 +249,9 @@ export interface ComponentDef {
     hitRegions?: HitRegion[];
     wardrobeSlots?: WardrobeSlotDef[];
     defaultOutfit?: Partial<Record<WardrobeSlot, string | null>>;
+    skeleton?: SkeletonDef | null;
+    drawSlots?: DrawSlotDef[];
+    drawOrder?: DrawOrderConstraint[];
 }
 
 export interface ProjectData {
@@ -201,8 +311,18 @@ export interface ProjectSummary {
     wardrobeItems: number;
 }
 
+export interface ResolvedNode {
+    id: string;
+    pivot: [number, number];
+    rotation: number;
+    offset: [number, number];
+    localMatrix: [number, number, number, number, number, number];
+    matrix: [number, number, number, number, number, number];
+}
+
 export interface DrawLayer {
     path: string;
+    key: string;
     component: string;
     layer: string;
     layerName: string;
@@ -220,6 +340,84 @@ export interface DrawLayer {
     item: string | null;
     instancePath: string | null;
     fill: Rgba | null;
+    nodes: ResolvedNode[];
+    mesh: [number, number][] | null;
+}
+
+export interface TransformData {
+    x: number;
+    y: number;
+    rotation: number;
+    scale: number;
+}
+
+export interface EvaluatedBone {
+    id: string;
+    parent: string | null;
+    local: TransformData;
+    world: [number, number, number, number, number, number];
+    art: [number, number, number, number, number, number];
+    pivot: [number, number];
+}
+
+export interface ResolvedPose {
+    instance: string;
+    component: string;
+    frame: number;
+    pose: string | null;
+    poseFrame: number | null;
+    bones: EvaluatedBone[];
+}
+
+export interface ResolvedAttachPoint {
+    id: string;
+    instance: string;
+    item: string | null;
+    bone: string;
+    position: [number, number];
+    matrix: [number, number, number, number, number, number];
+}
+
+export interface ResolvedLocalBone {
+    instance: string;
+    item: string;
+    id: string;
+    parent: string;
+    world: [number, number, number, number, number, number];
+    art: [number, number, number, number, number, number];
+}
+
+export interface FrameDiagnostic {
+    kind: string;
+    instance: string;
+    parameter: string | null;
+    requested: number | null;
+    clamped: number | null;
+    message: string;
+}
+
+export interface ResolvedFix {
+    id: string;
+    instance: string;
+    item: string;
+    valid: boolean;
+    frame: number;
+    reason: string | null;
+}
+
+export interface FrameEvent {
+    id: string;
+    name: string;
+    component: string;
+    instance: string | null;
+    frame: number;
+    payload?: unknown;
+}
+
+export interface EvalOverrides {
+    parameters?: Record<string, number>;
+    instanceParameters?: Record<string, Record<string, number>>;
+    outfits?: Record<string, Partial<Record<WardrobeSlot, string | null>>>;
 }
 
 export interface FrameTable {
@@ -230,6 +428,13 @@ export interface FrameTable {
     height: number;
     layers: DrawLayer[];
     labels: string[];
+    poses: ResolvedPose[];
+    attachPoints: ResolvedAttachPoint[];
+    localBones: ResolvedLocalBone[];
+    diagnostics: FrameDiagnostic[];
+    parameters: Record<string, Record<string, number>>;
+    fixes: ResolvedFix[];
+    events: FrameEvent[];
 }
 
 export interface HitResult {
@@ -247,6 +452,7 @@ export interface EmittedEvent {
     id: string;
     name: string;
     frame: number;
+    instance?: string | null;
     cycle: number;
     at: number;
     time: number;

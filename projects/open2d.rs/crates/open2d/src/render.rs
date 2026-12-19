@@ -6,11 +6,19 @@ use media_image::{Bitmap, Fit, Frame};
 use media_raster::{AlphaMatte, Paint};
 
 use crate::Open2dError;
-use crate::eval::{ResolvedDraw, draws_for_render};
+use crate::eval::{DrawLayer, EvalOverrides, ResolvedDraw, draws_for_render};
 use crate::model::{Element, Mask, Stage, Stroke, VectorShape};
 
 fn matrix_affine(matrix: [f32; 6]) -> Affine2 {
     Affine2 { a: matrix[0], b: matrix[1], c: matrix[2], d: matrix[3], tx: matrix[4], ty: matrix[5] }
+}
+
+fn effective_affine(info: &DrawLayer) -> Affine2 {
+    let base = matrix_affine(info.matrix);
+    match info.nodes.first() {
+        Some(node) => base.then(&matrix_affine(node.local_matrix)),
+        None => base,
+    }
 }
 
 fn transform_points(points: &[[f32; 2]], affine: &Affine2) -> Vec<[f32; 2]> {
@@ -66,10 +74,19 @@ fn draw_stroke(frame: &mut Frame, points: &[[f32; 2]], stroke: &Stroke) {
 
 fn draw_content<S: Stage + ?Sized>(frame: &mut Frame, draw: &ResolvedDraw, stage: &S) -> Result<(), Open2dError> {
     let info = &draw.info;
-    let affine = matrix_affine(info.matrix);
+    let affine = effective_affine(info);
     match &draw.element {
         Element::Vector { shape, fill, stroke, .. } => {
             let color = info.fill.unwrap_or(*fill);
+            if let Some(mesh) = &info.mesh
+                && mesh.len() >= 3
+            {
+                frame.fill_polygon(mesh, Rgba(color), false);
+                if let Some(stroke) = stroke {
+                    draw_stroke(frame, mesh, stroke);
+                }
+                return Ok(());
+            }
             let points = transform_points(&shape_points(shape), &affine);
             frame.fill_polygon(&points, Rgba(color), false);
             if let Some(stroke) = stroke {
@@ -103,7 +120,16 @@ fn draw_mask(frame: &mut Frame, mask: &Mask, affine: &Affine2) {
 
 /// Renders one root frame to an RGBA8 frame using CPU rasterisation.
 pub fn render_frame<S: Stage + ?Sized>(stage: &S, frame: u32) -> Result<Frame, Open2dError> {
-    let draws = draws_for_render(stage, frame)?;
+    render_frame_with(stage, frame, &EvalOverrides::default())
+}
+
+/// Renders one root frame with caller-supplied parameter and outfit overrides.
+pub fn render_frame_with<S: Stage + ?Sized>(
+    stage: &S,
+    frame: u32,
+    overrides: &EvalOverrides,
+) -> Result<Frame, Open2dError> {
+    let draws = draws_for_render(stage, frame, overrides)?;
     let width = stage.stage_width();
     let height = stage.stage_height();
     let mut stack = LayerStack::new(width, height);
@@ -119,7 +145,7 @@ pub fn render_frame<S: Stage + ?Sized>(stage: &S, frame: u32) -> Result<Frame, O
         }
         if let Some(mask) = &draw.info.mask {
             let mut matte = Frame::new(width, height);
-            draw_mask(&mut matte, mask, &matrix_affine(draw.info.matrix));
+            draw_mask(&mut matte, mask, &effective_affine(&draw.info));
             matte_frames.push(Some(matte));
         }
         else {

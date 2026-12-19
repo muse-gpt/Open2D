@@ -36,6 +36,36 @@ impl Open2dError {
         Self { code: "internal", message: message.into() }
     }
 
+    /// A weighted vertex is locked and rejected an edit.
+    pub fn weight_locked(message: impl Into<String>) -> Self {
+        Self { code: "weight_locked", message: message.into() }
+    }
+
+    /// Active draw-order constraints form a cycle.
+    pub fn draw_order_cycle(message: impl Into<String>) -> Self {
+        Self { code: "draw_order_cycle", message: message.into() }
+    }
+
+    /// A required piece is missing for a view, expression or target combination.
+    pub fn missing_piece(message: impl Into<String>) -> Self {
+        Self { code: "missing_piece", message: message.into() }
+    }
+
+    /// A runtime package dependency is missing.
+    pub fn missing_dependency(message: impl Into<String>) -> Self {
+        Self { code: "missing_dependency", message: message.into() }
+    }
+
+    /// A runtime package requires an incompatible revision or capability.
+    pub fn incompatible(message: impl Into<String>) -> Self {
+        Self { code: "incompatible", message: message.into() }
+    }
+
+    /// A runtime instance has been destroyed.
+    pub fn destroyed(message: impl Into<String>) -> Self {
+        Self { code: "destroyed", message: message.into() }
+    }
+
     /// Stable code exposed to hosts.
     pub fn code(&self) -> &'static str {
         self.code
@@ -62,24 +92,39 @@ impl From<serde_json::Error> for Open2dError {
 }
 
 pub mod command;
+pub mod draworder;
 pub mod eval;
 pub mod model;
 pub mod render;
 pub mod runtime;
 pub mod session;
+pub mod skeleton;
 pub mod wardrobe;
 
 pub use command::execute;
-pub use eval::{FrameTable, HitResult, evaluate, hit_test};
-pub use model::{
-    BitmapAsset, ComponentDef, Element, FrameLabel, HitAction, HitRegion, InstanceOverride, Layer, Mask, PACKAGE_SCHEMA,
-    PROJECT_SCHEMA, Project, ProjectCreateOptions, Rect2, RuntimePackage, Stage, TimelineEvent, Transform, Tween, TweenKey,
-    VectorShape, WardrobeCatalog, WardrobeItem, WardrobeSlot, WardrobeSlotDef, WardrobeState,
+pub use draworder::{DrawNode, DrawOrderConstraint, DrawSlotDef, resolve_draw_order};
+pub use eval::{
+    DrawLayer, EvalOverrides, FrameDiagnostic, FrameEvent, FrameTable, HitResult, ResolvedAttachPoint, ResolvedFix,
+    ResolvedLocalBone, ResolvedNode, ResolvedPose, evaluate, evaluate_with, hit_test, hit_test_with,
 };
-pub use render::{render_frame, render_png};
+pub use model::{
+    BitmapAsset, ComponentDef, DrawOrderConstraint as ComponentDrawOrderConstraint, Element, FrameLabel, HitAction, HitRegion,
+    InstanceAttachment, InstanceOverride, Layer, LayerBinding, Mask, OutfitKey, PACKAGE_SCHEMA, PROJECT_SCHEMA, Project,
+    ProjectCreateOptions, Rect2, RuntimePackage, Stage, TimelineEvent, Transform, Tween, TweenKey, VectorShape, WardrobeCatalog,
+    WardrobeItem, WardrobeSlot, WardrobeSlotDef, WardrobeState,
+};
+pub use render::{render_frame, render_frame_with, render_png};
 pub use runtime::{ClickResult, EmittedEvent, RuntimeState};
 pub use session::{OutfitView, Session, WardrobeTransaction};
-pub use wardrobe::{ResolvedOutfit, resolve_outfit};
+pub use skeleton::{
+    AttachPointDef, BoneDef, BoneWeight, DeformedVertex, EvaluatedBone, EvaluatedSkeleton, SkeletonDef, SkeletonPose,
+    SkeletonPoseKey, TwoBoneIkInput, TwoBoneIkSolution, WeightTable, WeightedVertex, assign_weight, evaluate_skeleton,
+    evaluate_skeleton_at, mirror_skeleton, mirror_weights, normalize_weights, skin_vertices, solve_two_bone_ik,
+};
+pub use wardrobe::{
+    GarmentPiece, LocalBoneDef, PieceBinding, ResolvedOutfit, item_affine, resolve_outfit, resolve_outfit_at,
+    validate_assignment, validate_item_against_skeleton, validate_item_pieces,
+};
 
 /// Library version used by `@wae/open-2d`.
 pub fn version() -> &'static str {
