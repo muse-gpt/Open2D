@@ -50,6 +50,7 @@ fn component(id: &str, fps: u32, duration_frames: u32, loops: bool) -> Component
         skeleton: None,
         draw_slots: Vec::new(),
         draw_order: Vec::new(),
+        parametric: None,
     }
 }
 

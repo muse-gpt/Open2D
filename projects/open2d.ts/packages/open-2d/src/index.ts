@@ -9,6 +9,7 @@ import type {
     ComponentDef,
     Element,
     EmittedEvent,
+    EvalOverrides,
     FrameLabel,
     FrameTable,
     HitRegion,
@@ -208,14 +209,26 @@ export class Project {
         });
     }
 
-    /** Evaluates one root frame without mutating state. */
-    frameTable(frame: number): FrameTable {
-        return call<{ table: FrameTable }>({ cmd: 'project.evaluate', project: this.state, frame }).table;
+    /** Evaluates one root frame without mutating state, optionally with parameter or outfit overrides. */
+    frameTable(frame: number, overrides?: EvalOverrides): FrameTable {
+        return call<{ table: FrameTable }>({
+            cmd: 'project.evaluate',
+            project: this.state,
+            frame,
+            ...(overrides === undefined ? {} : { overrides }),
+        }).table;
     }
 
     /** Hit tests one stage point at one root frame. */
-    hitTest(frame: number, x: number, y: number): HitResult | null {
-        return call<{ hit: HitResult | null }>({ cmd: 'project.hitTest', project: this.state, frame, x, y }).hit;
+    hitTest(frame: number, x: number, y: number, overrides?: EvalOverrides): HitResult | null {
+        return call<{ hit: HitResult | null }>({
+            cmd: 'project.hitTest',
+            project: this.state,
+            frame,
+            x,
+            y,
+            ...(overrides === undefined ? {} : { overrides }),
+        }).hit;
     }
 
     /** Renders one root frame to PNG bytes through the native engine. */

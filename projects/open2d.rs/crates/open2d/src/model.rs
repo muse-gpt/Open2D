@@ -9,6 +9,7 @@ use serde_json::Value;
 use crate::Open2dError;
 use crate::draworder::validate_constraints;
 pub use crate::draworder::{DrawOrderConstraint, DrawSlotDef};
+use crate::parametric::validate_parametric;
 use crate::skeleton::{AttachPointDef, SkeletonDef, validate_skeleton};
 use crate::wardrobe::{GarmentPiece, LocalBoneDef, validate_item_against_skeleton, validate_item_pieces};
 
@@ -404,6 +405,198 @@ pub struct InstanceAttachment {
     pub offset: [f32; 2],
 }
 
+/// One semantic parameter of a boneless parametric component.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ParameterDef {
+    /// Stable parameter id, e.g. `yaw`, `blink`, `talk`.
+    pub id: String,
+    /// Minimum accepted value.
+    pub min: f32,
+    /// Maximum accepted value.
+    pub max: f32,
+    /// Neutral value used when no input is supplied.
+    pub neutral: f32,
+}
+
+/// One piece a view requires to be deliverable.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ViewPiece {
+    /// Layer id expected to supply the piece.
+    pub layer: String,
+    /// Element id that must be available in the view.
+    pub element: String,
+    /// Parameter whose keys drive the piece.
+    pub parameter: String,
+}
+
+/// Discrete view selected by a parameter domain `[min, max)`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ParametricViewDef {
+    /// Stable view id, e.g. `front` or `three-quarter`.
+    pub id: String,
+    /// Parameter that selects the view.
+    pub parameter: String,
+    /// Inclusive lower bound.
+    pub min: f32,
+    /// Exclusive upper bound, except the final view which includes the parameter maximum.
+    pub max: f32,
+    /// Pieces that must be deliverable in this view.
+    #[serde(default)]
+    pub required: Vec<ViewPiece>,
+}
+
+/// Element selected by one parameter value (step key).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ParametricElementKey {
+    /// Driving parameter id.
+    pub parameter: String,
+    /// Parameter value at which the element is selected; the greatest value not exceeding the input wins.
+    pub value: f32,
+    /// Element id to draw.
+    pub element: String,
+    /// Optional view restriction; absent applies to every view.
+    #[serde(default)]
+    pub view: Option<String>,
+}
+
+/// Rotation node key at one parameter value.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ParametricNodeKey {
+    /// Driving parameter id.
+    pub parameter: String,
+    /// Parameter value of the key.
+    pub value: f32,
+    /// Rotation in degrees around the node pivot.
+    pub rotation: f32,
+    /// Translation offset in layer-local coordinates.
+    #[serde(default)]
+    pub offset: [f32; 2],
+    /// Optional view restriction; absent applies to every view.
+    #[serde(default)]
+    pub view: Option<String>,
+}
+
+/// Rotation node driven by interpolation over parameter keys.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ParametricRotationNode {
+    /// Stable node id within the layer.
+    pub id: String,
+    /// Pivot in layer-local coordinates.
+    pub pivot: [f32; 2],
+    /// Parameter keys interpolated piecewise-linearly.
+    #[serde(default)]
+    pub keys: Vec<ParametricNodeKey>,
+}
+
+/// Rest grid for a local mesh deformation.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ParametricGridDef {
+    /// Rest vertices in layer-local coordinates, row-major.
+    pub rest: Vec<[f32; 2]>,
+}
+
+/// Grid deformation key at one parameter value.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ParametricGridKey {
+    /// Driving parameter id.
+    pub parameter: String,
+    /// Parameter value of the key.
+    pub value: f32,
+    /// Per-vertex offsets matching the rest grid.
+    pub offsets: Vec<[f32; 2]>,
+    /// Optional view restriction; absent applies to every view.
+    #[serde(default)]
+    pub view: Option<String>,
+}
+
+/// Parametric resolution rules for one layer.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ParametricLayerDef {
+    /// Layer id this definition drives.
+    pub layer: String,
+    /// Views this layer covers; empty means every view.
+    #[serde(default)]
+    pub views: Vec<String>,
+    /// Element step keys.
+    #[serde(default)]
+    pub elements: Vec<ParametricElementKey>,
+    /// Rotation nodes.
+    #[serde(default)]
+    pub nodes: Vec<ParametricRotationNode>,
+    /// Optional local mesh grid.
+    #[serde(default)]
+    pub grid: Option<ParametricGridDef>,
+    /// Grid deformation keys.
+    #[serde(default)]
+    pub grid_keys: Vec<ParametricGridKey>,
+}
+
+/// Additive node correction applied when exact parameter values combine.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ParametricNodeCorrection {
+    /// Node id declared on the layer.
+    pub node: String,
+    /// Added rotation in degrees.
+    #[serde(default)]
+    pub rotation: f32,
+    /// Added translation offset in layer-local coordinates.
+    #[serde(default)]
+    pub offset: [f32; 2],
+}
+
+/// Combined-angle correction active when all listed parameter values match exactly.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ParametricCorrection {
+    /// Stable correction id.
+    pub id: String,
+    /// Exact clamped parameter values that trigger the correction.
+    #[serde(default)]
+    pub at: BTreeMap<String, f32>,
+    /// Layer the correction applies to.
+    pub layer: String,
+    /// Optional replacement element id.
+    #[serde(default)]
+    pub element: Option<String>,
+    /// Additive node corrections.
+    #[serde(default)]
+    pub nodes: Vec<ParametricNodeCorrection>,
+    /// Additive grid vertex offsets.
+    #[serde(default)]
+    pub grid_offsets: Vec<[f32; 2]>,
+    /// Optional view restriction; absent applies to every view.
+    #[serde(default)]
+    pub view: Option<String>,
+}
+
+/// Boneless parametric rig: parameters, view domains, key shapes and corrections.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ParametricDef {
+    /// Semantic parameters with ranges and neutral values.
+    #[serde(default)]
+    pub parameters: Vec<ParameterDef>,
+    /// View domains with required piece coverage.
+    #[serde(default)]
+    pub views: Vec<ParametricViewDef>,
+    /// Per-layer key shape rules.
+    #[serde(default)]
+    pub layers: Vec<ParametricLayerDef>,
+    /// Combined-angle corrections.
+    #[serde(default)]
+    pub corrections: Vec<ParametricCorrection>,
+}
+
 /// Binding of a component layer to the component skeleton.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "kebab-case", rename_all_fields = "camelCase")]
@@ -643,6 +836,9 @@ pub struct ComponentDef {
     /// Discrete draw-order constraints active over frame intervals.
     #[serde(default)]
     pub draw_order: Vec<DrawOrderConstraint>,
+    /// Optional boneless parametric rig.
+    #[serde(default)]
+    pub parametric: Option<ParametricDef>,
 }
 
 impl ComponentDef {
@@ -847,6 +1043,7 @@ impl Project {
             skeleton: None,
             draw_slots: Vec::new(),
             draw_order: Vec::new(),
+            parametric: None,
         };
         let project = Self {
             schema: PROJECT_SCHEMA.to_owned(),
@@ -1105,6 +1302,11 @@ pub fn validate_stage<S: Stage + ?Sized>(stage: &S) -> Result<(), Open2dError> {
         validate_constraints(&component.draw_order, &known_draw_keys, component.duration_frames).map_err(|error| {
             Open2dError::invalid_scene(format!("component `{}` draw order: {}", component.id, error.message()))
         })?;
+        if let Some(parametric) = &component.parametric {
+            validate_parametric(component, parametric).map_err(|error| {
+                Open2dError::invalid_scene(format!("component `{}` parametric: {}", component.id, error.message()))
+            })?;
+        }
         let mut layer_ids = BTreeSet::new();
         for layer in &component.layers {
             if layer.id.is_empty() {
@@ -1317,12 +1519,30 @@ pub fn validate_stage<S: Stage + ?Sized>(stage: &S) -> Result<(), Open2dError> {
     // Instance outfit assignments and discrete keys must name existing items of the right slot.
     for component in stage.stage_components() {
         for element in &component.elements {
-            let Element::Instance { id, component: target_id, wardrobe, .. } = element else {
+            let Element::Instance { id, component: target_id, wardrobe, parameters, .. } = element else {
                 continue;
             };
             let Some(target) = stage.component(target_id) else {
                 continue;
             };
+            for (name, value) in parameters {
+                let declared = target
+                    .parametric
+                    .as_ref()
+                    .and_then(|parametric| parametric.parameters.iter().find(|entry| &entry.id == name));
+                if declared.is_none() {
+                    return Err(Open2dError::invalid_input(format!(
+                        "instance `{id}` in `{}` sets unknown parameter `{name}` on `{target_id}`",
+                        component.id
+                    )));
+                }
+                if !value.is_finite() {
+                    return Err(Open2dError::invalid_input(format!(
+                        "instance `{id}` in `{}` parameter `{name}` must be finite",
+                        component.id
+                    )));
+                }
+            }
             let check_assignment = |slot: WardrobeSlot, item: &Option<String>, context: &str| -> Result<(), Open2dError> {
                 if !target.wardrobe_slots.iter().any(|def| def.slot == slot) {
                     return Err(Open2dError::invalid_input(format!(

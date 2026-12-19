@@ -73,6 +73,7 @@ fn wardrobes() -> Project {
         skeleton: None,
         draw_slots: Vec::new(),
         draw_order: Vec::new(),
+        parametric: None,
     };
     project.components.push(role);
     let stage = project.component_mut("stage").expect("stage");

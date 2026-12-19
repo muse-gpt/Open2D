@@ -106,6 +106,91 @@ export interface SkeletonDef {
     weights?: WeightTable | null;
 }
 
+export interface ParameterDef {
+    id: string;
+    min: number;
+    max: number;
+    neutral: number;
+}
+
+export interface ViewPiece {
+    layer: string;
+    element: string;
+    parameter: string;
+}
+
+export interface ParametricViewDef {
+    id: string;
+    parameter: string;
+    min: number;
+    max: number;
+    required?: ViewPiece[];
+}
+
+export interface ParametricElementKey {
+    parameter: string;
+    value: number;
+    element: string;
+    view?: string | null;
+}
+
+export interface ParametricNodeKey {
+    parameter: string;
+    value: number;
+    rotation: number;
+    offset?: [number, number];
+    view?: string | null;
+}
+
+export interface ParametricRotationNode {
+    id: string;
+    pivot: [number, number];
+    keys?: ParametricNodeKey[];
+}
+
+export interface ParametricGridDef {
+    rest: [number, number][];
+}
+
+export interface ParametricGridKey {
+    parameter: string;
+    value: number;
+    offsets: [number, number][];
+    view?: string | null;
+}
+
+export interface ParametricLayerDef {
+    layer: string;
+    views?: string[];
+    elements?: ParametricElementKey[];
+    nodes?: ParametricRotationNode[];
+    grid?: ParametricGridDef | null;
+    gridKeys?: ParametricGridKey[];
+}
+
+export interface ParametricNodeCorrection {
+    node: string;
+    rotation?: number;
+    offset?: [number, number];
+}
+
+export interface ParametricCorrection {
+    id: string;
+    at: Record<string, number>;
+    layer: string;
+    element?: string | null;
+    nodes?: ParametricNodeCorrection[];
+    gridOffsets?: [number, number][];
+    view?: string | null;
+}
+
+export interface ParametricDef {
+    parameters: ParameterDef[];
+    views?: ParametricViewDef[];
+    layers?: ParametricLayerDef[];
+    corrections?: ParametricCorrection[];
+}
+
 export type LayerBinding = { kind: 'bone'; bone: string } | { kind: 'attach'; point: string };
 
 export type PieceBinding =
@@ -252,6 +337,7 @@ export interface ComponentDef {
     skeleton?: SkeletonDef | null;
     drawSlots?: DrawSlotDef[];
     drawOrder?: DrawOrderConstraint[];
+    parametric?: ParametricDef | null;
 }
 
 export interface ProjectData {
@@ -435,6 +521,7 @@ export interface FrameTable {
     parameters: Record<string, Record<string, number>>;
     fixes: ResolvedFix[];
     events: FrameEvent[];
+    views: Record<string, string>;
 }
 
 export interface HitResult {

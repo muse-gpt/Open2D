@@ -95,6 +95,7 @@ pub mod command;
 pub mod draworder;
 pub mod eval;
 pub mod model;
+pub mod parametric;
 pub mod render;
 pub mod runtime;
 pub mod session;
@@ -109,8 +110,10 @@ pub use eval::{
 };
 pub use model::{
     BitmapAsset, ComponentDef, DrawOrderConstraint as ComponentDrawOrderConstraint, Element, FrameLabel, HitAction, HitRegion,
-    InstanceAttachment, InstanceOverride, Layer, LayerBinding, Mask, OutfitKey, PACKAGE_SCHEMA, PROJECT_SCHEMA, Project,
-    ProjectCreateOptions, Rect2, RuntimePackage, Stage, TimelineEvent, Transform, Tween, TweenKey, VectorShape, WardrobeCatalog,
+    InstanceAttachment, InstanceOverride, Layer, LayerBinding, Mask, OutfitKey, PACKAGE_SCHEMA, PROJECT_SCHEMA, ParameterDef,
+    ParametricCorrection, ParametricDef, ParametricElementKey, ParametricGridDef, ParametricGridKey, ParametricLayerDef,
+    ParametricNodeCorrection, ParametricNodeKey, ParametricRotationNode, ParametricViewDef, Project, ProjectCreateOptions,
+    Rect2, RuntimePackage, Stage, TimelineEvent, Transform, Tween, TweenKey, VectorShape, ViewPiece, WardrobeCatalog,
     WardrobeItem, WardrobeSlot, WardrobeSlotDef, WardrobeState,
 };
 pub use render::{render_frame, render_frame_with, render_png};

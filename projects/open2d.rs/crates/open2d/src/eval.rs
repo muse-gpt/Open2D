@@ -12,6 +12,7 @@ use crate::model::{
     ComponentDef, Element, HitAction, InstanceAttachment, InstanceOverride, Layer, LayerBinding, Mask, Rect2, Stage, Transform,
     WardrobeSlot, WardrobeState, validate_stage,
 };
+use crate::parametric::resolve_parametric;
 use crate::skeleton::{
     AttachPointDef, EvaluatedSkeleton, WeightedVertex, evaluate_skeleton, evaluate_skeleton_at, skin_vertex_evaluated,
 };
@@ -258,6 +259,9 @@ pub struct FrameTable {
     /// Timeline events reached at this frame, including nested instances.
     #[serde(default)]
     pub events: Vec<FrameEvent>,
+    /// Active parametric view id keyed by instance path.
+    #[serde(default)]
+    pub views: BTreeMap<String, String>,
 }
 
 /// Resolved hit region returned by hit tests and clicks.
@@ -303,6 +307,7 @@ struct EvalContext<'a, S: Stage + ?Sized> {
     parameters: BTreeMap<String, BTreeMap<String, f32>>,
     fixes: Vec<ResolvedFix>,
     events: Vec<FrameEvent>,
+    views: BTreeMap<String, String>,
 }
 
 enum NodePayload {
@@ -587,6 +592,19 @@ fn collect_component<S: Stage + ?Sized>(
         pose_skeleton = Some(evaluated);
     }
 
+    let parametric_resolution = if let Some(def) = &component.parametric {
+        let resolution = resolve_parametric(component, def, path_prefix, parameter_inputs)?;
+        ctx.diagnostics.extend(resolution.diagnostics.iter().cloned());
+        ctx.parameters.insert(path_prefix.to_owned(), resolution.parameters.clone());
+        if let Some(view) = &resolution.view {
+            ctx.views.insert(path_prefix.to_owned(), view.clone());
+        }
+        Some(resolution)
+    }
+    else {
+        None
+    };
+
     let mut nodes: Vec<LocalNode> = Vec::new();
     let mut layer_indices: Vec<usize> = (0..component.layers.len()).collect();
     layer_indices.sort_by_key(|&index| (component.layers[index].order, index));
@@ -595,16 +613,20 @@ fn collect_component<S: Stage + ?Sized>(
         if !layer.visible {
             continue;
         }
-        let Some(element_id) = layer.frames.get(local_frame as usize).and_then(|slot| slot.as_ref()).cloned() else {
-            continue;
-        };
         let override_entry = overrides.iter().find(|entry| entry.layer == layer.id);
         if override_entry.and_then(|entry| entry.visible) == Some(false) {
             continue;
         }
+        let parametric_layer = parametric_resolution.as_ref().and_then(|resolution| resolution.layers.get(&layer.id));
+        let element_id = parametric_layer
+            .and_then(|entry| entry.element.clone())
+            .or_else(|| layer.frames.get(local_frame as usize).and_then(|slot| slot.clone()));
+        let Some(element_id) = element_id else {
+            continue;
+        };
         let Some(element) = component.element(&element_id) else {
-            return Err(Open2dError::invalid_scene(format!(
-                "layer `{}` in `{}` references missing element `{element_id}`",
+            return Err(Open2dError::missing_piece(format!(
+                "layer `{}` in `{}` resolves missing element `{element_id}`",
                 layer.id, component.id
             )));
         };
@@ -632,10 +654,29 @@ fn collect_component<S: Stage + ?Sized>(
         let entry_affine = stage_affine.then(&bound_affine).then(&transform.to_affine());
         let opacity = override_entry.and_then(|entry| entry.opacity).unwrap_or(layer.opacity);
         let base_order = draw_slot_order(component, &layer.id, layer.order);
+        let resolved_nodes: Vec<ResolvedNode> = parametric_layer
+            .map(|entry| {
+                entry
+                    .nodes
+                    .iter()
+                    .map(|node| ResolvedNode {
+                        id: node.id.clone(),
+                        pivot: node.pivot,
+                        rotation: node.rotation,
+                        offset: node.offset,
+                        local_matrix: matrix_parts(&node.local_matrix),
+                        matrix: matrix_parts(&entry_affine.then(&node.local_matrix)),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let resolved_mesh: Option<Vec<[f32; 2]>> = parametric_layer
+            .and_then(|entry| entry.grid.as_ref())
+            .map(|points| points.iter().map(|point| entry_affine.apply(*point)).collect());
         match element {
             Element::Vector { id, fill, .. } => {
                 let effective_fill = override_entry.and_then(|entry| entry.fill).unwrap_or(*fill);
-                let info = direct_draw_info(
+                let mut info = direct_draw_info(
                     component,
                     layer,
                     id,
@@ -648,10 +689,12 @@ fn collect_component<S: Stage + ?Sized>(
                     opacity,
                     layer.mask.clone(),
                 );
+                info.nodes = resolved_nodes;
+                info.mesh = resolved_mesh;
                 stage_draw(info, element.clone(), base_order, index, &mut nodes);
             }
             Element::Bitmap { id, .. } => {
-                let info = direct_draw_info(
+                let mut info = direct_draw_info(
                     component,
                     layer,
                     id,
@@ -664,6 +707,8 @@ fn collect_component<S: Stage + ?Sized>(
                     opacity,
                     layer.mask.clone(),
                 );
+                info.nodes = resolved_nodes;
+                info.mesh = resolved_mesh;
                 stage_draw(info, element.clone(), base_order, index, &mut nodes);
             }
             Element::Instance {
@@ -1002,8 +1047,9 @@ fn collect_frame<S: Stage + ?Sized>(
         parameters: BTreeMap::new(),
         fixes: Vec::new(),
         events: Vec::new(),
+        views: BTreeMap::new(),
     };
-    let mut root_parameters = BTreeMap::new();
+    let mut root_parameters = overrides.parameters.clone();
     if let Some(extra) = overrides.instance_parameters.get(root_id) {
         for (name, value) in extra {
             root_parameters.insert(name.clone(), *value);
@@ -1043,6 +1089,7 @@ fn collect_frame<S: Stage + ?Sized>(
         parameters: ctx.parameters,
         fixes: ctx.fixes,
         events: ctx.events,
+        views: ctx.views,
     };
     Ok((table, draws))
 }
@@ -1106,8 +1153,14 @@ fn evaluate_hit<S: Stage + ?Sized>(
         parameters: BTreeMap::new(),
         fixes: Vec::new(),
         events: Vec::new(),
+        views: BTreeMap::new(),
     };
-    let root_parameters = overrides.instance_parameters.get(root_id).cloned().unwrap_or_default();
+    let mut root_parameters = overrides.parameters.clone();
+    if let Some(extra) = overrides.instance_parameters.get(root_id) {
+        for (name, value) in extra {
+            root_parameters.insert(name.clone(), *value);
+        }
+    }
     let _ = collect_component(
         &mut ctx,
         root_id,

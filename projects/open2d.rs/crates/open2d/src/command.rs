@@ -6,7 +6,7 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
 use crate::Open2dError;
-use crate::eval::{evaluate, hit_test};
+use crate::eval::{EvalOverrides, evaluate, evaluate_with, hit_test_with};
 use crate::model::{
     BitmapAsset, ComponentDef, Element, FrameLabel, HitRegion, Layer, Mask, PACKAGE_SCHEMA, PROJECT_SCHEMA, Project,
     ProjectCreateOptions, RuntimePackage, TimelineEvent, Tween, WardrobeItem, WardrobeSlot, WardrobeSlotDef, validate_stage,
@@ -216,14 +216,16 @@ pub fn execute(request_json: &str) -> Result<String, Open2dError> {
         "project.evaluate" => {
             let project = project_field(&request)?;
             let frame = req_u32(&request, "frame")?;
-            json!({ "table": evaluate(&project, frame)? })
+            let overrides: EvalOverrides = parse_optional_field(&request, "overrides")?.unwrap_or_default();
+            json!({ "table": evaluate_with(&project, frame, &overrides)? })
         }
         "project.hitTest" => {
             let project = project_field(&request)?;
             let frame = req_u32(&request, "frame")?;
+            let overrides: EvalOverrides = parse_optional_field(&request, "overrides")?.unwrap_or_default();
             let x = req_f64(&request, "x")? as f32;
             let y = req_f64(&request, "y")? as f32;
-            json!({ "hit": hit_test(&project, frame, x, y)? })
+            json!({ "hit": hit_test_with(&project, frame, &overrides, x, y)? })
         }
         "project.addComponent" => {
             let project = project_field(&request)?;
