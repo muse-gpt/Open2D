@@ -12,6 +12,7 @@ import type {
     EvalOverrides,
     FixReport,
     FrameLabel,
+    FrameOutfitView,
     FrameTable,
     HitRegion,
     HitResult,
@@ -26,9 +27,11 @@ import type {
     PublishLoss,
     PublishOptions,
     PublishReport,
+    ReadScope,
     RuntimeInfo,
     RuntimePackageData,
     RuntimeStateData,
+    SelectionEntry,
     SessionData,
     SessionInfo,
     TimelineEvent,
@@ -60,6 +63,10 @@ interface RenderAnswer {
 function decodeRender(json: string): Uint8Array {
     const answer = JSON.parse(json) as RenderAnswer;
     return new Uint8Array(Buffer.from(answer.pngBase64, 'base64'));
+}
+
+function decodeBase64(text: string): Uint8Array {
+    return new Uint8Array(Buffer.from(text, 'base64'));
 }
 
 /** Library version of the loaded native binding. */
@@ -509,9 +516,29 @@ export class Session {
 
     /** Sets or clears the selection. */
     select(instance: string | null): this {
-        const result = call<{ session: SessionData }>({ cmd: 'session.select', session: this.state, instance });
+        const result = call<{ session: SessionData; entry: SelectionEntry }>({
+            cmd: 'session.select',
+            session: this.state,
+            instance,
+        });
         this.state = result.session;
         return this;
+    }
+
+    /** Sets or clears the selection and returns the resolved selection entry. */
+    selectEntry(instance: string | null): SelectionEntry {
+        const result = call<{ session: SessionData; entry: SelectionEntry }>({
+            cmd: 'session.select',
+            session: this.state,
+            instance,
+        });
+        this.state = result.session;
+        return result.entry;
+    }
+
+    /** Lists every selectable element with its role and current base wardrobe pieces. */
+    listSelection(): SelectionEntry[] {
+        return call<{ entries: SelectionEntry[] }>({ cmd: 'session.listSelection', session: this.state }).entries;
     }
 
     /** Replaces the session project while keeping playhead, selection and pending work. */
@@ -526,9 +553,52 @@ export class Session {
         return call<{ outfit: OutfitView }>({ cmd: 'wardrobe.outfit', project: this.state.project, instance }).outfit;
     }
 
-    /** Evaluates the frame table at the current playhead. */
-    evaluate(): FrameTable {
-        return call<{ table: FrameTable }>({ cmd: 'session.evaluate', session: this.state }).table;
+    /** Base versus frame-effective outfit for one role instance at one root frame. */
+    frameOutfit(instance: string, frame?: number): FrameOutfitView {
+        return call<{ outfit: FrameOutfitView }>({
+            cmd: 'session.frameOutfit',
+            session: this.state,
+            instance,
+            ...(frame === undefined ? {} : { frame }),
+        }).outfit;
+    }
+
+    /** Evaluates the frame table at the given root frame under the committed or draft scope. */
+    evaluate(frame?: number, scope: ReadScope = 'committed'): FrameTable {
+        return call<{ table: FrameTable }>({
+            cmd: 'session.evaluate',
+            session: this.state,
+            scope,
+            ...(frame === undefined ? {} : { frame }),
+        }).table;
+    }
+
+    /** Evaluates the frame table at the given root frame under the committed or draft scope. */
+    frameTable(frame: number, scope: ReadScope = 'committed'): FrameTable {
+        return this.evaluate(frame, scope);
+    }
+
+    /** Hit tests one stage point at one root frame under the committed or draft scope. */
+    hitTest(frame: number, x: number, y: number, scope: ReadScope = 'committed'): HitResult | null {
+        return call<{ hit: HitResult | null }>({
+            cmd: 'session.hitTest',
+            session: this.state,
+            scope,
+            frame,
+            x,
+            y,
+        }).hit;
+    }
+
+    /** Renders one root frame under the committed or draft scope to PNG bytes. */
+    renderPng(frame: number, scope: ReadScope = 'committed'): Uint8Array {
+        const result = call<{ pngBase64: string }>({
+            cmd: 'session.renderPng',
+            session: this.state,
+            scope,
+            frame,
+        });
+        return decodeBase64(result.pngBase64);
     }
 
     /** Starts a wardrobe transaction for one role instance. */
@@ -625,31 +695,34 @@ export class Session {
     }
 
     /** Reports valid and invalid frame ranges of one hand-fix stroke on an instance. */
-    handFixReport(instance: string, fix: string): FixReport {
+    handFixReport(instance: string, fix: string, scope: ReadScope = 'committed'): FixReport {
         return call<{ report: FixReport }>({
             cmd: 'session.handFixReport',
             session: this.state,
             instance,
             fix,
+            scope,
         }).report;
     }
 
     /** Cancels the pending transaction and restores the previous outfit. */
-    cancelWardrobe(): OutfitView {
+    cancelWardrobe(token?: number): OutfitView {
         const result = call<{ session: SessionData; outfit: OutfitView }>({
             cmd: 'session.cancelWardrobe',
             session: this.state,
+            ...(token === undefined ? {} : { token }),
         });
         this.state = result.session;
         return result.outfit;
     }
 
     /** Commits the pending transaction; a stale revision rolls it back. */
-    commitWardrobe(): OutfitView {
+    commitWardrobe(token?: number): OutfitView {
         try {
             const result = call<{ session: SessionData; outfit: OutfitView }>({
                 cmd: 'session.commitWardrobe',
                 session: this.state,
+                ...(token === undefined ? {} : { token }),
             });
             this.state = result.session;
             return result.outfit;

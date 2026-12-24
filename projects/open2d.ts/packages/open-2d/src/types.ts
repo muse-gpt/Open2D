@@ -715,7 +715,49 @@ export interface OutfitView {
     keys?: OutfitKey[];
 }
 
+/** Read scope separating the stored committed project from the pending draft. */
+export type ReadScope = 'committed' | 'draft';
+
+/** Where one per-slot frame-effective outfit value came from. */
+export interface OutfitSlotSource {
+    kind: 'default' | 'assignment' | 'key';
+    frame?: number | null;
+    end?: number | null;
+    range?: [number, number] | null;
+}
+
+/** Base outfit versus the outfit parsed at one local frame, with sources and intervals. */
+export interface FrameOutfitView {
+    instance: string;
+    rootFrame: number;
+    localFrame: number;
+    offset: number;
+    base: Partial<Record<WardrobeSlot, string | null>>;
+    frameEffective: Partial<Record<WardrobeSlot, string | null>>;
+    sources: Partial<Record<WardrobeSlot, OutfitSlotSource>>;
+    keys?: OutfitKey[];
+}
+
+/** One selectable element's wardrobe summary entry. */
+export interface SelectionSlotEntry {
+    slot: WardrobeSlot;
+    order: number;
+    item?: string | null;
+}
+
+/** One selectable element path with its role and wardrobe summary. */
+export interface SelectionEntry {
+    path: string;
+    parentComponent: string;
+    elementId: string;
+    component?: string | null;
+    isRole: boolean;
+    slots: SelectionSlotEntry[];
+}
+
 export interface WardrobeTransaction {
+    /** Monotonic token issued when the transaction began; stale tokens are rejected. */
+    token?: number;
     instance: string;
     baseRevision: number;
     previous: WardrobeState | null;

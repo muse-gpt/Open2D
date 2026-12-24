@@ -14,7 +14,7 @@ use crate::model::{
 };
 use crate::publish::PublishOptions;
 use crate::runtime::{RuntimeState, validate_package};
-use crate::session::{Session, instance_outfit};
+use crate::session::{ReadScope, Session, instance_outfit, list_selection};
 
 fn req_str<'a>(value: &'a Value, key: &str) -> Result<&'a str, Open2dError> {
     value
@@ -47,11 +47,46 @@ fn opt_u32(value: &Value, key: &str) -> Result<Option<u32>, Open2dError> {
     }
 }
 
+fn opt_u64(value: &Value, key: &str) -> Result<Option<u64>, Open2dError> {
+    match value.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(entry) => entry
+            .as_u64()
+            .map(Some)
+            .ok_or_else(|| Open2dError::invalid_input(format!("field `{key}` must be an integer"))),
+    }
+}
+
 fn req_f64(value: &Value, key: &str) -> Result<f64, Open2dError> {
     value
         .get(key)
         .and_then(Value::as_f64)
         .ok_or_else(|| Open2dError::invalid_input(format!("missing numeric field `{key}`")))
+}
+
+/// Minimal standard base64 encoder for PNG answer payloads.
+fn base64_encode(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((triple >> 6) & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(triple & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
 }
 
 fn parse_field<T: DeserializeOwned>(value: &Value, key: &str) -> Result<T, Open2dError> {
@@ -590,8 +625,38 @@ pub fn execute(request_json: &str) -> Result<String, Open2dError> {
         }
         "session.select" => {
             let mut session = session_field(&request)?;
-            session.select(opt_str(&request, "instance").map(str::to_owned));
-            json!({ "session": session })
+            let requested = match request.get("instance") {
+                None | Some(Value::Null) => None,
+                Some(_) => Some(req_str(&request, "instance")?.to_owned()),
+            };
+            let entry = session.select(requested)?;
+            json!({ "session": session, "entry": entry })
+        }
+        "session.listSelection" => {
+            let session = session_field(&request)?;
+            json!({ "entries": list_selection(&session.project) })
+        }
+        "session.frameOutfit" => {
+            let session = session_field(&request)?;
+            let instance = req_str(&request, "instance")?;
+            let frame = opt_u32(&request, "frame")?.unwrap_or(session.playhead.max(0.0).floor() as u32);
+            json!({ "outfit": session.frame_outfit_at(instance, frame)? })
+        }
+        "session.hitTest" => {
+            let session = session_field(&request)?;
+            let scope = ReadScope::from_option(opt_str(&request, "scope"))?;
+            let frame = req_u32(&request, "frame")?;
+            let x = req_f64(&request, "x")? as f32;
+            let y = req_f64(&request, "y")? as f32;
+            json!({ "hit": session.hit_test_scope(scope, frame, x, y)? })
+        }
+        "session.renderPng" => {
+            let session = session_field(&request)?;
+            let scope = ReadScope::from_option(opt_str(&request, "scope"))?;
+            let frame = req_u32(&request, "frame")?;
+            let png = session.render_png_scope(scope, frame)?;
+            let base64 = base64_encode(&png);
+            json!({ "pngBase64": base64 })
         }
         "session.setProject" => {
             let mut session = session_field(&request)?;
@@ -653,21 +718,26 @@ pub fn execute(request_json: &str) -> Result<String, Open2dError> {
             let session = session_field(&request)?;
             let instance = req_str(&request, "instance")?;
             let fix = req_str(&request, "fix")?;
-            json!({ "report": session.hand_fix_report(instance, fix)? })
+            let scope = ReadScope::from_option(opt_str(&request, "scope"))?;
+            json!({ "report": session.hand_fix_report_scope(instance, fix, scope)? })
         }
         "session.cancelWardrobe" => {
             let mut session = session_field(&request)?;
-            let outfit = session.cancel_wardrobe()?;
+            let token = opt_u64(&request, "token")?;
+            let outfit = session.cancel_wardrobe_token(token)?;
             json!({ "session": session, "outfit": outfit })
         }
         "session.commitWardrobe" => {
             let mut session = session_field(&request)?;
-            let outfit = session.commit_wardrobe()?;
+            let token = opt_u64(&request, "token")?;
+            let outfit = session.commit_wardrobe_token(token)?;
             json!({ "session": session, "outfit": outfit })
         }
         "session.evaluate" => {
             let session = session_field(&request)?;
-            json!({ "table": session.frame_table()? })
+            let scope = ReadScope::from_option(opt_str(&request, "scope"))?;
+            let frame = opt_u32(&request, "frame")?.unwrap_or(session.playhead.max(0.0).floor() as u32);
+            json!({ "table": session.frame_table_scope(scope, frame)? })
         }
         "session.info" => {
             let session = session_field(&request)?;

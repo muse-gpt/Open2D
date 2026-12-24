@@ -19,7 +19,8 @@
 
 use geometry::{Affine2, Rgba};
 use media_canvas::LayerStack;
-use media_image::{Bitmap, Fit, Frame};
+pub use media_image::Frame;
+use media_image::{Bitmap, Fit};
 use media_raster::{AlphaMatte, Paint};
 
 use crate::Open2dError;
