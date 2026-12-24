@@ -124,6 +124,25 @@ fn clip_space(info: &DrawLayer) -> ClipSpace {
     }
 }
 
+/// Outcome of locating a stage point in the shared final mesh.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum MeshLocation {
+    /// Inside a non-degenerate triangle; carries the triangle index and weights.
+    Hit(usize, [f32; 3]),
+    /// Outside every triangle.
+    Miss,
+    /// Covered only by a degenerate triangle; skipped and reported separately.
+    Degenerate,
+}
+
+fn point_in_triangle_bounds(point: [f32; 2], v0: [f32; 2], v1: [f32; 2], v2: [f32; 2]) -> bool {
+    let min_x = v0[0].min(v1[0]).min(v2[0]) - EPSILON;
+    let max_x = v0[0].max(v1[0]).max(v2[0]) + EPSILON;
+    let min_y = v0[1].min(v1[1]).min(v2[1]) - EPSILON;
+    let max_y = v0[1].max(v1[1]).max(v2[1]) + EPSILON;
+    point[0] >= min_x && point[0] <= max_x && point[1] >= min_y && point[1] <= max_y
+}
+
 /// Shared final vertex and triangle mapping for a clip-following piece.
 ///
 /// The same mapping feeds the matte, the fix stroke, anchors and inverse hit
@@ -159,6 +178,17 @@ impl MeshMapping {
     /// Degenerate triangles are skipped; a seam splits the same vertex into the
     /// two triangles on either side.
     pub fn locate(&self, point: [f32; 2]) -> Option<(usize, [f32; 3])> {
+        match self.locate_classified(point) {
+            MeshLocation::Hit(tri_index, weights) => Some((tri_index, weights)),
+            MeshLocation::Miss | MeshLocation::Degenerate => None,
+        }
+    }
+
+    /// Locates a stage point, distinguishing a real hit from a point covered
+    /// only by a degenerate triangle. A degenerate triangle is reported
+    /// separately and is never used to attribute a source coordinate.
+    pub fn locate_classified(&self, point: [f32; 2]) -> MeshLocation {
+        let mut saw_degenerate = false;
         for (tri_index, triangle) in self.triangles.iter().enumerate() {
             let (Some(&v0), Some(&v1), Some(&v2)) = (
                 self.vertices.get(triangle[0] as usize),
@@ -170,16 +200,24 @@ impl MeshMapping {
             };
             let area = cross2([v1[0] - v0[0], v1[1] - v0[1]], [v2[0] - v0[0], v2[1] - v0[1]]);
             if area.abs() <= EPSILON {
+                if point_in_triangle_bounds(point, v0, v1, v2) {
+                    saw_degenerate = true;
+                }
                 continue;
             }
             let w0 = cross2([v1[0] - point[0], v1[1] - point[1]], [v2[0] - point[0], v2[1] - point[1]]) / area;
             let w1 = cross2([v2[0] - point[0], v2[1] - point[1]], [v0[0] - point[0], v0[1] - point[1]]) / area;
             let w2 = 1.0 - w0 - w1;
             if w0 >= -EPSILON && w1 >= -EPSILON && w2 >= -EPSILON {
-                return Some((tri_index, [w0, w1, w2]));
+                return MeshLocation::Hit(tri_index, [w0, w1, w2]);
             }
         }
-        None
+        if saw_degenerate {
+            MeshLocation::Degenerate
+        }
+        else {
+            MeshLocation::Miss
+        }
     }
 
     /// Recovers the element-local source point for a located triangle and weights.

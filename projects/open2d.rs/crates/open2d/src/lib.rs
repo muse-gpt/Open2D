@@ -109,6 +109,7 @@ impl From<serde_json::Error> for Open2dError {
 }
 
 pub mod command;
+pub mod correspondence;
 pub mod deform;
 pub mod draworder;
 pub mod eval;
@@ -124,6 +125,7 @@ pub mod skeleton;
 pub mod wardrobe;
 
 pub use command::execute;
+pub use correspondence::{BindingMode, CorrespondenceProbe, CorrespondenceStatus, ProbeResult};
 pub use deform::{validate_layer_deformers, validate_mesh};
 pub use draworder::{DrawNode, DrawOrderConstraint, DrawSlotDef, resolve_draw_order};
 pub use eval::{
