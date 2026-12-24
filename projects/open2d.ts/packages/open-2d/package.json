@@ -13,7 +13,7 @@
     "scripts": {
         "build": "tsc -p tsconfig.json",
         "typecheck": "tsc -p tsconfig.json --noEmit",
-        "test": "node --test test/a1.test.mjs test/wardrobe.test.mjs test/d1.test.mjs test/d2.test.mjs test/d3.test.mjs test/a4.test.mjs test/fixes.test.mjs test/views.test.mjs test/deformers.test.mjs test/corrections.test.mjs test/b0.test.mjs test/a0.test.mjs"
+        "test": "node --test test/a1.test.mjs test/wardrobe.test.mjs test/d1.test.mjs test/d2.test.mjs test/d3.test.mjs test/a4.test.mjs test/fixes.test.mjs test/views.test.mjs test/deformers.test.mjs test/corrections.test.mjs test/b0.test.mjs test/a0.test.mjs test/patch_a1.test.mjs"
     },
     "engines": { "node": ">=18" },
     "repository": {

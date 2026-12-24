@@ -24,6 +24,10 @@ import type {
     ObservationTicket,
     OutfitView,
     PlanReport,
+    AudioTrack,
+    PatchExplain,
+    PatchPlan,
+    PatchScope,
     ProjectCreateOptions,
     ProjectData,
     ProjectSummary,
@@ -32,6 +36,7 @@ import type {
     PublishReport,
     ReadScope,
     ResidentSessionInfo,
+    Rgba,
     RuntimeInfo,
     RuntimePackageData,
     RuntimeStateData,
@@ -896,5 +901,81 @@ export class ResidentSession {
     redo(): void {
         const result = call<{ generation: number }>({ cmd: 'resident.redo', ...this.resident() });
         this.applyGeneration(result);
+    }
+
+    /** Starts a single-exposure patch transaction bound to a shared base reference. */
+    beginPatch(
+        instance: string,
+        start: number,
+        end: number,
+        baseRef: string,
+        scope: PatchScope = 'thisInstance',
+    ): void {
+        const result = call<{ generation: number }>({
+            cmd: 'resident.beginPatch',
+            ...this.resident(),
+            instance,
+            start,
+            end,
+            baseRef,
+            scope,
+        });
+        this.applyGeneration(result);
+    }
+
+    /** Sets the marker on the pending patch draft. */
+    setPatchMarker(rect: [number, number, number, number], color: Rgba): void {
+        const result = call<{ generation: number }>({
+            cmd: 'resident.setPatchMarker',
+            ...this.resident(),
+            rect,
+            color,
+        });
+        this.applyGeneration(result);
+    }
+
+    /** Previews the pending patch without writing history. */
+    patchPreview(): PatchPlan {
+        return call<{ plan: PatchPlan }>({ cmd: 'resident.patchPreview', ...this.resident() }).plan;
+    }
+
+    /** Commits the pending patch; the generation advances once on success. */
+    commitPatch(token?: number): PatchPlan {
+        const result = call<{ generation: number; revision: number; plan: PatchPlan }>({
+            cmd: 'resident.commitPatch',
+            ...this.resident(),
+            ...(token === undefined ? {} : { token }),
+        });
+        this.applyGeneration(result);
+        return result.plan;
+    }
+
+    /** Cancels the pending patch transaction. */
+    cancelPatch(token?: number): void {
+        const result = call<{ generation: number }>({
+            cmd: 'resident.cancelPatch',
+            ...this.resident(),
+            ...(token === undefined ? {} : { token }),
+        });
+        this.applyGeneration(result);
+    }
+
+    /** Explains the active patch on an instance at a frame: source, base, mapping and marker. */
+    patchExplain(instance: string, frame: number): PatchExplain {
+        return call<{ explain: PatchExplain }>({
+            cmd: 'resident.patchExplain',
+            ...this.resident(),
+            instance,
+            frame,
+        }).explain;
+    }
+
+    /** Audio track with absolute sample endpoints and events; preserved when an exposure is split. */
+    audioTrack(sampleRate = 48_000): AudioTrack {
+        return call<{ track: AudioTrack }>({
+            cmd: 'resident.audioTrack',
+            ...this.resident(),
+            sampleRate,
+        }).track;
     }
 }

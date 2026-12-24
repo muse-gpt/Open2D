@@ -839,6 +839,66 @@ export interface PlanReport {
     blocked: WardrobePreviewIssue[];
 }
 
+/** Scope a single-exposure patch applies at. */
+export type PatchScope = 'thisInstance' | 'thisExposure' | 'sharedBase' | 'allReferences';
+
+/** One solid rectangle marker contributed by a patch. */
+export interface PatchMarker {
+    rect: [number, number, number, number];
+    color: Rgba;
+}
+
+/** One slot value contributed by a patch over a half-open frame span. */
+export interface PatchChange {
+    instance: string;
+    baseRef: string;
+    marker: PatchMarker;
+    frames: [number, number];
+}
+
+/**
+ * Structured impact report for a pending patch batch. References, recompute
+ * frames, actual value changes and visible changes are separate readings; a
+ * reference count is never presented as a changed-image count.
+ */
+export interface PatchPlan {
+    instance: string;
+    baseRef: string;
+    references: string[];
+    recomputeFrames: [number, number][];
+    changedValues: PatchChange[];
+    visibleChanges: [number, number][];
+    occupancy: Record<string, number[]>;
+    blocked: WardrobePreviewIssue[];
+}
+
+/** Read-back explanation of a patch: source, shared base, time mapping and marker. */
+export interface PatchExplain {
+    instance: string;
+    baseRef: string;
+    rootFrame: number;
+    localFrame: number;
+    interval: [number, number];
+    scope: PatchScope;
+    marker: PatchMarker;
+    frameSample: number;
+}
+
+/** One timeline event anchored at an absolute sample position. */
+export interface TrackEvent {
+    sample: number;
+    label: string;
+}
+
+/** Audio track carrying absolute sample endpoints and events; splitting an exposure into a patch must not move these. */
+export interface AudioTrack {
+    sampleRate: number;
+    fps: number;
+    startSample: number;
+    endSample: number;
+    events: TrackEvent[];
+}
+
 /** Lightweight resident session identity returned by the resident store. */
 export interface ResidentSessionInfo {
     handle: number;

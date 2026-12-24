@@ -72,6 +72,42 @@ fn req_f64(value: &Value, key: &str) -> Result<f64, Open2dError> {
         .ok_or_else(|| Open2dError::invalid_input(format!("missing numeric field `{key}`")))
 }
 
+fn req_f32_array4(value: &Value, key: &str) -> Result<[f32; 4], Open2dError> {
+    let array = value
+        .get(key)
+        .and_then(Value::as_array)
+        .ok_or_else(|| Open2dError::invalid_input(format!("missing array field `{key}`")))?;
+    if array.len() != 4 {
+        return Err(Open2dError::invalid_input(format!("field `{key}` must have 4 elements")));
+    }
+    let mut out = [0.0_f32; 4];
+    for (index, entry) in array.iter().enumerate() {
+        out[index] = entry
+            .as_f64()
+            .map(|number| number as f32)
+            .ok_or_else(|| Open2dError::invalid_input(format!("field `{key}` element {index} must be numeric")))?;
+    }
+    Ok(out)
+}
+
+fn req_u8_array4(value: &Value, key: &str) -> Result<[u8; 4], Open2dError> {
+    let array = value
+        .get(key)
+        .and_then(Value::as_array)
+        .ok_or_else(|| Open2dError::invalid_input(format!("missing array field `{key}`")))?;
+    if array.len() != 4 {
+        return Err(Open2dError::invalid_input(format!("field `{key}` must have 4 elements")));
+    }
+    let mut out = [0_u8; 4];
+    for (index, entry) in array.iter().enumerate() {
+        out[index] = entry
+            .as_u64()
+            .and_then(|number| u8::try_from(number).ok())
+            .ok_or_else(|| Open2dError::invalid_input(format!("field `{key}` element {index} must be a u8")))?;
+    }
+    Ok(out)
+}
+
 /// Minimal standard base64 encoder for PNG answer payloads.
 fn base64_encode(bytes: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -903,6 +939,64 @@ pub fn execute(request_json: &str) -> Result<String, Open2dError> {
             let session = store.get_mut(handle, generation)?;
             session.redo()?;
             json!({ "generation": session.generation, "revision": session.project.revision })
+        }
+        "resident.beginPatch" => {
+            let (handle, generation) = resident_handle(&request)?;
+            let instance = req_str(&request, "instance")?;
+            let start = req_u32(&request, "start")?;
+            let end = req_u32(&request, "end")?;
+            let base_ref = req_str(&request, "baseRef")?;
+            let scope = crate::patch::PatchScope::from_option(opt_str(&request, "scope"))?;
+            let mut store = resident_store().lock().map_err(|error| Open2dError::internal(format!("resident store lock: {error}")))?;
+            let session = store.get_mut(handle, generation)?;
+            session.begin_patch(instance, start, end, base_ref, scope)?;
+            json!({ "generation": session.generation, "token": session.pending_patch.as_ref().map(|txn| txn.token) })
+        }
+        "resident.setPatchMarker" => {
+            let (handle, generation) = resident_handle(&request)?;
+            let rect = req_f32_array4(&request, "rect")?;
+            let color = req_u8_array4(&request, "color")?;
+            let mut store = resident_store().lock().map_err(|error| Open2dError::internal(format!("resident store lock: {error}")))?;
+            let session = store.get_mut(handle, generation)?;
+            session.set_patch_marker(rect, color)?;
+            json!({ "generation": session.generation })
+        }
+        "resident.patchPreview" => {
+            let (handle, generation) = resident_handle(&request)?;
+            let store = resident_store().lock().map_err(|error| Open2dError::internal(format!("resident store lock: {error}")))?;
+            let session = store.get(handle, generation)?;
+            json!({ "plan": session.patch_preview()? })
+        }
+        "resident.commitPatch" => {
+            let (handle, generation) = resident_handle(&request)?;
+            let token = opt_u64(&request, "token")?;
+            let mut store = resident_store().lock().map_err(|error| Open2dError::internal(format!("resident store lock: {error}")))?;
+            let session = store.get_mut(handle, generation)?;
+            let plan = session.commit_patch_token(token)?;
+            json!({ "generation": session.generation, "revision": session.project.revision, "plan": plan })
+        }
+        "resident.cancelPatch" => {
+            let (handle, generation) = resident_handle(&request)?;
+            let token = opt_u64(&request, "token")?;
+            let mut store = resident_store().lock().map_err(|error| Open2dError::internal(format!("resident store lock: {error}")))?;
+            let session = store.get_mut(handle, generation)?;
+            session.cancel_patch_token(token)?;
+            json!({ "generation": session.generation })
+        }
+        "resident.patchExplain" => {
+            let (handle, generation) = resident_handle(&request)?;
+            let instance = req_str(&request, "instance")?;
+            let frame = req_u32(&request, "frame")?;
+            let store = resident_store().lock().map_err(|error| Open2dError::internal(format!("resident store lock: {error}")))?;
+            let session = store.get(handle, generation)?;
+            json!({ "explain": session.patch_explain(instance, frame)? })
+        }
+        "resident.audioTrack" => {
+            let (handle, generation) = resident_handle(&request)?;
+            let sample_rate = opt_u32(&request, "sampleRate")?.unwrap_or(48_000);
+            let store = resident_store().lock().map_err(|error| Open2dError::internal(format!("resident store lock: {error}")))?;
+            let session = store.get(handle, generation)?;
+            json!({ "track": session.audio_track(sample_rate) })
         }
         "resident.observe" => {
             let ticket = ticket_field(&request)?;

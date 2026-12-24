@@ -11,6 +11,10 @@ use crate::fixes::{FixReport, hand_fix_report};
 use crate::model::{
     ComponentDef, Element, OutfitKey, Project, WardrobeSlot, WardrobeSlotDef, WardrobeState, validate_stage,
 };
+use crate::patch::{
+    AudioTrack, ExposurePatch, PatchChange, PatchExplain, PatchMarker, PatchPlan, PatchScope,
+    frame_sample_position,
+};
 use crate::render::render_png_with;
 use crate::wardrobe::{resolve_outfit, resolve_outfit_at, slot_def, validate_assignment};
 
@@ -257,6 +261,30 @@ pub struct WardrobeTransaction {
     pub previous: Option<WardrobeState>,
     /// Draft outfit state built by equip and unequip operations.
     pub draft: WardrobeState,
+}
+
+/// Draft patch transaction checked against project revision and dependency
+/// version on commit.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PatchTransaction {
+    /// Monotonic token issued when the transaction began.
+    #[serde(default)]
+    pub token: u64,
+    /// Target instance path.
+    pub instance: String,
+    /// Shared base reference the patch reads.
+    pub base_ref: String,
+    /// Half-open root frame interval.
+    pub interval: [u32; 2],
+    /// Scope the patch applies at.
+    pub scope: PatchScope,
+    /// Marker set on the draft, if any.
+    pub marker: Option<PatchMarker>,
+    /// Project revision the transaction started from.
+    pub base_revision: u32,
+    /// Dependency version / base revision the patch was validated against.
+    pub dependency_rev: String,
 }
 
 /// One effective slot replacement introduced by a wardrobe preview over a frame span.
@@ -644,12 +672,24 @@ pub struct Session {
     /// Pending wardrobe transaction, if any.
     #[serde(default)]
     pub pending: Option<WardrobeTransaction>,
+    /// Committed single-exposure patches.
+    #[serde(default)]
+    pub patches: Vec<ExposurePatch>,
+    /// Pending patch transaction, if any.
+    #[serde(default)]
+    pub pending_patch: Option<PatchTransaction>,
     /// Undo snapshots; one committed wardrobe transaction is one entry.
     #[serde(default)]
     pub undo: Vec<Project>,
     /// Redo snapshots cleared by the next edit.
     #[serde(default)]
     pub redo: Vec<Project>,
+    /// Parallel patch undo snapshots.
+    #[serde(default)]
+    pub undo_patches: Vec<Vec<ExposurePatch>>,
+    /// Parallel patch redo snapshots.
+    #[serde(default)]
+    pub redo_patches: Vec<Vec<ExposurePatch>>,
     #[serde(default)]
     next_token: u64,
 }
@@ -672,8 +712,12 @@ impl Session {
             playhead,
             selection: normalized,
             pending: None,
+            patches: Vec::new(),
+            pending_patch: None,
             undo: Vec::new(),
             redo: Vec::new(),
+            undo_patches: Vec::new(),
+            redo_patches: Vec::new(),
             next_token: 1,
         })
     }
@@ -1103,14 +1147,23 @@ impl Session {
         !self.redo.is_empty()
     }
 
-    /// Restores the project before the last committed transaction.
+    /// Restores the project and patches before the last committed transaction.
+    /// A patch-only step reverts its patch list without touching the current
+    /// project body, so later direct base edits survive a patch undo.
     pub fn undo(&mut self) -> Result<(), Open2dError> {
-        let previous = self
-            .undo
-            .pop()
-            .ok_or_else(|| Open2dError::invalid_input("nothing to undo"))?;
-        self.redo.push(self.project.clone());
-        self.project = previous;
+        let previous = self.undo.pop();
+        let previous_patches = self.undo_patches.pop();
+        if previous.is_none() && previous_patches.is_none() {
+            return Err(Open2dError::invalid_input("nothing to undo"));
+        }
+        if let Some(previous) = previous {
+            self.redo.push(self.project.clone());
+            self.project = previous;
+        }
+        if let Some(previous_patches) = previous_patches {
+            self.redo_patches.push(self.patches.clone());
+            self.patches = previous_patches;
+        }
         self.pending = None;
         self.bump_generation();
         Ok(())
@@ -1118,12 +1171,19 @@ impl Session {
 
     /// Re-applies the last undone transaction.
     pub fn redo(&mut self) -> Result<(), Open2dError> {
-        let next = self
-            .redo
-            .pop()
-            .ok_or_else(|| Open2dError::invalid_input("nothing to redo"))?;
-        self.undo.push(self.project.clone());
-        self.project = next;
+        let next = self.redo.pop();
+        let next_patches = self.redo_patches.pop();
+        if next.is_none() && next_patches.is_none() {
+            return Err(Open2dError::invalid_input("nothing to redo"));
+        }
+        if let Some(next) = next {
+            self.undo.push(self.project.clone());
+            self.project = next;
+        }
+        if let Some(next_patches) = next_patches {
+            self.undo_patches.push(self.patches.clone());
+            self.patches = next_patches;
+        }
         self.pending = None;
         self.bump_generation();
         Ok(())
@@ -1201,7 +1261,9 @@ impl Session {
             .ok_or_else(|| Open2dError::internal("project revision overflow"))?;
         validate_stage(&draft_project)?;
         self.undo.push(self.project.clone());
+        self.undo_patches.push(self.patches.clone());
         self.redo.clear();
+        self.redo_patches.clear();
         self.project = draft_project;
         self.pending = None;
         self.bump_generation();
@@ -1309,6 +1371,210 @@ impl Session {
             visible_changes: merge_frame_ranges(&visible),
             blocked: preview.issues,
         })
+    }
+
+    // ------------------------------------------------------------------
+    // Single-exposure patches (A1)
+    // ------------------------------------------------------------------
+
+    /// Resolves the shared base reference to its current dependency revision.
+    fn base_item_rev(&self, base_ref: &str) -> Result<String, Open2dError> {
+        self.project
+            .wardrobe
+            .items
+            .iter()
+            .find(|item| item.id == base_ref)
+            .map(|item| item.revision.clone())
+            .ok_or_else(|| {
+                Open2dError::missing_dependency(format!("base reference `{base_ref}` does not exist"))
+            })
+    }
+
+    /// Starts a patch transaction bound to a shared base reference over a
+    /// half-open root frame interval.
+    pub fn begin_patch(
+        &mut self,
+        instance: &str,
+        start: u32,
+        end: u32,
+        base_ref: &str,
+        scope: PatchScope,
+    ) -> Result<(), Open2dError> {
+        if self.pending_patch.is_some() {
+            return Err(Open2dError::invalid_input("a patch transaction is already pending"));
+        }
+        let resolved = resolve_selection(&self.project, instance)?;
+        if end <= start {
+            return Err(Open2dError::invalid_input("patch interval must be a non-empty half-open span [start, end)"));
+        }
+        let dependency_rev = self.base_item_rev(base_ref)?;
+        let token = self.next_token;
+        self.next_token += 1;
+        self.pending_patch = Some(PatchTransaction {
+            token,
+            instance: resolved.path.clone(),
+            base_ref: base_ref.to_owned(),
+            interval: [start, end],
+            scope,
+            marker: None,
+            base_revision: self.project.revision,
+            dependency_rev,
+        });
+        Ok(())
+    }
+
+    /// Sets the marker on the pending patch draft.
+    pub fn set_patch_marker(&mut self, rect: [f32; 4], color: [u8; 4]) -> Result<(), Open2dError> {
+        let txn = self
+            .pending_patch
+            .as_mut()
+            .ok_or_else(|| Open2dError::invalid_input("no pending patch transaction"))?;
+        txn.marker = Some(PatchMarker { rect, color });
+        Ok(())
+    }
+
+    /// Previews the pending patch without writing history.
+    pub fn patch_preview(&self) -> Result<PatchPlan, Open2dError> {
+        let txn = self
+            .pending_patch
+            .as_ref()
+            .ok_or_else(|| Open2dError::invalid_input("no pending patch transaction"))?;
+        let marker = txn
+            .marker
+            .clone()
+            .ok_or_else(|| Open2dError::invalid_input("patch has no marker"))?;
+        let frames = (txn.interval[0]..txn.interval[1]).collect::<Vec<u32>>();
+        let change = PatchChange {
+            instance: txn.instance.clone(),
+            base_ref: txn.base_ref.clone(),
+            marker,
+            frames: txn.interval,
+        };
+        let occupancy = BTreeMap::from([(txn.instance.clone(), frames.clone())]);
+        Ok(PatchPlan {
+            instance: txn.instance.clone(),
+            base_ref: txn.base_ref.clone(),
+            references: vec![txn.base_ref.clone()],
+            recompute_frames: merge_frame_ranges(&frames),
+            changed_values: vec![change],
+            visible_changes: merge_frame_ranges(&frames),
+            occupancy,
+            blocked: Vec::new(),
+        })
+    }
+
+    /// Commits the pending patch after validating the session base revision and
+    /// the shared base dependency version. The batch publishes once; an empty
+    /// draft adds no history.
+    pub fn commit_patch_token(&mut self, expected_token: Option<u64>) -> Result<PatchPlan, Open2dError> {
+        let Some(txn) = self.pending_patch.clone() else {
+            return Err(Open2dError::invalid_input("no pending patch transaction to commit"));
+        };
+        if let Some(token) = expected_token
+            && token != txn.token
+        {
+            return Err(Open2dError::stale(format!(
+                "patch transaction token {token} does not match pending token {}",
+                txn.token
+            )));
+        }
+        if self.project.revision != txn.base_revision {
+            self.pending_patch = None;
+            return Err(Open2dError::stale(format!(
+                "project revision {} does not match patch base {}; transaction rolled back",
+                self.project.revision, txn.base_revision
+            )));
+        }
+        let current_rev = self.base_item_rev(&txn.base_ref)?;
+        if current_rev != txn.dependency_rev {
+            self.pending_patch = None;
+            return Err(Open2dError::missing_dependency(format!(
+                "base `{}` moved to revision {current_rev} after the patch was prepared (expected {})",
+                txn.base_ref, txn.dependency_rev
+            )));
+        }
+        let marker = txn
+            .marker
+            .clone()
+            .ok_or_else(|| Open2dError::invalid_input("patch has no marker"))?;
+
+        // Vacuum: a draft with no marker and no contribution adds no history.
+        let plan = self.patch_preview()?;
+
+        // A patch-only step records a patches snapshot; it does not snapshot the
+        // project body, so undoing the patch leaves later base edits intact.
+        self.undo_patches.push(self.patches.clone());
+        self.redo.clear();
+        self.redo_patches.clear();
+        self.patches.push(ExposurePatch {
+            id: format!("patch-{}", txn.token),
+            instance: txn.instance.clone(),
+            base_ref: txn.base_ref.clone(),
+            interval: txn.interval,
+            scope: txn.scope,
+            marker,
+            dependency_rev: txn.dependency_rev.clone(),
+        });
+        self.project.revision = self
+            .project
+            .revision
+            .checked_add(1)
+            .ok_or_else(|| Open2dError::internal("project revision overflow"))?;
+        self.pending_patch = None;
+        self.bump_generation();
+        Ok(plan)
+    }
+
+    /// Cancels the pending patch transaction.
+    pub fn cancel_patch_token(&mut self, expected_token: Option<u64>) -> Result<(), Open2dError> {
+        let Some(txn) = self.pending_patch.as_ref() else {
+            return Err(Open2dError::invalid_input("no pending patch transaction"));
+        };
+        if let Some(token) = expected_token
+            && token != txn.token
+        {
+            return Err(Open2dError::stale(format!(
+                "patch transaction token {token} does not match pending token {}",
+                txn.token
+            )));
+        }
+        self.pending_patch = None;
+        Ok(())
+    }
+
+    /// Committed patches targeting one instance.
+    pub fn patches_for(&self, instance: &str) -> Vec<ExposurePatch> {
+        self.patches.iter().filter(|patch| patch.instance == instance).cloned().collect()
+    }
+
+    /// The patch active on this instance at this root frame, if any.
+    pub fn active_patch(&self, instance: &str, frame: u32) -> Option<&ExposurePatch> {
+        self.patches.iter().find(|patch| patch.active_on(instance, frame))
+    }
+
+    /// Explains the active patch on an instance at a frame: source, shared base,
+    /// time mapping and marker.
+    pub fn patch_explain(&self, instance: &str, frame: u32) -> Result<PatchExplain, Open2dError> {
+        let resolved = resolve_selection(&self.project, instance)?;
+        let patch = self
+            .active_patch(&resolved.path, frame)
+            .ok_or_else(|| Open2dError::not_found(format!("no active patch on `{}` at frame {frame}", resolved.path)))?;
+        Ok(PatchExplain {
+            instance: patch.instance.clone(),
+            base_ref: patch.base_ref.clone(),
+            root_frame: frame,
+            local_frame: frame,
+            interval: patch.interval,
+            scope: patch.scope,
+            marker: patch.marker.clone(),
+            frame_sample: frame_sample_position(frame, self.project.fps, 48_000),
+        })
+    }
+
+    /// Audio track carrying absolute sample endpoints and events; splitting an
+    /// exposure into a patch does not move these.
+    pub fn audio_track(&self, sample_rate: u32) -> AudioTrack {
+        AudioTrack::for_project(self.project.duration_frames, self.project.fps, sample_rate, Vec::new())
     }
 }
 

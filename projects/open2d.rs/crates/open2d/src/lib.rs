@@ -115,6 +115,7 @@ pub mod eval;
 pub mod fixes;
 pub mod model;
 pub mod parametric;
+pub mod patch;
 pub mod publish;
 pub mod render;
 pub mod runtime;
@@ -141,6 +142,10 @@ pub use model::{
     ParametricNodeCorrection, ParametricNodeKey, ParametricRotationNode, ParametricViewDef, Project, ProjectCreateOptions,
     Rect2, RuntimePackage, Stage, TimelineEvent, Transform, Tween, TweenKey, VectorShape, ViewPiece, WardrobeCatalog,
     WardrobeItem, WardrobeSlot, WardrobeSlotDef, WardrobeState,
+};
+pub use patch::{
+    AudioTrack, duration_samples, ExposurePatch, frame_sample_position, PatchChange, PatchExplain,
+    PatchMarker, PatchPlan, PatchScope, TrackEvent,
 };
 pub use publish::{
     PublishLoss, PublishOptions, PublishReport, SUPPORTED_CAPABILITIES, derive_capabilities,
