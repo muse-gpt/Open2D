@@ -7,14 +7,17 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
 use crate::Open2dError;
-use crate::eval::{EvalOverrides, evaluate, evaluate_with, hit_test_with};
+use crate::correspondence::CorrespondenceProbe;
+use crate::draworder::{analyze_draw_order, DrawNode, DrawOrderConstraint};
+use crate::eval::{EvalOverrides, ResolvedUvMesh, evaluate, evaluate_with, hit_test_with};
+use crate::pathmotion::PathMotion;
 use crate::model::{
     BitmapAsset, ComponentDef, Element, FrameLabel, HitRegion, Layer, LayerDeformer, Mask, MeshDef, PACKAGE_SCHEMA,
     PROJECT_SCHEMA, Project, ProjectCreateOptions, RuntimePackage, TimelineEvent, Tween, WardrobeItem, WardrobeSlot,
     WardrobeSlotDef, validate_stage,
 };
 use crate::publish::PublishOptions;
-use crate::runtime::{RuntimeState, validate_package};
+use crate::runtime::{RuntimeCheckpoint, RuntimeState, validate_package};
 use crate::session::{ReadScope, Session, SessionStore, instance_outfit, list_selection};
 
 fn req_str<'a>(value: &'a Value, key: &str) -> Result<&'a str, Open2dError> {
@@ -88,6 +91,70 @@ fn req_f32_array4(value: &Value, key: &str) -> Result<[f32; 4], Open2dError> {
             .ok_or_else(|| Open2dError::invalid_input(format!("field `{key}` element {index} must be numeric")))?;
     }
     Ok(out)
+}
+
+fn req_f32_pair(value: &Value, key: &str) -> Result<[f32; 2], Open2dError> {
+    let array = value
+        .get(key)
+        .and_then(Value::as_array)
+        .ok_or_else(|| Open2dError::invalid_input(format!("missing array field `{key}`")))?;
+    if array.len() != 2 {
+        return Err(Open2dError::invalid_input(format!("field `{key}` must have 2 elements")));
+    }
+    let mut out = [0.0_f32; 2];
+    for (index, entry) in array.iter().enumerate() {
+        out[index] = entry
+            .as_f64()
+            .map(|number| number as f32)
+            .ok_or_else(|| Open2dError::invalid_input(format!("field `{key}` element {index} must be numeric")))?;
+    }
+    Ok(out)
+}
+
+fn opt_f32_array4(value: &Value, key: &str) -> Result<Option<[f32; 4]>, Open2dError> {
+    match value.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(entry) => {
+            let array = entry
+                .as_array()
+                .ok_or_else(|| Open2dError::invalid_input(format!("field `{key}` must be an array")))?;
+            if array.len() != 4 {
+                return Err(Open2dError::invalid_input(format!("field `{key}` must have 4 elements")));
+            }
+            let mut out = [0.0_f32; 4];
+            for (index, item) in array.iter().enumerate() {
+                out[index] = item
+                    .as_f64()
+                    .map(|number| number as f32)
+                    .ok_or_else(|| Open2dError::invalid_input(format!("field `{key}` element {index} must be numeric")))?;
+            }
+            Ok(Some(out))
+        }
+    }
+}
+
+fn opt_u32_pair(value: &Value, key: &str) -> Result<Option<[u32; 2]>, Open2dError> {
+    match value.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(entry) => {
+            let array = entry
+                .as_array()
+                .ok_or_else(|| Open2dError::invalid_input(format!("field `{key}` must be an array")))?;
+            if array.len() != 2 {
+                return Err(Open2dError::invalid_input(format!("field `{key}` must have 2 elements")));
+            }
+            let start = array[0]
+                .as_u64()
+                .ok_or_else(|| Open2dError::invalid_input(format!("field `{key}` start must be an integer")))?;
+            let end = array[1]
+                .as_u64()
+                .ok_or_else(|| Open2dError::invalid_input(format!("field `{key}` end must be an integer")))?;
+            Ok(Some([
+                u32::try_from(start).map_err(|_| Open2dError::invalid_input(format!("field `{key}` start is outside the u32 range")))?,
+                u32::try_from(end).map_err(|_| Open2dError::invalid_input(format!("field `{key}` end is outside the u32 range")))?,
+            ]))
+        }
+    }
 }
 
 fn req_u8_array4(value: &Value, key: &str) -> Result<[u8; 4], Open2dError> {
@@ -665,11 +732,32 @@ pub fn execute(request_json: &str) -> Result<String, Open2dError> {
                 "outfits": state.outfits,
                 "parameters": state.parameters,
                 "destroyed": state.destroyed,
+                "disabled": state.disabled,
             })
         }
         "runtime.eventLog" => {
             let state = state_field(&request)?;
             json!({ "log": state.log })
+        }
+        "runtime.disable" => {
+            let mut state = state_field(&request)?;
+            state.disable()?;
+            json!({ "state": state })
+        }
+        "runtime.enable" => {
+            let mut state = state_field(&request)?;
+            state.enable()?;
+            json!({ "state": state })
+        }
+        "runtime.checkpoint" => {
+            let state = state_field(&request)?;
+            json!({ "checkpoint": state.checkpoint() })
+        }
+        "runtime.restore" => {
+            let mut state = state_field(&request)?;
+            let checkpoint = parse_field::<RuntimeCheckpoint>(&request, "checkpoint")?;
+            state.restore(checkpoint)?;
+            json!({ "state": state })
         }
         "session.create" => {
             let project = project_field(&request)?;
@@ -1016,6 +1104,49 @@ pub fn execute(request_json: &str) -> Result<String, Open2dError> {
                 }
                 other => return Err(Open2dError::invalid_input(format!("unknown observe kind `{other}`"))),
             }
+        }
+        "correspondence.probe" => {
+            let mode = req_str(&request, "mode")?;
+            let point = req_f32_pair(&request, "point")?;
+            let frame = req_u32(&request, "frame")?;
+            let element_box = req_f32_array4(&request, "elementBox")?;
+            let clip_box = opt_f32_array4(&request, "clipBox")?;
+            let pending_range = opt_u32_pair(&request, "pendingRange")?;
+            let mesh = parse_optional_field::<ResolvedUvMesh>(&request, "mesh")?;
+            let mut probe = match mode {
+                "stage-fixed" => CorrespondenceProbe {
+                    mode: crate::correspondence::BindingMode::StageFixed,
+                    element_box,
+                    clip_box,
+                    mapping: None,
+                    pending_range,
+                },
+                "clip-following" => match mesh {
+                    Some(mesh) => CorrespondenceProbe::clip_following(&mesh, element_box, clip_box),
+                    None => CorrespondenceProbe::missing_mapping(element_box),
+                },
+                other => {
+                    return Err(Open2dError::invalid_input(format!("unknown correspondence mode `{other}`")));
+                }
+            };
+            if let Some(range) = pending_range {
+                probe = probe.with_pending_range(range);
+            }
+            let result = probe.probe(point, frame);
+            json!({ "result": result })
+        }
+        "drawOrder.analyze" => {
+            let nodes = parse_field::<Vec<DrawNode>>(&request, "nodes")?;
+            let constraints = parse_field::<Vec<DrawOrderConstraint>>(&request, "constraints")?;
+            let duration = req_u32(&request, "duration")?;
+            let analysis = analyze_draw_order(&nodes, &constraints, duration);
+            json!({ "analysis": analysis })
+        }
+        "pathMotion.evaluate" => {
+            let points = parse_field::<Vec<[f32; 2]>>(&request, "points")?;
+            let t = req_f64(&request, "t")?;
+            let position = PathMotion::new(points).evaluate(t as f32);
+            json!({ "position": position })
         }
         other => return Err(Open2dError::invalid_input(format!("unknown command `{other}`"))),
     };

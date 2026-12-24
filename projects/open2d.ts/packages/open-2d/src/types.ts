@@ -688,6 +688,7 @@ export interface RuntimeStateData {
     outfits?: Record<string, Partial<Record<WardrobeSlot, string | null>>>;
     parameters?: Record<string, Record<string, number>>;
     destroyed?: boolean;
+    disabled?: boolean;
 }
 
 export interface ClickResult {
@@ -706,6 +707,7 @@ export interface RuntimeInfo {
     outfits?: Record<string, Partial<Record<WardrobeSlot, string | null>>>;
     parameters?: Record<string, Record<string, number>>;
     destroyed?: boolean;
+    disabled?: boolean;
 }
 
 export interface OutfitView {
@@ -909,4 +911,91 @@ export interface ResidentSessionInfo {
     pending: boolean;
     count: number;
     nextHandle: number;
+}
+
+// ---------------------------------------------------------------------------
+// A2: extracted-contribution correspondence probes.
+// ---------------------------------------------------------------------------
+
+/** Source space a bound contribution lives in after its rebind. */
+export type BindingMode = 'stage-fixed' | 'clip-following';
+
+/** Why one inverse probe did not (or did) locate a source point. */
+export type CorrespondenceStatus = 'hit' | 'miss' | 'missing-mapping' | 'pending' | 'degenerate';
+
+/** One inverse probe result: source coordinate, final triangle and weights. */
+export interface ProbeResult {
+    status: CorrespondenceStatus;
+    source?: [number, number] | null;
+    triangle?: number | null;
+    weights?: [number, number, number] | null;
+}
+
+/** Inputs for one correspondence inverse probe over the command surface. */
+export interface CorrespondenceProbeInput {
+    mode: BindingMode;
+    /** Stage point probed, in stage pixels. */
+    point: [number, number];
+    /** Root frame the pending-range check is evaluated at. */
+    frame: number;
+    /** Element-local box `[x, y, width, height]` the UVs sample. */
+    elementBox: [number, number, number, number];
+    /** Authored window `[x, y, width, height]` in the source frame. */
+    clipBox?: [number, number, number, number] | null;
+    /** Half-open `[start, end)` frame range the old sleeve still occupies. */
+    pendingRange?: [number, number] | null;
+    /** Resolved final mesh for a clip-following probe; omit for missing mapping. */
+    mesh?: ResolvedUvMesh | null;
+}
+
+// ---------------------------------------------------------------------------
+// A3: interval-aware draw-order analysis and boneless path motion.
+// ---------------------------------------------------------------------------
+
+/** One node handed to the draw-order resolver. */
+export interface DrawOrderNode {
+    key: string;
+    baseOrder: number;
+    seq: number;
+}
+
+/** One declared draw-order edge active over a half-open frame interval. */
+export interface OrderEdge {
+    id: string;
+    before: string;
+    after: string;
+    start: number;
+    end: number;
+}
+
+/** Interval-aware analysis of a component's draw-order constraints. */
+export interface OrderAnalysis {
+    edges: OrderEdge[];
+    cyclicRanges: [number, number][];
+    resolvedRanges: [number, number][];
+}
+
+/** Inputs for one draw-order sweep over the command surface. */
+export interface DrawOrderAnalysisInput {
+    nodes: DrawOrderNode[];
+    constraints: DrawOrderConstraint[];
+    duration: number;
+}
+
+/** Evaluated registration point: either a position or a zero-length path. */
+export type PathPosition = { at: { position: [number, number] } } | 'degenerate';
+
+/** Inputs for one path-driven registration point evaluation. */
+export interface PathMotionInput {
+    points: [number, number][];
+}
+
+/** Serializable playback snapshot for one runtime instance. */
+export interface RuntimeCheckpoint {
+    cursor: number;
+    emitted: [string, number][];
+    log: EmittedEvent[];
+    outfits?: Record<string, Partial<Record<WardrobeSlot, string | null>>>;
+    parameters?: Record<string, Record<string, number>>;
+    disabled?: boolean;
 }

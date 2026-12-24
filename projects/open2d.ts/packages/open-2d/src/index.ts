@@ -7,6 +7,8 @@ import type {
     BitmapAsset,
     ClickResult,
     ComponentDef,
+    CorrespondenceProbeInput,
+    DrawOrderAnalysisInput,
     Element,
     EmittedEvent,
     EvalOverrides,
@@ -22,7 +24,10 @@ import type {
     Mask,
     MeshDef,
     ObservationTicket,
+    OrderAnalysis,
     OutfitView,
+    PathMotionInput,
+    PathPosition,
     PlanReport,
     AudioTrack,
     PatchExplain,
@@ -31,12 +36,14 @@ import type {
     ProjectCreateOptions,
     ProjectData,
     ProjectSummary,
+    ProbeResult,
     PublishLoss,
     PublishOptions,
     PublishReport,
     ReadScope,
     ResidentSessionInfo,
     Rgba,
+    RuntimeCheckpoint,
     RuntimeInfo,
     RuntimePackageData,
     RuntimeStateData,
@@ -81,6 +88,21 @@ function decodeBase64(text: string): Uint8Array {
 /** Library version of the loaded native binding. */
 export function version(): string {
     return call<{ version: string }>({ cmd: 'version' }).version;
+}
+
+/** A2: runs one stage-fixed / clip-following inverse probe. */
+export function probeCorrespondence(input: CorrespondenceProbeInput): ProbeResult {
+    return call<{ result: ProbeResult }>({ cmd: 'correspondence.probe', ...input }).result;
+}
+
+/** A3: sweeps the timeline and reports declared edges plus cyclic/resolved ranges. */
+export function analyzeDrawOrder(input: DrawOrderAnalysisInput): OrderAnalysis {
+    return call<{ analysis: OrderAnalysis }>({ cmd: 'drawOrder.analyze', ...input }).analysis;
+}
+
+/** A3: evaluates one boneless path-driven registration point at normalized `t`. */
+export function evaluatePathMotion(input: PathMotionInput, t: number): PathPosition {
+    return call<{ position: PathPosition }>({ cmd: 'pathMotion.evaluate', points: input.points, t }).position;
 }
 
 /** An editable Open2D project. Every accepted edit bumps the revision. */
@@ -344,6 +366,11 @@ export class Runtime {
         return this.currentState.destroyed === true;
     }
 
+    /** Whether this instance is disabled and held on its authored base pose. */
+    get disabled(): boolean {
+        return this.currentState.disabled === true;
+    }
+
     /** Evaluates one root frame purely with this instance's runtime outfit and parameter state. */
     evaluate(frame: number): FrameTable {
         return call<{ table: FrameTable }>({
@@ -398,6 +425,36 @@ export class Runtime {
     /** Destroys this runtime instance. Other instances and the shared package stay usable. */
     destroy(): this {
         const result = call<{ state: RuntimeStateData }>({ cmd: 'runtime.destroy', state: this.currentState });
+        this.currentState = result.state;
+        return this;
+    }
+
+    /** Disables the instance: playback and overrides are rejected; evaluation falls back to base pose. */
+    disable(): this {
+        const result = call<{ state: RuntimeStateData }>({ cmd: 'runtime.disable', state: this.currentState });
+        this.currentState = result.state;
+        return this;
+    }
+
+    /** Re-enables the instance after a disable, keeping the cursor and event log. */
+    enable(): this {
+        const result = call<{ state: RuntimeStateData }>({ cmd: 'runtime.enable', state: this.currentState });
+        this.currentState = result.state;
+        return this;
+    }
+
+    /** Takes a serializable snapshot of cursor, log, overrides and disabled flag. */
+    checkpoint(): RuntimeCheckpoint {
+        return call<{ checkpoint: RuntimeCheckpoint }>({ cmd: 'runtime.checkpoint', state: this.currentState }).checkpoint;
+    }
+
+    /** Restores a snapshot taken earlier on the same package; no past event is replayed. */
+    restore(checkpoint: RuntimeCheckpoint): this {
+        const result = call<{ state: RuntimeStateData }>({
+            cmd: 'runtime.restore',
+            state: this.currentState,
+            checkpoint,
+        });
         this.currentState = result.state;
         return this;
     }

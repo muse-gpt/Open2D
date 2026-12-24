@@ -43,7 +43,8 @@ pub struct DrawOrderConstraint {
 }
 
 /// One node handed to the draw-order resolver.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct DrawNode {
     /// Stable draw key referenced by constraints.
     pub key: String,
@@ -176,7 +177,8 @@ pub struct OrderEdge {
 }
 
 /// Interval-aware analysis of a component's draw-order constraints.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct OrderAnalysis {
     /// Declared edges, each with its active half-open interval. No derived or
     /// transitive edges are added.
