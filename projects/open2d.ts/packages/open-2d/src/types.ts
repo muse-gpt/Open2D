@@ -781,3 +781,72 @@ export interface SessionInfo {
     canUndo?: boolean;
     canRedo?: boolean;
 }
+
+/**
+ * Authoritative read ticket issued against one resident session generation.
+ * Committed and draft reads carry independent tickets; a stale handle, old
+ * generation, mismatched scope or revision is rejected with no side effect.
+ */
+export interface ObservationTicket {
+    handle: number;
+    generation: number;
+    scope: ReadScope;
+    revision: number;
+    frame: number;
+    playhead: number;
+}
+
+/** Per-slot source of a frame-effective value. */
+export interface ExplainSlotSource {
+    kind: string;
+    frame?: number | null;
+    end?: number | null;
+    range?: [number, number] | null;
+}
+
+/** Explanation of one selected instance: source, time mapping, effective outfit and fixes. */
+export interface ExplainSource {
+    instance: string;
+    component: string;
+    rootFrame: number;
+    localFrame: number;
+    offset: number;
+    base: Record<string, string | null>;
+    frameEffective: Record<string, string | null>;
+    sources: Record<string, ExplainSlotSource>;
+    fixes: FixReport[];
+}
+
+/** One slot whose effective value changes over a half-open frame span. */
+export interface PlanSlotChange {
+    slot: WardrobeSlot;
+    before: string | null;
+    after: string | null;
+    frames: [number, number];
+}
+
+/**
+ * Structured impact report for a pending batch. References, recompute frames,
+ * actual value changes and visible changes are reported as separate readings;
+ * a reference count is never presented as a changed-image count.
+ */
+export interface PlanReport {
+    instance: string;
+    references: string[];
+    recomputeFrames: [number, number][];
+    changedValues: PlanSlotChange[];
+    visibleChanges: [number, number][];
+    blocked: WardrobePreviewIssue[];
+}
+
+/** Lightweight resident session identity returned by the resident store. */
+export interface ResidentSessionInfo {
+    handle: number;
+    generation: number;
+    revision: number;
+    playhead: number;
+    selection: string | null;
+    pending: boolean;
+    count: number;
+    nextHandle: number;
+}

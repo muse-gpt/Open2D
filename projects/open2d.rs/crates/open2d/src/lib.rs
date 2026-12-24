@@ -148,7 +148,8 @@ pub use publish::{
 pub use render::{render_frame, render_frame_with, render_png, render_png_with};
 pub use runtime::{ClickResult, EmittedEvent, RuntimeState};
 pub use session::{
-    FrameOutfitView, OutfitSlotSource, OutfitView, ReadScope, SelectionEntry, SelectionSlotEntry, Session,
+    ExplainSource, FrameOutfitView, ObservationTicket, OutfitSlotSource, OutfitView, PlanReport,
+    PlanSlotChange, ReadScope, SelectionEntry, SelectionSlotEntry, Session, SessionStore,
     WardrobePreview, WardrobePreviewChange, WardrobePreviewIssue, WardrobeTransaction,
 };
 pub use skeleton::{

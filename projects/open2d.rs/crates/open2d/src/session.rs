@@ -1,7 +1,7 @@
 //! Editor session state: playhead, selection, cancelable wardrobe transactions,
 //! and committed/draft read scopes for the current frame.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use serde::{Deserialize, Serialize};
 
@@ -108,6 +108,94 @@ impl ReadScope {
             ))),
         }
     }
+}
+
+/// Authoritative read ticket issued against one resident session generation.
+///
+/// Committed and draft reads carry independent tickets. A ticket binds the
+/// resident handle, the session generation it was issued on, the read scope,
+/// the project revision and the root frame. A stale handle, old generation,
+/// mismatched scope or a ticket issued for another session is rejected with
+/// no side effect; an old asynchronous result can never overwrite a newer
+/// resident state.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ObservationTicket {
+    /// Resident session handle.
+    pub handle: u64,
+    /// Session generation the ticket was issued on; committed state changes
+    /// bump the generation and invalidate outstanding tickets.
+    pub generation: u64,
+    /// Read scope this ticket authorizes.
+    pub scope: ReadScope,
+    /// Project revision captured when the ticket was issued.
+    pub revision: u32,
+    /// Root frame the ticket reads.
+    pub frame: u32,
+    /// Playhead captured when the ticket was issued.
+    pub playhead: f64,
+}
+
+/// Read-back explanation of one selected instance: source, time mapping,
+/// effective outfit and the bounded hand-fix contributions it still depends on.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExplainSource {
+    /// Instance path the explanation describes.
+    pub instance: String,
+    /// Component definition referenced by the instance.
+    pub component: String,
+    /// Root frame the view was parsed at.
+    pub root_frame: u32,
+    /// Local frame after parent/child fps and offset mapping.
+    pub local_frame: u32,
+    /// Accumulated time offset across the instance chain, in local frames.
+    pub offset: i32,
+    /// Base outfit: explicit assignments over defaults, keys ignored.
+    pub base: BTreeMap<WardrobeSlot, Option<String>>,
+    /// Outfit resolved at [`Self::local_frame`] (keys applied).
+    pub frame_effective: BTreeMap<WardrobeSlot, Option<String>>,
+    /// Per-slot source of the frame-effective value.
+    pub sources: BTreeMap<WardrobeSlot, OutfitSlotSource>,
+    /// Hand-fix reports evaluated on the committed project; each keeps its
+    /// original authored item dependency and bounded valid/invalid ranges.
+    pub fixes: Vec<FixReport>,
+}
+
+/// One slot whose effective value changes between the committed project and
+/// the pending draft, over the given half-open frame span.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlanSlotChange {
+    /// Wardrobe slot whose effective item changes.
+    pub slot: WardrobeSlot,
+    /// Effective item before the draft.
+    pub before: Option<String>,
+    /// Effective item after the draft.
+    pub after: Option<String>,
+    /// Half-open frame span where this replacement applies.
+    pub frames: [u32; 2],
+}
+
+/// Structured impact report for a pending batch, split into separately
+/// evaluable readings. Reference set, recompute set, actual value changes and
+/// final visible changes are reported independently; a reference count is
+/// never presented as a changed-image count.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlanReport {
+    /// Instance the pending batch dresses.
+    pub instance: String,
+    /// Instances, layers and elements the plan reads (reference set only).
+    pub references: Vec<String>,
+    /// Frames that must be recomputed before any visible change can be shown.
+    pub recompute_frames: Vec<[u32; 2]>,
+    /// Actual slot value changes (before/after), distinct from the reference set.
+    pub changed_values: Vec<PlanSlotChange>,
+    /// Frames whose final visible layer contribution differs from committed.
+    pub visible_changes: Vec<[u32; 2]>,
+    /// Conflicts or missing pieces that block the batch.
+    pub blocked: Vec<WardrobePreviewIssue>,
 }
 
 /// One selectable element's wardrobe summary entry.
@@ -538,6 +626,13 @@ fn frame_outfit_view(
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Session {
+    /// Resident session handle issued by the [`SessionStore`].
+    #[serde(default)]
+    pub handle: u64,
+    /// Session generation; committed state changes bump it and invalidate
+    /// outstanding observation tickets.
+    #[serde(default)]
+    pub generation: u64,
     /// Project being edited.
     pub project: Project,
     /// Playhead position in root frames.
@@ -571,6 +666,8 @@ impl Session {
             _ => None,
         };
         Ok(Self {
+            handle: 0,
+            generation: 1,
             project,
             playhead,
             selection: normalized,
@@ -579,6 +676,24 @@ impl Session {
             redo: Vec::new(),
             next_token: 1,
         })
+    }
+
+    /// Bumps the session generation after a committed state change, invalidating
+    /// observation tickets issued on the previous generation.
+    fn bump_generation(&mut self) {
+        self.generation = self.generation.checked_add(1).unwrap_or(1);
+    }
+
+    /// Issues an independent observation ticket for the requested read scope.
+    pub fn issue_ticket(&self, scope: ReadScope, frame: u32) -> ObservationTicket {
+        ObservationTicket {
+            handle: self.handle,
+            generation: self.generation,
+            scope,
+            revision: self.project.revision,
+            frame,
+            playhead: self.playhead,
+        }
     }
 
     fn pending_role(&self) -> Result<(InstanceLocation, ComponentDef), Open2dError> {
@@ -651,6 +766,7 @@ impl Session {
     pub fn set_project(&mut self, project: Project) -> Result<(), Open2dError> {
         validate_stage(&project)?;
         self.project = project;
+        self.bump_generation();
         Ok(())
     }
 
@@ -996,6 +1112,7 @@ impl Session {
         self.redo.push(self.project.clone());
         self.project = previous;
         self.pending = None;
+        self.bump_generation();
         Ok(())
     }
 
@@ -1008,6 +1125,7 @@ impl Session {
         self.undo.push(self.project.clone());
         self.project = next;
         self.pending = None;
+        self.bump_generation();
         Ok(())
     }
 
@@ -1061,6 +1179,17 @@ impl Session {
                 self.project.revision, transaction.base_revision
             )));
         }
+
+        // An empty batch (explicit draft state equal to the previous explicit
+        // state) adds no history, no revision bump and no undo snapshot. A
+        // default-only previous is normalized to an empty state.
+        let previous_state = transaction.previous.clone().unwrap_or_default();
+        let unchanged = previous_state == transaction.draft;
+        if unchanged {
+            self.pending = None;
+            return instance_outfit(&self.project, &transaction.instance);
+        }
+
         let mut draft_project = self.project.clone();
         {
             let wardrobe = instance_wardrobe_mut(&mut draft_project, &transaction.instance)?;
@@ -1075,6 +1204,291 @@ impl Session {
         self.redo.clear();
         self.project = draft_project;
         self.pending = None;
+        self.bump_generation();
         instance_outfit(&self.project, &transaction.instance)
+    }
+
+    /// Explains the source, time mapping and effective outfit of one selected
+    /// instance, with the bounded hand-fix contributions it still depends on.
+    pub fn explain(&self, instance: &str, frame: u32) -> Result<ExplainSource, Open2dError> {
+        let resolved = resolve_selection(&self.project, instance)?;
+        let view = frame_outfit_view(&self.project, &resolved, frame)?;
+        let location = resolve_instance(&self.project, &resolved.path)?;
+        let role = self
+            .project
+            .component(&location.component)
+            .ok_or_else(|| Open2dError::not_found(format!("component `{}` does not exist", location.component)))?;
+        let (_, state) = instance_state(&self.project, &resolved.path)?;
+        let fixes = role
+            .hand_fixes
+            .iter()
+            .map(|fix| hand_fix_report(role, state.as_ref(), &resolved.path, fix))
+            .collect();
+        Ok(ExplainSource {
+            instance: resolved.path.clone(),
+            component: location.component.clone(),
+            root_frame: view.root_frame,
+            local_frame: view.local_frame,
+            offset: view.offset,
+            base: view.base,
+            frame_effective: view.frame_effective,
+            sources: view.sources,
+            fixes,
+        })
+    }
+
+    /// Plans the pending batch: references, recompute frames, actual value
+    /// changes and final visible changes are reported as separate readings.
+    pub fn plan(&self, instance: &str) -> Result<PlanReport, Open2dError> {
+        let txn = self
+            .pending
+            .as_ref()
+            .ok_or_else(|| Open2dError::invalid_input("no pending transaction to plan"))?;
+        if instance != txn.instance {
+            return Err(Open2dError::invalid_input(format!(
+                "plan target `{instance}` does not match pending instance `{}`",
+                txn.instance
+            )));
+        }
+        let location = resolve_instance(&self.project, &txn.instance)?;
+        let role = self
+            .project
+            .component(&location.component)
+            .ok_or_else(|| Open2dError::not_found(format!("component `{}` does not exist", location.component)))?;
+        let previous = txn.previous.as_ref();
+        let draft = &txn.draft;
+        let frames = role.duration_frames;
+
+        let mut changes: Vec<PlanSlotChange> = Vec::new();
+        let mut affected: Vec<u32> = Vec::new();
+        for slot_def in &role.wardrobe_slots {
+            let slot = slot_def.slot;
+            let mut run: Option<(u32, Option<String>, Option<String>)> = None;
+            for frame in 0..frames {
+                let before = resolve_outfit_at(role, previous, frame).slots.get(&slot).cloned().flatten();
+                let after = resolve_outfit_at(role, Some(draft), frame).slots.get(&slot).cloned().flatten();
+                if before != after {
+                    affected.push(frame);
+                }
+                if let Some((start, expected_before, expected_after)) = run.clone() {
+                    if before == expected_before && after == expected_after {
+                        continue;
+                    }
+                    changes.push(PlanSlotChange { slot, before: expected_before, after: expected_after, frames: [start, frame] });
+                    run = None;
+                }
+                if before != after {
+                    run = Some((frame, before, after));
+                }
+            }
+            if let Some((start, before, after)) = run {
+                changes.push(PlanSlotChange { slot, before, after, frames: [start, frames] });
+            }
+        }
+        affected.sort_unstable();
+        affected.dedup();
+
+        let references = list_selection(&self.project).into_iter().map(|entry| entry.path).collect();
+
+        let draft_project = self.draft_project()?;
+        let mut visible: Vec<u32> = Vec::new();
+        for frame in 0..frames {
+            let committed = evaluate(&self.project, frame)?;
+            let draft_table = evaluate(&draft_project, frame)?;
+            if layer_signature(&committed) != layer_signature(&draft_table) {
+                visible.push(frame);
+            }
+        }
+
+        let preview = self.preview_wardrobe()?;
+        Ok(PlanReport {
+            instance: txn.instance.clone(),
+            references,
+            recompute_frames: merge_frame_ranges(&affected),
+            changed_values: changes,
+            visible_changes: merge_frame_ranges(&visible),
+            blocked: preview.issues,
+        })
+    }
+}
+
+/// Stable comparison signature of one frame table's visible layers.
+fn layer_signature(table: &FrameTable) -> Vec<(String, Option<String>, String)> {
+    let mut signature: Vec<(String, Option<String>, String)> = table
+        .layers
+        .iter()
+        .map(|layer| (layer.path.clone(), layer.item.clone(), layer.element.clone()))
+        .collect();
+    signature.sort_unstable();
+    signature
+}
+
+/// Resident session registry: the single authoritative owner of editable
+/// sessions. Hosts acquire a handle and a generation; the SDK keeps no second
+/// writable history or cached image.
+#[derive(Debug, Default)]
+pub struct SessionStore {
+    sessions: HashMap<u64, Session>,
+    next_handle: u64,
+}
+
+impl SessionStore {
+    /// Opens a resident session and returns its handle.
+    pub fn open(&mut self, project: Project, playhead: f64, selection: Option<String>) -> Result<u64, Open2dError> {
+        let mut session = Session::create(project, playhead, selection)?;
+        self.next_handle = self.next_handle.checked_add(1).unwrap_or(1);
+        session.handle = self.next_handle;
+        let handle = session.handle;
+        self.sessions.insert(handle, session);
+        Ok(handle)
+    }
+
+    fn check(&self, handle: u64, generation: u64) -> Result<&Session, Open2dError> {
+        let session = self
+            .sessions
+            .get(&handle)
+            .ok_or_else(|| Open2dError::not_found(format!("session handle {handle} does not exist")))?;
+        if generation != session.generation {
+            return Err(Open2dError::stale(format!(
+                "session generation {generation} does not match resident generation {}",
+                session.generation
+            )));
+        }
+        Ok(session)
+    }
+
+    fn check_mut(&mut self, handle: u64, generation: u64) -> Result<&mut Session, Open2dError> {
+        let session = self
+            .sessions
+            .get_mut(&handle)
+            .ok_or_else(|| Open2dError::not_found(format!("session handle {handle} does not exist")))?;
+        if generation != session.generation {
+            return Err(Open2dError::stale(format!(
+                "session generation {generation} does not match resident generation {}",
+                session.generation
+            )));
+        }
+        Ok(session)
+    }
+
+    /// Validates a ticket against the resident session, rejecting stale
+    /// revisions, scope, playhead or frame with no side effect.
+    fn check_ticket(&self, session: &Session, ticket: &ObservationTicket) -> Result<(), Open2dError> {
+        if ticket.revision != session.project.revision {
+            return Err(Open2dError::stale(format!(
+                "ticket revision {} does not match session revision {}",
+                ticket.revision, session.project.revision
+            )));
+        }
+        if (ticket.playhead - session.playhead).abs() > f64::EPSILON {
+            return Err(Open2dError::stale(format!(
+                "ticket playhead {} does not match session playhead {}",
+                ticket.playhead, session.playhead
+            )));
+        }
+        if ticket.handle != session.handle {
+            return Err(Open2dError::invalid_input("ticket was issued for another session"));
+        }
+        Ok(())
+    }
+
+    /// Closes a resident session; an unknown handle or stale generation rejects
+    /// the request without touching the registry.
+    pub fn close(&mut self, handle: u64, generation: u64) -> Result<(), Open2dError> {
+        self.check(handle, generation)?;
+        self.sessions.remove(&handle);
+        if self.sessions.is_empty() {
+            // With every session closed, the handle counter returns to baseline
+            // so a fresh open reuses the baseline handle; no handle leaks.
+            self.next_handle = 0;
+        }
+        Ok(())
+    }
+
+    /// Number of open resident sessions.
+    pub fn len(&self) -> usize {
+        self.sessions.len()
+    }
+
+    /// Whether the registry has no open sessions.
+    pub fn is_empty(&self) -> bool {
+        self.sessions.is_empty()
+    }
+
+    /// Next handle that would be issued; after closing every session this
+    /// returns to the baseline the registry started from.
+    pub fn next_handle(&self) -> u64 {
+        self.next_handle
+    }
+
+    /// Read-only access to a resident session by handle and generation.
+    pub fn get(&self, handle: u64, generation: u64) -> Result<&Session, Open2dError> {
+        self.check(handle, generation)
+    }
+
+    /// Mutable access to a resident session by handle and generation.
+    pub fn get_mut(&mut self, handle: u64, generation: u64) -> Result<&mut Session, Open2dError> {
+        self.check_mut(handle, generation)
+    }
+
+    /// Evaluates the frame table authorized by an observation ticket.
+    pub fn observe_table(&self, ticket: &ObservationTicket) -> Result<FrameTable, Open2dError> {
+        let session = self.check(ticket.handle, ticket.generation)?;
+        self.check_ticket(session, ticket)?;
+        session.frame_table_scope(ticket.scope, ticket.frame)
+    }
+
+    /// Hit tests one stage point authorized by an observation ticket.
+    pub fn observe_hit(
+        &self,
+        ticket: &ObservationTicket,
+        x: f32,
+        y: f32,
+    ) -> Result<Option<crate::eval::HitResult>, Open2dError> {
+        let session = self.check(ticket.handle, ticket.generation)?;
+        self.check_ticket(session, ticket)?;
+        session.hit_test_scope(ticket.scope, ticket.frame, x, y)
+    }
+
+    /// Reports one hand fix authorized by an observation ticket.
+    pub fn observe_fix(
+        &self,
+        ticket: &ObservationTicket,
+        instance: &str,
+        fix_id: &str,
+    ) -> Result<FixReport, Open2dError> {
+        let session = self.check(ticket.handle, ticket.generation)?;
+        self.check_ticket(session, ticket)?;
+        session.hand_fix_report_scope(instance, fix_id, ticket.scope)
+    }
+
+    /// Issues an observation ticket against the resident session.
+    pub fn issue_ticket(
+        &self,
+        handle: u64,
+        generation: u64,
+        scope: ReadScope,
+        frame: u32,
+    ) -> Result<ObservationTicket, Open2dError> {
+        let session = self.check(handle, generation)?;
+        Ok(session.issue_ticket(scope, frame))
+    }
+
+    /// Explains one selected instance on the resident session.
+    pub fn explain(
+        &self,
+        handle: u64,
+        generation: u64,
+        instance: &str,
+        frame: u32,
+    ) -> Result<ExplainSource, Open2dError> {
+        let session = self.check(handle, generation)?;
+        session.explain(instance, frame)
+    }
+
+    /// Plans the pending batch on the resident session.
+    pub fn plan(&self, handle: u64, generation: u64, instance: &str) -> Result<PlanReport, Open2dError> {
+        let session = self.check(handle, generation)?;
+        session.plan(instance)
     }
 }
