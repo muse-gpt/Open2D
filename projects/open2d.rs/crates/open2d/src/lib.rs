@@ -117,6 +117,7 @@ pub mod fixes;
 pub mod model;
 pub mod parametric;
 pub mod patch;
+pub mod pathmotion;
 pub mod publish;
 pub mod render;
 pub mod runtime;
@@ -127,7 +128,11 @@ pub mod wardrobe;
 pub use command::execute;
 pub use correspondence::{BindingMode, CorrespondenceProbe, CorrespondenceStatus, ProbeResult};
 pub use deform::{validate_layer_deformers, validate_mesh};
-pub use draworder::{DrawNode, DrawOrderConstraint, DrawSlotDef, resolve_draw_order};
+pub use draworder::{
+    analyze_draw_order, DrawNode, DrawOrderConstraint, OrderAnalysis, OrderEdge, resolve_draw_order,
+    DrawSlotDef,
+};
+pub use pathmotion::{PathMotion, PathPosition};
 pub use eval::{
     DrawLayer, EvalOverrides, FrameDiagnostic, FrameEvent, FrameTable, HitResult, ResolvedAttachPoint, ResolvedFix,
     ResolvedLocalBone, ResolvedNode, ResolvedPose, ResolvedUvMesh, evaluate, evaluate_with, hit_test, hit_test_with,
