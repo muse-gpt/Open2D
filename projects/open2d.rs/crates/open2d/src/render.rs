@@ -1,4 +1,21 @@
 //! CPU frame rendering through the neutral raster and canvas primitives.
+//!
+//! The renderer separates three source spaces explicitly:
+//!
+//! * [`ClipSpace::LayerClip`] — the old layer-local clip window. The authored
+//!   mask lives in layer-local coordinates and is placed by the layer effective
+//!   affine (entry placement followed by the first resolved parametric node).
+//!   This preserves the behaviour of existing projects untouched.
+//! * [`ClipSpace::StageFixed`] — a window authored directly in stage
+//!   coordinates; it receives no layer affine. Kept as a distinct placement so a
+//!   fixed clip cannot be confused with a layer- or mesh-following one.
+//! * [`ClipSpace::ClipFollowing`] — the mask follows the piece. The authored
+//!   polygon lives in the mesh source frame and is placed through the same final
+//!   vertices and triangle mapping used by the texture, strokes, anchors and
+//!   inverse hit lookup.
+//!
+//! A resolved mesh is the only clip-following signal carried by the frame
+//! table; a plain layer keeps the old layer-clip path.
 
 use geometry::{Affine2, Rgba};
 use media_canvas::LayerStack;
@@ -9,10 +26,16 @@ use crate::Open2dError;
 use crate::eval::{DrawLayer, EvalOverrides, ResolvedDraw, ResolvedFix, ResolvedUvMesh, collect_frame};
 use crate::model::{BitmapAsset, Element, Mask, Stage, Stroke, VectorShape};
 
+/// Half-open interior test epsilon shared by mesh location and mask tests.
+const EPSILON: f32 = 1e-6;
+
 fn matrix_affine(matrix: [f32; 6]) -> Affine2 {
     Affine2 { a: matrix[0], b: matrix[1], c: matrix[2], d: matrix[3], tx: matrix[4], ty: matrix[5] }
 }
 
+/// Old layer clip placement: entry placement followed by the first resolved
+/// parametric node's local matrix. The non-mesh branch applies only the first
+/// node's applicable range; later nodes stay on their own resolved positions.
 fn effective_affine(info: &DrawLayer) -> Affine2 {
     let base = matrix_affine(info.matrix);
     match info.nodes.first() {
@@ -75,6 +98,174 @@ fn draw_stroke(frame: &mut Frame, points: &[[f32; 2]], stroke: &Stroke) {
 #[inline]
 fn cross2(a: [f32; 2], b: [f32; 2]) -> f32 {
     a[0] * b[1] - a[1] * b[0]
+}
+
+/// Which source space an authored clip window lives in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClipSpace {
+    /// Old layer-local clip, placed by the layer effective affine.
+    LayerClip,
+    /// Stage-coordinate fixed window; no layer affine applies.
+    StageFixed,
+    /// Clip-following: mapped through the final mesh vertices and triangles.
+    ClipFollowing,
+}
+
+/// Resolves the clip space for one resolved draw from existing signals only.
+/// A resolved mesh means the window follows the piece; a plain layer keeps the
+/// old layer-clip behaviour so existing projects are not globally rewritten.
+fn clip_space(info: &DrawLayer) -> ClipSpace {
+    if info.uv_mesh.is_some() || info.mesh.is_some() {
+        ClipSpace::ClipFollowing
+    }
+    else {
+        ClipSpace::LayerClip
+    }
+}
+
+/// Shared final vertex and triangle mapping for a clip-following piece.
+///
+/// The same mapping feeds the matte, the fix stroke, anchors and inverse hit
+/// lookup. A mesh is located per frame: the solver never keeps a vertex-index
+/// binding to a previous topology, so a topology change does not implicitly
+/// rebind old indices.
+#[derive(Debug, Clone)]
+pub struct MeshMapping {
+    /// Final stage-space vertices.
+    vertices: Vec<[f32; 2]>,
+    /// Normalized source coordinates matching [`Self::vertices`].
+    uvs: Vec<[f32; 2]>,
+    /// Triangles of vertex indices.
+    triangles: Vec<[u32; 3]>,
+    /// Element-local source box `[x, y, width, height]` the UVs sample.
+    source_box: [f32; 4],
+}
+
+impl MeshMapping {
+    /// Builds the shared mapping from a resolved UV mesh and its element-local
+    /// source box.
+    pub fn from_uv_mesh(mesh: &ResolvedUvMesh, source_box: [f32; 4]) -> Self {
+        Self {
+            vertices: mesh.vertices.clone(),
+            uvs: mesh.uvs.clone(),
+            triangles: mesh.triangles.clone(),
+            source_box,
+        }
+    }
+
+    /// Locates a stage point in the mesh. Returns the triangle index and the
+    /// barycentric weights when the point lies in a non-degenerate triangle.
+    /// Degenerate triangles are skipped; a seam splits the same vertex into the
+    /// two triangles on either side.
+    pub fn locate(&self, point: [f32; 2]) -> Option<(usize, [f32; 3])> {
+        for (tri_index, triangle) in self.triangles.iter().enumerate() {
+            let (Some(&v0), Some(&v1), Some(&v2)) = (
+                self.vertices.get(triangle[0] as usize),
+                self.vertices.get(triangle[1] as usize),
+                self.vertices.get(triangle[2] as usize),
+            )
+            else {
+                continue;
+            };
+            let area = cross2([v1[0] - v0[0], v1[1] - v0[1]], [v2[0] - v0[0], v2[1] - v0[1]]);
+            if area.abs() <= EPSILON {
+                continue;
+            }
+            let w0 = cross2([v1[0] - point[0], v1[1] - point[1]], [v2[0] - point[0], v2[1] - point[1]]) / area;
+            let w1 = cross2([v2[0] - point[0], v2[1] - point[1]], [v0[0] - point[0], v0[1] - point[1]]) / area;
+            let w2 = 1.0 - w0 - w1;
+            if w0 >= -EPSILON && w1 >= -EPSILON && w2 >= -EPSILON {
+                return Some((tri_index, [w0, w1, w2]));
+            }
+        }
+        None
+    }
+
+    /// Recovers the element-local source point for a located triangle and weights.
+    pub fn source_point(&self, tri_index: usize, weights: [f32; 3]) -> [f32; 2] {
+        let triangle = self.triangles[tri_index];
+        let uv = [
+            weights[0] * self.uvs[triangle[0] as usize][0]
+                + weights[1] * self.uvs[triangle[1] as usize][0]
+                + weights[2] * self.uvs[triangle[2] as usize][0],
+            weights[0] * self.uvs[triangle[0] as usize][1]
+                + weights[1] * self.uvs[triangle[1] as usize][1]
+                + weights[2] * self.uvs[triangle[2] as usize][1],
+        ];
+        let [bx, by, bw, bh] = self.source_box;
+        [bx + uv[0] * bw, by + uv[1] * bh]
+    }
+
+    /// Stage-space bounding box of the final vertices.
+    fn bounds(&self) -> [f32; 4] {
+        let mut min = [f32::INFINITY, f32::INFINITY];
+        let mut max = [f32::NEG_INFINITY, f32::NEG_INFINITY];
+        for vertex in &self.vertices {
+            min[0] = min[0].min(vertex[0]);
+            min[1] = min[1].min(vertex[1]);
+            max[0] = max[0].max(vertex[0]);
+            max[1] = max[1].max(vertex[1]);
+        }
+        [min[0], min[1], max[0], max[1]]
+    }
+}
+
+/// Inverts one stage point through a resolved UV mesh into its element-local
+/// source point. This is the shared inverse used by the clip-following matte
+/// and by anchor / hit inverse lookups.
+#[must_use]
+pub fn inverse_uv_point(mesh: &ResolvedUvMesh, source_box: [f32; 4], point: [f32; 2]) -> Option<[f32; 2]> {
+    let mapping = MeshMapping::from_uv_mesh(mesh, source_box);
+    mapping.locate(point).map(|(tri, weights)| mapping.source_point(tri, weights))
+}
+
+/// Half-open point-in-mask test in the authored source frame.
+fn mask_contains(mask: &Mask, point: [f32; 2]) -> bool {
+    match mask {
+        Mask::Rect { x, y, width, height } => {
+            point[0] >= *x && point[0] < x + width && point[1] >= *y && point[1] < y + height
+        }
+        Mask::Ellipse { cx, cy, radius_x, radius_y } => {
+            let dx = (point[0] - cx) / radius_x;
+            let dy = (point[1] - cy) / radius_y;
+            dx * dx + dy * dy <= 1.0 + EPSILON
+        }
+        Mask::Polygon { points } => point_in_polygon(point, points),
+    }
+}
+
+fn point_in_polygon(point: [f32; 2], polygon: &[[f32; 2]]) -> bool {
+    if polygon.len() < 3 {
+        return false;
+    }
+    let mut inside = false;
+    for i in 0..polygon.len() {
+        let a = polygon[i];
+        let b = polygon[(i + 1) % polygon.len()];
+        if (a[1] > point[1]) != (b[1] > point[1]) {
+            let crossing = a[0] + (point[1] - a[1]) * (b[0] - a[0]) / (b[1] - a[1]);
+            if crossing > point[0] {
+                inside = !inside;
+            }
+        }
+    }
+    inside
+}
+
+/// Element-local source box for the mesh mapping.
+fn source_box(element: &Element) -> [f32; 4] {
+    match element {
+        Element::Bitmap { x, y, width, height, .. } => [*x, *y, *width, *height],
+        Element::Vector { shape, .. } => {
+            let points = shape_points(shape);
+            let min_x = points.iter().map(|p| p[0]).fold(f32::INFINITY, f32::min);
+            let min_y = points.iter().map(|p| p[1]).fold(f32::INFINITY, f32::min);
+            let max_x = points.iter().map(|p| p[0]).fold(f32::NEG_INFINITY, f32::max);
+            let max_y = points.iter().map(|p| p[1]).fold(f32::NEG_INFINITY, f32::max);
+            [min_x, min_y, max_x - min_x, max_y - min_y]
+        }
+        Element::Instance { .. } => [0.0, 0.0, 1.0, 1.0],
+    }
 }
 
 /// Bilinear source sample that premultiplies alpha before interpolation and
@@ -163,7 +354,7 @@ fn rasterize_uv_mesh(frame: &mut Frame, asset: &BitmapAsset, mesh: &ResolvedUvMe
                 let w0 = cross2([p1[0] - sample[0], p1[1] - sample[1]], [p2[0] - sample[0], p2[1] - sample[1]]) / area;
                 let w1 = cross2([p2[0] - sample[0], p2[1] - sample[1]], [p0[0] - sample[0], p0[1] - sample[1]]) / area;
                 let w2 = cross2([p0[0] - sample[0], p0[1] - sample[1]], [p1[0] - sample[0], p1[1] - sample[1]]) / area;
-                if w0 < -1e-6 || w1 < -1e-6 || w2 < -1e-6 {
+                if w0 < -EPSILON || w1 < -EPSILON || w2 < -EPSILON {
                     continue;
                 }
                 let index = py as u32 * frame.width + px as u32;
@@ -237,18 +428,71 @@ fn draw_content<S: Stage + ?Sized>(frame: &mut Frame, draw: &ResolvedDraw, stage
     }
 }
 
-fn draw_mask(frame: &mut Frame, mask: &Mask, affine: &Affine2) {
+/// Old layer clip: authored polygon placed by the layer effective affine.
+fn draw_layer_mask(frame: &mut Frame, mask: &Mask, affine: &Affine2) {
     let points = transform_points(&mask_points(mask), affine);
     frame.fill_polygon(&points, Rgba([255, 255, 255, 255]), false);
 }
 
+/// Stage-fixed window: authored polygon already lives in stage coordinates.
+fn draw_stage_mask(frame: &mut Frame, mask: &Mask) {
+    frame.fill_polygon(&mask_points(mask), Rgba([255, 255, 255, 255]), false);
+}
+
+/// Clip-following matte: each stage pixel in the final mesh is inverted through
+/// the shared vertex/triangle mapping and tested against the authored mask in
+/// the mesh source frame.
+fn draw_mesh_mask(frame: &mut Frame, mask: &Mask, mapping: &MeshMapping) {
+    let [min_x, min_y, max_x, max_y] = mapping.bounds();
+    let x_start = ((min_x - 0.5).floor() as i64).max(0);
+    let x_end = ((max_x - 0.5).ceil() as i64).min(i64::from(frame.width) - 1);
+    let y_start = ((min_y - 0.5).floor() as i64).max(0);
+    let y_end = ((max_y - 0.5).ceil() as i64).min(i64::from(frame.height) - 1);
+    if x_end < x_start || y_end < y_start {
+        return;
+    }
+    for py in y_start..=y_end {
+        for px in x_start..=x_end {
+            let sample = [px as f32 + 0.5, py as f32 + 0.5];
+            let Some((tri, weights)) = mapping.locate(sample) else {
+                continue;
+            };
+            let source = mapping.source_point(tri, weights);
+            if mask_contains(mask, source) {
+                frame.blend(px as u32, py as u32, Rgba([255, 255, 255, 255]));
+            }
+        }
+    }
+}
+
+/// Renders one resolved draw's matte into its layer slot according to its clip
+/// space. Mesh-following pieces reuse the same mapping as the texture.
+fn draw_mask(frame: &mut Frame, draw: &ResolvedDraw) {
+    let Some(mask) = &draw.info.mask else { return };
+    match clip_space(&draw.info) {
+        ClipSpace::LayerClip => draw_layer_mask(frame, mask, &effective_affine(&draw.info)),
+        ClipSpace::StageFixed => draw_stage_mask(frame, mask),
+        ClipSpace::ClipFollowing => {
+            if let Some(mesh) = &draw.info.uv_mesh {
+                let mapping = MeshMapping::from_uv_mesh(mesh, source_box(&draw.element));
+                draw_mesh_mask(frame, mask, &mapping);
+            } else {
+                // Vector parametric grid: the silhouette follows the grid; the
+                // authored mask keeps the old layer-clip placement for now.
+                draw_layer_mask(frame, mask, &effective_affine(&draw.info));
+            }
+        }
+    }
+}
+
+/// Fix strokes are placed by their own target-piece stage matrix only. The
+/// layer affine and the mesh mapping are not reapplied, so a stroke neither
+/// drifts with the piece nor transforms twice.
 fn draw_fix(frame: &mut Frame, fix: &ResolvedFix) {
     if fix.points.len() < 2 || fix.width <= 0.0 {
         return;
     }
-    let Some(matrix) = fix.matrix else {
-        return;
-    };
+    let Some(matrix) = fix.matrix else { return };
     let affine = matrix_affine(matrix);
     let points = transform_points(&fix.points, &affine);
     frame.stroke_polyline(&points, fix.width, Rgba(fix.color), 1.0, false);
@@ -284,12 +528,11 @@ pub fn render_frame_with<S: Stage + ?Sized>(
         if let Some(entry) = stack.layer_entry(index) {
             entry.opacity = draw.info.opacity.clamp(0.0, 1.0);
         }
-        if let Some(mask) = &draw.info.mask {
+        if draw.info.mask.is_some() {
             let mut matte = Frame::new(width, height);
-            draw_mask(&mut matte, mask, &effective_affine(&draw.info));
+            draw_mask(&mut matte, draw);
             matte_frames.push(Some(matte));
-        }
-        else {
+        } else {
             matte_frames.push(None);
         }
     }
