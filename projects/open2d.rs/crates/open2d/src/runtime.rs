@@ -59,6 +59,9 @@ pub struct RuntimeState {
     /// Whether this instance has been destroyed.
     #[serde(default)]
     pub destroyed: bool,
+    /// Whether this instance is disabled and held on its authored base pose.
+    #[serde(default)]
+    pub disabled: bool,
 }
 
 impl Default for RuntimeState {
@@ -70,8 +73,34 @@ impl Default for RuntimeState {
             outfits: BTreeMap::new(),
             parameters: BTreeMap::new(),
             destroyed: false,
+            disabled: false,
         }
     }
+}
+
+/// Serializable playback snapshot for one runtime instance: cursor, delivered
+/// event identities, log, runtime overrides and the disabled flag. Restoring
+/// a checkpoint never re-scans the authored prefix and never replays events.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RuntimeCheckpoint {
+    /// Global cursor in root frames when the checkpoint was taken.
+    pub cursor: f64,
+    /// Event identities `(event id, cycle)` already delivered.
+    #[serde(default)]
+    pub emitted: BTreeSet<(String, i64)>,
+    /// Ordered external event log at the checkpoint.
+    #[serde(default)]
+    pub log: Vec<EmittedEvent>,
+    /// Runtime outfit assignments at the checkpoint.
+    #[serde(default)]
+    pub outfits: BTreeMap<String, BTreeMap<WardrobeSlot, Option<String>>>,
+    /// Runtime parameter values at the checkpoint.
+    #[serde(default)]
+    pub parameters: BTreeMap<String, BTreeMap<String, f32>>,
+    /// Disabled flag at the checkpoint.
+    #[serde(default)]
+    pub disabled: bool,
 }
 
 /// Outcome of a runtime click.
@@ -121,6 +150,62 @@ impl RuntimeState {
         }
     }
 
+    fn ensure_enabled(&self) -> Result<(), Open2dError> {
+        self.ensure_alive()?;
+        if self.disabled {
+            return Err(Open2dError::disabled("runtime instance is disabled and held on its base pose"));
+        }
+        Ok(())
+    }
+
+    /// Whether this instance is disabled on its base pose.
+    pub fn is_disabled(&self) -> bool {
+        self.disabled
+    }
+
+    /// Disables the instance: playback and overrides are rejected; evaluation
+    /// falls back to the authored base pose. Cursor and event log are kept.
+    pub fn disable(&mut self) -> Result<(), Open2dError> {
+        self.ensure_alive()?;
+        self.disabled = true;
+        Ok(())
+    }
+
+    /// Re-enables the instance after a [`Self::disable`], restoring the held
+    /// runtime overrides without replaying events or resetting the cursor.
+    pub fn enable(&mut self) -> Result<(), Open2dError> {
+        self.ensure_alive()?;
+        self.disabled = false;
+        Ok(())
+    }
+
+    /// Takes a serializable snapshot of the current playback state.
+    #[must_use]
+    pub fn checkpoint(&self) -> RuntimeCheckpoint {
+        RuntimeCheckpoint {
+            cursor: self.cursor,
+            emitted: self.emitted.clone(),
+            log: self.log.clone(),
+            outfits: self.outfits.clone(),
+            parameters: self.parameters.clone(),
+            disabled: self.disabled,
+        }
+    }
+
+    /// Restores a snapshot taken earlier on the same package. The cursor,
+    /// delivered identities, log, overrides and disabled flag are replaced;
+    /// no authored prefix is re-scanned and no past event is replayed.
+    pub fn restore(&mut self, checkpoint: RuntimeCheckpoint) -> Result<(), Open2dError> {
+        self.ensure_alive()?;
+        self.cursor = checkpoint.cursor;
+        self.emitted = checkpoint.emitted;
+        self.log = checkpoint.log;
+        self.outfits = checkpoint.outfits;
+        self.parameters = checkpoint.parameters;
+        self.disabled = checkpoint.disabled;
+        Ok(())
+    }
+
     /// Destroys this runtime instance. Shared packages and other instances stay valid.
     pub fn destroy(&mut self) -> Result<(), Open2dError> {
         self.destroyed = true;
@@ -128,10 +213,17 @@ impl RuntimeState {
     }
 
     fn overrides(&self) -> EvalOverrides {
-        EvalOverrides {
-            parameters: BTreeMap::new(),
-            instance_parameters: self.parameters.clone(),
-            outfits: self.outfits.clone(),
+        if self.disabled {
+            // A disabled instance is held on its authored base pose: runtime
+            // outfit and parameter overrides are not applied.
+            EvalOverrides::default()
+        }
+        else {
+            EvalOverrides {
+                parameters: BTreeMap::new(),
+                instance_parameters: self.parameters.clone(),
+                outfits: self.outfits.clone(),
+            }
         }
     }
 
@@ -178,7 +270,7 @@ impl RuntimeState {
         slot: WardrobeSlot,
         item: Option<&str>,
     ) -> Result<(), Open2dError> {
-        self.ensure_alive()?;
+        self.ensure_enabled()?;
         let component_id = self.instance_component(package, instance)?;
         let component = package
             .component(&component_id)
@@ -205,7 +297,7 @@ impl RuntimeState {
         name: &str,
         value: f32,
     ) -> Result<(), Open2dError> {
-        self.ensure_alive()?;
+        self.ensure_enabled()?;
         let component_id = self.instance_component(package, instance)?;
         let component = package
             .component(&component_id)
@@ -288,7 +380,7 @@ impl RuntimeState {
 
     /// Moves the cursor without emitting any external event.
     pub fn seek(&mut self, package: &RuntimePackage, frame: f64) -> Result<FrameTable, Open2dError> {
-        self.ensure_alive()?;
+        self.ensure_enabled()?;
         validate_package(package)?;
         if !frame.is_finite() {
             return Err(Open2dError::invalid_input("seek frame must be finite"));
@@ -306,7 +398,7 @@ impl RuntimeState {
     /// de-duplicated by `(event id, cycle)` identity so a loop seam never
     /// repeats the same occurrence across step boundaries.
     pub fn advance(&mut self, package: &RuntimePackage, to: f64) -> Result<Vec<EmittedEvent>, Open2dError> {
-        self.ensure_alive()?;
+        self.ensure_enabled()?;
         validate_package(package)?;
         if !to.is_finite() {
             return Err(Open2dError::invalid_input("advance target must be finite"));
@@ -419,7 +511,7 @@ impl RuntimeState {
 
     /// Clicks one stage point; a jump hit region moves the cursor without emitting events.
     pub fn click(&mut self, package: &RuntimePackage, x: f32, y: f32) -> Result<ClickResult, Open2dError> {
-        self.ensure_alive()?;
+        self.ensure_enabled()?;
         validate_package(package)?;
         let hit = self.hit_test(package, x, y)?;
         let mut jumped = false;

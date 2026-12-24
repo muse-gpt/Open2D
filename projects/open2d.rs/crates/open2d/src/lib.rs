@@ -78,6 +78,11 @@ impl Open2dError {
         Self { code: "destroyed", message: message.into(), candidates: Vec::new() }
     }
 
+    /// A runtime instance has been disabled and is held on its base pose.
+    pub fn disabled(message: impl Into<String>) -> Self {
+        Self { code: "disabled", message: message.into(), candidates: Vec::new() }
+    }
+
     /// Stable code exposed to hosts.
     pub fn code(&self) -> &'static str {
         self.code
@@ -158,7 +163,7 @@ pub use publish::{
     PublishLoss, PublishOptions, PublishReport, SUPPORTED_CAPABILITIES, derive_capabilities,
 };
 pub use render::{render_frame, render_frame_with, render_png, render_png_with};
-pub use runtime::{ClickResult, EmittedEvent, RuntimeState};
+pub use runtime::{ClickResult, EmittedEvent, RuntimeCheckpoint, RuntimeState};
 pub use session::{
     ExplainSource, FrameOutfitView, ObservationTicket, OutfitSlotSource, OutfitView, PlanReport,
     PlanSlotChange, ReadScope, SelectionEntry, SelectionSlotEntry, Session, SessionStore,

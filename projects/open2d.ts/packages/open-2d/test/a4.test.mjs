@@ -450,3 +450,63 @@ test('package version and dependency validation rejects missing or incompatible 
         },
     );
 });
+
+test('disabled runtime falls back to base pose, rejects mutation and leaves peers alone', () => {
+    const project = runtimeProject();
+    const packageJson = JSON.stringify(project.publish());
+    const a = Runtime.fromPackage(packageJson);
+    const b = Runtime.fromPackage(packageJson);
+
+    a.equipOutfit('stage/inst-a', 'top', 'outfit.wide');
+    assert.equal(itemOf(a.evaluate(15), 'stage/inst-a'), 'outfit.wide');
+
+    a.disable();
+    assert.equal(a.disabled, true);
+    assert.equal(itemOf(a.evaluate(15), 'stage/inst-a'), 'outfit.short', 'disabled evaluation uses the base pose');
+    assert.equal(itemOf(a.evaluate(15), 'stage/inst-b'), 'outfit.short');
+
+    for (const action of [
+        () => a.advance(20),
+        () => a.seek(5),
+        () => a.equipOutfit('stage/inst-a', 'top', 'outfit.short'),
+        () => a.setParameter('stage/inst-a', 'yaw', 0.5),
+        () => a.click(1, 1),
+    ]) {
+        assert.throws(action, /disabled/);
+    }
+    assert.equal(a.position, 0);
+
+    assert.equal(itemOf(b.evaluate(15), 'stage/inst-b'), 'outfit.short', 'peer instance is unaffected');
+
+    a.enable();
+    assert.equal(a.disabled, false);
+    assert.equal(itemOf(a.evaluate(15), 'stage/inst-a'), 'outfit.wide', 'held override returns after enable');
+});
+
+test('checkpoint restore keeps cursor, log and overrides without replaying events', () => {
+    const project = runtimeProject();
+    const packageJson = JSON.stringify(project.publish());
+    const a = Runtime.fromPackage(packageJson);
+
+    assert.deepEqual(a.advance(20).map((event) => event.id), ['e10', 'e20']);
+    a.equipOutfit('stage/inst-a', 'top', 'outfit.wide');
+    const checkpoint = a.checkpoint();
+
+    assert.deepEqual(a.advance(30).map((event) => event.id), ['e30']);
+    a.equipOutfit('stage/inst-a', 'top', 'outfit.short');
+    assert.equal(a.position, 30);
+    assert.equal(a.log.length, 3);
+
+    a.restore(checkpoint);
+    assert.equal(a.position, 20);
+    assert.equal(a.log.length, 2);
+    assert.equal(itemOf(a.evaluate(15), 'stage/inst-a'), 'outfit.wide');
+
+    assert.deepEqual(a.advance(30).map((event) => event.id), ['e30'], 'no past event replays after restore');
+    assert.equal(a.log.length, 3);
+
+    const fresh = Runtime.fromPackage(packageJson);
+    fresh.advance(20);
+    fresh.equipOutfit('stage/inst-a', 'top', 'outfit.wide');
+    assert.deepEqual(a.evaluate(15), fresh.evaluate(15));
+});
