@@ -715,6 +715,47 @@ test('Spine Editor .spine project pairs with companion runtime export and ZIP me
     assert.ok(autoProject.report.dependencies.some(d => d.kind === 'spine-companion-export' && d.path === 'hero.json'));
     assert.deepEqual(autoProject.project.renderPng(15), res.project.renderPng(15));
 
+    // Top-level ZIP sibling folders: `.spine` project in `project/`, export in `export/`.
+    const topSiblingBundle = buildStoreZip([
+        ['project/hero.spine', spine],
+        ['export/hero.json', Buffer.from(rig)],
+        ['export/hero.atlas', Buffer.from(atlas)],
+        ['export/page.png', page],
+    ]);
+    const topSiblingImport = Project.importAsset({ name: 'sibling.zip', bytesBase64: b64(topSiblingBundle), strict: true });
+    assert.equal(topSiblingImport.report.format, 'spine-project');
+    assert.equal(topSiblingImport.report.achievedLevel, 'F4');
+    assert.ok(topSiblingImport.report.dependencies.some(d => d.kind === 'spine-companion-export' && d.path === '../export/hero.json'));
+    assert.deepEqual(topSiblingImport.project.renderPng(15), res.project.renderPng(15));
+
+    // Unique differently named export in a top-level sibling folder pairs for auto and explicit entry.
+    const topUniqueBundle = buildStoreZip([
+        ['project/hero.spine', spine],
+        ['export/Character.json', Buffer.from(rig)],
+        ['export/Character.atlas', Buffer.from(atlas)],
+        ['export/page.png', page],
+    ]);
+    assert.equal(probeAsset({ name: 'unique.zip', bytesBase64: b64(topUniqueBundle) }).format, 'spine-project');
+    const topUniqueAuto = Project.importAsset({ name: 'unique.zip', bytesBase64: b64(topUniqueBundle), strict: true });
+    assert.equal(topUniqueAuto.report.format, 'spine-project');
+    assert.equal(topUniqueAuto.report.achievedLevel, 'F4');
+    assert.ok(topUniqueAuto.report.dependencies.some(d => d.kind === 'spine-companion-export' && d.path === '../export/Character.json'));
+    assert.deepEqual(topUniqueAuto.project.renderPng(15), res.project.renderPng(15));
+    const topUniqueExplicit = Project.importAsset({ name: 'unique.zip', bytesBase64: b64(topUniqueBundle), entry: 'project/hero.spine', strict: true });
+    assert.equal(topUniqueExplicit.report.format, 'spine-project');
+    assert.equal(topUniqueExplicit.report.achievedLevel, 'F4');
+
+    const topAmbiguousExports = buildStoreZip([
+        ['project/hero.spine', spine],
+        ['exportA/a.json', Buffer.from(rig)],
+        ['exportA/a.atlas', Buffer.from(atlas)],
+        ['exportB/b.json', Buffer.from(rig)],
+        ['exportA/page.png', page],
+    ]);
+    const topAmbiguousSibling = Project.importAsset({ name: 'ambiguous-sibling.zip', bytesBase64: b64(topAmbiguousExports), strict: true });
+    assert.equal(topAmbiguousSibling.report.format, 'spine-json');
+    assert.equal(topAmbiguousSibling.report.achievedLevel, 'F4');
+
     const ambiguousBundle = buildStoreZip([
         ['pack/a.spine', spine],
         ['pack/a.json', Buffer.from(rig)],

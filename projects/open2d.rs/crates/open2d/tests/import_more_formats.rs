@@ -1392,6 +1392,103 @@ fn zip_auto_entry_prefers_single_spine_project_with_companion() {
 }
 
 #[test]
+fn zip_top_level_sibling_export_and_renamed_unique_export_spine_project() {
+    let page = make_rgba_png(32, 32, |_, _| [30, 90, 230, 255]);
+    let atlas_text = "page.png\nsize: 32,32\nformat: RGBA8888\nfilter: Linear,Linear\nrepeat: none\npartA\n  xy: 4, 4\n  size: 24, 24\n  orig: 24, 24\n  offset: 0, 0\n  index: -1\n";
+    let rig = spine_fixture_json();
+    let spine = spine_project_fixture("3.8.7", "hero");
+
+    // Project folder and export folder are top-level siblings. Before the virtual ancestor-sibling
+    // fix the ZIP scope scan never looked at siblings of a top-level project directory.
+    let same_stem = make_zip(vec![
+        ZipEntry::deflated("project/hero.spine", spine.clone()),
+        ZipEntry::deflated("export/hero.json", rig.as_bytes().to_vec()),
+        ZipEntry::deflated("export/hero.atlas", atlas_text.as_bytes().to_vec()),
+        ZipEntry::deflated("export/page.png", page.clone()),
+    ]);
+    let same_import = import_asset(&ImportAssetRequest {
+        name: Some("same-stem.zip".to_owned()),
+        bytes_base64: Some(encode_base64(&same_stem)),
+        strict: true,
+        ..ImportAssetRequest::default()
+    })
+    .expect("top-level sibling export resolved through ZIP virtual ancestor scopes");
+    assert_eq!(same_import.report.format, "spine-project");
+    assert_eq!(same_import.report.achieved_level, "F4");
+    assert_eq!(same_import.project.name, "hero.spine");
+    assert!(
+        same_import.report.dependencies.iter().any(|d| d.kind == "spine-companion-export" && d.path == "../export/hero.json"),
+        "{:?}",
+        same_import.report.dependencies
+    );
+    let blue = render_frame(&same_import.project, 15).unwrap();
+    assert!(blue.pixels.chunks_exact(4).any(|p| p[2] > 180 && p[0] < 80 && p[3] > 0));
+
+    // Sibling export folder has a differently named single Spine export: both auto-selection and
+    // explicit `.spine` entry pair it through the bounded unique-export fallback.
+    let unique = make_zip(vec![
+        ZipEntry::deflated("project/c072_00.spine", spine.clone()),
+        ZipEntry::deflated("export/Character.json", rig.as_bytes().to_vec()),
+        ZipEntry::deflated("export/Character.atlas", atlas_text.as_bytes().to_vec()),
+        ZipEntry::deflated("export/page.png", page.clone()),
+    ]);
+    let probe = probe_asset(&ImportAssetRequest {
+        name: Some("unique.zip".to_owned()),
+        bytes_base64: Some(encode_base64(&unique)),
+        strict: true,
+        ..ImportAssetRequest::default()
+    })
+    .expect("probe ZIP with unique renamed sibling export");
+    assert_eq!(probe.format, "spine-project", "{}", probe.detail);
+    assert_eq!(probe.format_version, "3.8.7");
+    let auto = import_asset(&ImportAssetRequest {
+        name: Some("unique.zip".to_owned()),
+        bytes_base64: Some(encode_base64(&unique)),
+        strict: true,
+        ..ImportAssetRequest::default()
+    })
+    .expect("auto-import single .spine project with unique renamed sibling export");
+    assert_eq!(auto.report.format, "spine-project");
+    assert_eq!(auto.report.achieved_level, "F4");
+    assert_eq!(auto.project.name, "c072_00.spine");
+    assert!(
+        auto.report.dependencies.iter().any(|d| d.kind == "spine-companion-export" && d.path == "../export/Character.json"),
+        "{:?}",
+        auto.report.dependencies
+    );
+    assert_eq!(render_frame(&auto.project, 15).unwrap().pixels, blue.pixels);
+    let explicit = import_asset(&ImportAssetRequest {
+        name: Some("unique.zip".to_owned()),
+        bytes_base64: Some(encode_base64(&unique)),
+        entry: Some("project/c072_00.spine".to_owned()),
+        strict: true,
+        ..ImportAssetRequest::default()
+    })
+    .expect("explicit .spine entry with unique renamed sibling export");
+    assert_eq!(explicit.report.format, "spine-project");
+    assert_eq!(explicit.report.achieved_level, "F4");
+
+    // Two differently named Spine exports across sibling folders are ambiguous: auto-selection
+    // must not claim the `.spine` project just because a project is present.
+    let ambiguous_exports = make_zip(vec![
+        ZipEntry::deflated("project/hero.spine", spine),
+        ZipEntry::deflated("exportA/characterA.json", rig.as_bytes().to_vec()),
+        ZipEntry::deflated("exportB/characterB.json", rig.as_bytes().to_vec()),
+        ZipEntry::deflated("exportA/characterA.atlas", atlas_text.as_bytes().to_vec()),
+        ZipEntry::deflated("exportA/page.png", page),
+    ]);
+    let ambiguous_import = import_asset(&ImportAssetRequest {
+        name: Some("ambiguous-exports.zip".to_owned()),
+        bytes_base64: Some(encode_base64(&ambiguous_exports)),
+        strict: true,
+        ..ImportAssetRequest::default()
+    })
+    .expect("ambiguous sibling exports keep generic runtime selection");
+    assert_eq!(ambiguous_import.report.format, "spine-json");
+    assert_eq!(ambiguous_import.report.achieved_level, "F4");
+}
+
+#[test]
 fn spine_project_unique_export_fallback_covers_renamed_child_export_and_rejects_ambiguity() {
     let page = make_rgba_png(32, 32, |_, _| [30, 90, 230, 255]);
     let atlas_text = "page.png\nsize: 32,32\nformat: RGBA8888\nfilter: Linear,Linear\nrepeat: none\npartA\n  xy: 4, 4\n  size: 24, 24\n  orig: 24, 24\n  offset: 0, 0\n  index: -1\n";

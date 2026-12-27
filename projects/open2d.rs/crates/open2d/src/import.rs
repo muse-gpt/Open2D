@@ -823,6 +823,77 @@ fn zip_spine_project_entry(zip: &ZipStore, keys: &[String]) -> Option<String> {
                 .iter()
                 .any(|suffix| base.len() == wanted.len() + suffix.len() && base.starts_with(wanted) && base.ends_with(suffix))
     };
+    let parent_dir = |key: &str| key.rsplit_once('/').map(|(dir, _)| dir.to_owned()).unwrap_or_default();
+    let current_dir = parent_dir(project_key);
+    // All archive directory prefixes, used to derive the same bounded ZIP companion scopes as
+    // `spine_project_companion_scopes` (current/ancestors, descendants, sibling export roots).
+    let mut all_dirs: BTreeSet<String> = BTreeSet::new();
+    all_dirs.insert(String::new());
+    for key in keys {
+        let mut dir = parent_dir(key);
+        loop {
+            all_dirs.insert(dir.clone());
+            if dir.is_empty() {
+                break;
+            }
+            dir = parent_dir(&dir);
+        }
+    }
+    let mut scope_dirs: BTreeSet<String> = BTreeSet::new();
+    let add_descendants = |root: &str, max_depth: usize, set: &mut BTreeSet<String>| {
+        let prefix = if root.is_empty() { String::new() } else { format!("{root}/") };
+        for dir in &all_dirs {
+            if dir.is_empty() {
+                continue;
+            }
+            let rel = match dir.strip_prefix(&prefix) {
+                Some(rest) if !rest.is_empty() => rest,
+                _ => continue,
+            };
+            if rel.split('/').count() <= max_depth {
+                set.insert(dir.clone());
+            }
+        }
+    };
+    scope_dirs.insert(current_dir.clone());
+    let mut ancestor = current_dir.clone();
+    for _ in 0..3 {
+        if ancestor.is_empty() {
+            break;
+        }
+        let parent = parent_dir(&ancestor);
+        ancestor = parent;
+        scope_dirs.insert(ancestor.clone());
+    }
+    add_descendants(&current_dir, 3, &mut scope_dirs);
+    let mut ancestor = current_dir.clone();
+    let mut branch = ancestor.rsplit('/').next().unwrap_or("").to_owned();
+    let mut depth = 0usize;
+    loop {
+        if ancestor.is_empty() {
+            break;
+        }
+        let parent = parent_dir(&ancestor);
+        ancestor = parent;
+        depth += 1;
+        if depth > 2 {
+            break;
+        }
+        let prefix = if ancestor.is_empty() { String::new() } else { format!("{ancestor}/") };
+        for dir in &all_dirs {
+            let Some(rel) = dir.strip_prefix(&prefix) else { continue };
+            if rel.is_empty() || rel.contains('/') || rel == branch {
+                continue;
+            }
+            let sibling = if ancestor.is_empty() { rel.to_owned() } else { format!("{ancestor}/{rel}") };
+            scope_dirs.insert(sibling.clone());
+            add_descendants(&sibling, 2, &mut scope_dirs);
+        }
+        branch = ancestor.rsplit('/').next().unwrap_or("").to_owned();
+    }
+    // Same-stem / header-skeleton-name companion anywhere inside the bounded scopes wins.
+    // If such a candidate exists but is malformed, keep it authoritative and never guess another rig.
+    let mut any_same_stem_candidate = false;
     for key in keys {
         let lower = key.to_ascii_lowercase();
         let base = lower.rsplit('/').next().unwrap_or(&lower);
@@ -832,6 +903,10 @@ fn zip_spine_project_entry(zip: &ZipStore, keys: &[String]) -> Option<String> {
         if !matches_stem(base, &stem) && !matches_stem(base, &skeleton_lower) {
             continue;
         }
+        if !scope_dirs.contains(&parent_dir(key)) {
+            continue;
+        }
+        any_same_stem_candidate = true;
         let Some(candidate_bytes) = zip.read_by_norm(key) else { continue };
         if base.ends_with(".skel") || base.ends_with(".skel.bytes") {
             if let Some(version) = probe_skel_version(&candidate_bytes)
@@ -845,6 +920,50 @@ fn zip_spine_project_entry(zip: &ZipStore, keys: &[String]) -> Option<String> {
         {
             return Some(project_key.clone());
         }
+    }
+    if any_same_stem_candidate {
+        return None;
+    }
+    // Differently named export: only when every bounded scope together holds exactly one Spine
+    // export stem, mirroring `load_spine_project_companion`'s unique-export fallback. Binary
+    // stems count from their file header; JSON counts only when it parses as Spine JSON.
+    let mut export_stems: BTreeSet<String> = BTreeSet::new();
+    let mut valid_export = false;
+    for key in keys {
+        let lower = key.to_ascii_lowercase();
+        let base = lower.rsplit('/').next().unwrap_or(&lower);
+        if lower.contains("__macosx/") || base.starts_with('.') || base.ends_with(".spine") {
+            continue;
+        }
+        if !scope_dirs.contains(&parent_dir(key)) {
+            continue;
+        }
+        let Some(export_stem) = base
+            .strip_suffix(".skel.bytes")
+            .or_else(|| base.strip_suffix(".skel"))
+            .or_else(|| base.strip_suffix(".json.txt"))
+            .or_else(|| base.strip_suffix(".json"))
+        else {
+            continue;
+        };
+        let is_binary = base.ends_with(".skel") || base.ends_with(".skel.bytes");
+        let Some(candidate_bytes) = zip.read_by_norm(key) else { continue };
+        if is_binary {
+            export_stems.insert(export_stem.to_owned());
+            if let Some(version) = probe_skel_version(&candidate_bytes)
+                && matches!(spine_group(&version), "3.7" | "4.0" | "4.1" | "4.2")
+            {
+                valid_export = true;
+            }
+        } else if let Ok(text) = std::str::from_utf8(&candidate_bytes)
+            && data_text_spine::json::parse_json(spine_json_text(text)).is_ok()
+        {
+            export_stems.insert(export_stem.to_owned());
+            valid_export = true;
+        }
+    }
+    if export_stems.len() == 1 && valid_export {
+        return Some(project_key.clone());
     }
     None
 }
@@ -3622,8 +3741,12 @@ fn spine_project_companion_scopes(main_dir: &str, loader: &ResourceLoader) -> Ve
     let mut ancestor = current.clone();
     let mut branch = current.rsplit('/').next().unwrap_or("").to_owned();
     let mut depth = 0usize;
-    while let Some((parent, _)) = ancestor.rsplit_once('/') {
-        ancestor = parent.to_owned();
+    loop {
+        if ancestor.is_empty() {
+            break;
+        }
+        let parent = ancestor.rsplit_once('/').map(|(parent, _)| parent.to_owned()).unwrap_or_default();
+        ancestor = parent;
         depth += 1;
         if depth > 2 {
             break;
