@@ -569,6 +569,79 @@ fn spine_project_nested_folder_resolves_ancestor_companion_for_zip_and_disk() {
 }
 
 #[test]
+fn spine_project_supports_official_json_txt_atlas_txt_and_skel_bytes_exports() {
+    let page = make_rgba_png(32, 32, |_, _| [30, 90, 230, 255]);
+    let atlas_text = "page.png\nsize: 32,32\nformat: RGBA8888\nfilter: Linear,Linear\nrepeat: none\npartA\n  xy: 4, 4\n  size: 24, 24\n  orig: 24, 24\n  offset: 0, 0\n  index: -1\n";
+    let spine = spine_project_fixture("3.8.7", "hero");
+    let rig = spine_fixture_json();
+
+    // Official Spine export naming: `.json.txt` + `.atlas.txt` beside `.spine`.
+    let json_txt_resources: BTreeMap<String, String> = BTreeMap::from([
+        ("hero.json.txt".to_owned(), encode_base64(rig.as_bytes())),
+        ("hero.atlas.txt".to_owned(), encode_base64(atlas_text.as_bytes())),
+        ("page.png".to_owned(), encode_base64(&page)),
+    ]);
+    let by_json_txt = import_asset(&ImportAssetRequest {
+        name: Some("hero.spine".to_owned()),
+        bytes_base64: Some(encode_base64(&spine)),
+        resources_base64: json_txt_resources,
+        strict: true,
+        ..ImportAssetRequest::default()
+    })
+    .expect(".json.txt/.atlas.txt companion export imports");
+    assert_eq!(by_json_txt.report.format, "spine-project");
+    assert_eq!(by_json_txt.report.achieved_level, "F4");
+    assert!(
+        by_json_txt.report.dependencies.iter().any(|d| d.kind == "spine-companion-export" && d.path == "hero.json.txt"),
+        "{:?}",
+        by_json_txt.report.dependencies
+    );
+    let f0 = render_frame(&by_json_txt.project, 0).unwrap();
+    assert!(f0.pixels.chunks_exact(4).any(|p| p[2] > 180 && p[0] < 80 && p[3] > 0), "blue atlas page painted from .atlas.txt");
+
+    // Official binary export naming: `.skel.bytes` + `.atlas.txt`.
+    let atlas_text_quad = atlas_text.replacen("partA", "quad", 1);
+    let skel_txt_resources: BTreeMap<String, String> = BTreeMap::from([
+        ("hero.skel.bytes".to_owned(), encode_base64(&spine_37_skel_bytes("hero"))),
+        ("hero.atlas.txt".to_owned(), encode_base64(atlas_text_quad.as_bytes())),
+        ("page.png".to_owned(), encode_base64(&page)),
+    ]);
+    let by_skel_bytes = import_asset(&ImportAssetRequest {
+        name: Some("hero.spine".to_owned()),
+        bytes_base64: Some(encode_base64(&spine)),
+        resources_base64: skel_txt_resources,
+        strict: true,
+        ..ImportAssetRequest::default()
+    })
+    .expect(".skel.bytes/.atlas.txt companion export imports");
+    assert_eq!(by_skel_bytes.report.format, "spine-project");
+    assert_eq!(by_skel_bytes.report.achieved_level, "F4");
+    assert!(
+        by_skel_bytes.report.dependencies.iter().any(|d| d.kind == "spine-companion-export" && d.path == "hero.skel.bytes"),
+        "{:?}",
+        by_skel_bytes.report.dependencies
+    );
+    assert!(render_frame(&by_skel_bytes.project, 0).unwrap().pixels.chunks_exact(4).any(|p| p[2] > 180 && p[0] < 80 && p[3] > 0));
+
+    // ZIP auto-selection recognizes `.skel.bytes` main entry and `.atlas.txt` sidecar.
+    let zip_bytes = make_zip(vec![
+        ZipEntry::deflated("pack/hero.skel.bytes", spine_37_skel_bytes("hero")),
+        ZipEntry::deflated("pack/hero.atlas.txt", atlas_text_quad.as_bytes().to_vec()),
+        ZipEntry::deflated("pack/page.png", page),
+    ]);
+    let by_zip = import_asset(&ImportAssetRequest {
+        name: Some("pack.zip".to_owned()),
+        bytes_base64: Some(encode_base64(&zip_bytes)),
+        strict: true,
+        ..ImportAssetRequest::default()
+    })
+    .expect("ZIP auto-selects .skel.bytes and loads .atlas.txt");
+    assert_eq!(by_zip.report.format, "spine-skel");
+    assert_eq!(by_zip.report.achieved_level, "F4");
+    assert!(render_frame(&by_zip.project, 0).unwrap().pixels.chunks_exact(4).any(|p| p[2] > 180 && p[0] < 80 && p[3] > 0));
+}
+
+#[test]
 fn zip_prefers_same_hash_supported_skel_over_derived_spine_json() {
     let derived_json = json!({
         "skeleton": { "hash": "hash", "spine": "4.1.0", "x": -8, "y": -8, "width": 16, "height": 16, "images": "" },

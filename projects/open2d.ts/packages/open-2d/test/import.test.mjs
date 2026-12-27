@@ -468,6 +468,30 @@ test('Spine Editor .spine project pairs with companion runtime export and ZIP me
     assert.notDeepEqual(res.project.renderPng(0), res.project.renderPng(15));
     assert.deepEqual(Project.open(res.project.save()).renderPng(15), res.project.renderPng(15));
 
+    const txtResources = {
+        'hero.json.txt': b64(Buffer.from(rig)),
+        'hero.atlas.txt': b64(Buffer.from(atlas)),
+        'page.png': b64(page),
+    };
+    const resTxt = Project.importAsset({ name: 'hero.spine', bytesBase64: b64(Buffer.from(spine)), resourcesBase64: txtResources, strict: true });
+    assert.equal(resTxt.report.format, 'spine-project');
+    assert.equal(resTxt.report.achievedLevel, 'F4');
+    assert.ok(resTxt.report.dependencies.some(d => d.kind === 'spine-companion-export' && d.path === 'hero.json.txt'));
+    assert.ok(resTxt.report.dependencies.some(d => d.kind === 'spine-atlas' && d.path === 'hero.atlas.txt'));
+    assert.deepEqual(resTxt.project.renderPng(15), res.project.renderPng(15));
+
+    const txtBundle = buildStoreZip([
+        ['pack/hero.spine', spine],
+        ['pack/hero.json.txt', Buffer.from(rig)],
+        ['pack/hero.atlas.txt', Buffer.from(atlas)],
+        ['pack/page.png', page],
+    ]);
+    const txtZip = Project.importAsset({ name: 'pack.zip', bytesBase64: b64(txtBundle), entry: 'pack/hero.spine', strict: true });
+    assert.equal(txtZip.report.format, 'spine-project');
+    assert.equal(txtZip.report.achievedLevel, 'F4');
+    assert.ok(txtZip.report.dependencies.some(d => d.kind === 'spine-companion-export' && d.path === 'hero.json.txt'));
+    assert.deepEqual(txtZip.project.renderPng(15), res.project.renderPng(15));
+
     const bundle = buildStoreZip([
         ['pack/hero.spine', spine],
         ['pack/hero.json', Buffer.from(rig)],

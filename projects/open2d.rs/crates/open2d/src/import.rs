@@ -679,19 +679,20 @@ fn pick_zip_main_entry(zip: &ZipStore) -> Option<String> {
         if base.starts_with('.') || lower.contains("__macosx/") { continue; }
         if base.ends_with(".spine") || base.ends_with(".exe") || base.ends_with(".dll") { continue; }
         let depth_pen = (key.matches('/').count() as u32).min(10);
-        let score = if base.ends_with(".skel") {
+        let score = if base.ends_with(".skel") || base.ends_with(".skel.bytes") {
             20
         } else if base.ends_with(".ora") {
             5
-        } else if base.ends_with("_ske.json") {
+        } else if base.ends_with("_ske.json") || base.ends_with("_ske.json.txt") {
             15
-        } else if base.ends_with(".json") {
-            if base.ends_with("_tex.json") || base.ends_with("_atlas.json")
-                || base.ends_with(".model3.json") || base.ends_with(".motion3.json")
-                || base.ends_with(".exp3.json") || base.ends_with(".cdi3.json")
-                || base.ends_with(".physics3.json") || base.ends_with(".pose3.json")
-                || base.ends_with(".userdata3.json") || base.ends_with(".motionsync3.json")
-                || base.ends_with("textureatlas.json")
+        } else if base.ends_with(".json") || base.ends_with(".json.txt") {
+            let logical = base.strip_suffix(".txt").unwrap_or(base);
+            if logical.ends_with("_tex.json") || logical.ends_with("_atlas.json")
+                || logical.ends_with(".model3.json") || logical.ends_with(".motion3.json")
+                || logical.ends_with(".exp3.json") || logical.ends_with(".cdi3.json")
+                || logical.ends_with(".physics3.json") || logical.ends_with(".pose3.json")
+                || logical.ends_with(".userdata3.json") || logical.ends_with(".motionsync3.json")
+                || logical.ends_with("textureatlas.json")
             {
                 95
             } else {
@@ -705,7 +706,7 @@ fn pick_zip_main_entry(zip: &ZipStore) -> Option<String> {
             51
         } else if base.ends_with(".psd") || base.ends_with(".psb") {
             60
-        } else if base.ends_with(".atlas") {
+        } else if base.ends_with(".atlas") || base.ends_with(".atlas.txt") {
             85
         } else if base.ends_with(".png") || base.ends_with(".jpg") || base.ends_with(".jpeg") || base.ends_with(".bmp") {
             100
@@ -720,7 +721,10 @@ fn pick_zip_main_entry(zip: &ZipStore) -> Option<String> {
 
     // Inspect top JSON candidates by content to identify Spine JSON / DragonBones JSON accurately.
     let inspect_keys: Vec<(u32, String)> = scored.iter()
-        .filter(|(score, _, k)| *score < 100 && k.to_ascii_lowercase().ends_with(".json"))
+        .filter(|(score, _, k)| {
+            let lower = k.to_ascii_lowercase();
+            *score < 100 && (lower.ends_with(".json") || lower.ends_with(".json.txt"))
+        })
         .take(40)
         .map(|(score, _, k)| (*score, k.clone()))
         .collect();
@@ -749,7 +753,10 @@ fn pick_zip_main_entry(zip: &ZipStore) -> Option<String> {
         return Some(best.2);
     }
     // No inspectable skeleton JSON matched: prefer named non-JSON assets (.skel/.ora/.psd), then first candidate.
-    scored.iter().find(|(score, _, k)| *score < 100 && !k.to_ascii_lowercase().ends_with(".json"))
+    scored.iter().find(|(score, _, k)| {
+        let lower = k.to_ascii_lowercase();
+        *score < 100 && !lower.ends_with(".json") && !lower.ends_with(".json.txt")
+    })
         .cloned()
         .or_else(|| scored.first().cloned())
         .map(|(_, _, k)| k)
@@ -763,7 +770,8 @@ fn same_skeleton_supported_skel(zip: &ZipStore, keys: &[String], json_key: &str)
         return None;
     }
     let json_lower = json_key.to_ascii_lowercase();
-    let json_stem = json_lower.rsplit('/').next()?.strip_suffix(".json")?;
+    let base_json = json_lower.rsplit('/').next()?;
+    let json_stem = base_json.strip_suffix(".json.txt").or_else(|| base_json.strip_suffix(".json"))?;
     let json_parent = json_key.rsplit_once('/').map(|(parent, _)| parent).unwrap_or("");
     let mut best: Option<(u8, usize, String)> = None;
     for key in keys {
@@ -2089,11 +2097,16 @@ fn load_spine_atlas(
     if let Some(explicit) = &request.atlas_path {
         candidates.push(explicit.clone());
     }
-    candidates.push(replace_extension(main_name, "atlas"));
+    let atlas_name = replace_extension(main_name, "atlas");
+    candidates.push(atlas_name.clone());
+    candidates.push(format!("{atlas_name}.txt"));
     if let Some((dir, bare)) = main_name.rsplit_once('/') {
-        candidates.push(replace_extension(&format!("{dir}/{bare}"), "atlas"));
+        let dir_candidate = replace_extension(&format!("{dir}/{bare}"), "atlas");
+        candidates.push(dir_candidate.clone());
+        candidates.push(format!("{dir_candidate}.txt"));
     }
     candidates.push("skeleton.atlas".to_owned());
+    candidates.push("skeleton.atlas.txt".to_owned());
 
     let mut found: Option<(String, String, Vec<u8>)> = None;
     for candidate in &candidates {
@@ -3203,7 +3216,7 @@ fn ordered_spine_companion_candidates(siblings: &BTreeSet<String>, stem: &str, a
         .collect();
     let mut out = Vec::new();
     let mut seen = BTreeSet::new();
-    for suffix in ["skel", "skel.bytes", "json"] {
+    for suffix in ["skel", "skel.bytes", "json", "json.txt"] {
         let wanted = format!("{stem}.{suffix}").to_ascii_lowercase();
         if let Some(actual) = lookup.get(&wanted)
             && seen.insert(actual.clone())
@@ -3222,6 +3235,7 @@ fn ordered_spine_companion_candidates(siblings: &BTreeSet<String>, stem: &str, a
         let Some(export_stem) = lower
             .strip_suffix(".skel.bytes")
             .or_else(|| lower.strip_suffix(".skel"))
+            .or_else(|| lower.strip_suffix(".json.txt"))
             .or_else(|| lower.strip_suffix(".json"))
         else {
             continue;
@@ -3232,7 +3246,7 @@ fn ordered_spine_companion_candidates(siblings: &BTreeSet<String>, stem: &str, a
         let (_, mut names) = groups.into_iter().next().expect("one companion group");
         names.sort_by_key(|sibling| {
             let lower = sibling.to_ascii_lowercase();
-            if lower.ends_with(".skel") { 0 } else if lower.ends_with(".skel.bytes") { 1 } else { 2 }
+            if lower.ends_with(".skel") { 0 } else if lower.ends_with(".skel.bytes") { 1 } else if lower.ends_with(".json") { 2 } else { 3 }
         });
         out = names.into_iter().filter(|sibling| seen.insert(sibling.clone())).collect();
     }
@@ -3389,7 +3403,7 @@ fn load_spine_project_companion(
                     }
                 }
             }
-            if lower.ends_with(".json") {
+            if lower.ends_with(".json") || lower.ends_with(".json.txt") {
                 let text = match std::str::from_utf8(&bytes) {
                     Ok(text) => text,
                     Err(error) => {
