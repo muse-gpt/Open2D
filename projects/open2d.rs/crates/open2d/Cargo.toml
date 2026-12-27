@@ -25,3 +25,6 @@ data-text-live2d = { workspace = true }
 data-binary-zip.workspace = true
 data-binary-core.workspace = true
 boost-source.workspace = true
+media-svg.workspace = true
+data-compression.workspace = true
+data-checksum.workspace = true

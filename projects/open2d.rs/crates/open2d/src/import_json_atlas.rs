@@ -209,7 +209,7 @@ pub(super) fn parse_starling_xml(text: &str) -> Option<Result<JsonAtlasData, Str
             "y": xml_attr_num(node.attr("y")),
             "width": xml_attr_num(node.attr("width")),
             "height": xml_attr_num(node.attr("height")),
-            "rotated": node.attr("rotated").map(|s| s.eq_ignore_ascii_case("true") || s == "1").unwrap_or(false),
+            "rotated": node.attr("rotated").or_else(|| node.attr("rotate")).map(|s| s.eq_ignore_ascii_case("true") || s == "1").unwrap_or(false),
             "frameX": xml_attr_num(node.attr("frameX")),
             "frameY": xml_attr_num(node.attr("frameY")),
             "frameWidth": xml_attr_num(node.attr("frameWidth")),

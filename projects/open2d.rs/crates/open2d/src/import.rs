@@ -36,6 +36,16 @@ pub(crate) mod import_json_atlas;
 pub(crate) mod import_zip;
 #[path = "import_db.rs"]
 pub(crate) mod import_db;
+#[path = "import_aseprite.rs"]
+pub(crate) mod import_aseprite;
+#[path = "import_anim_image.rs"]
+pub(crate) mod import_anim_image;
+#[path = "import_scml.rs"]
+pub(crate) mod import_scml;
+#[path = "import_plist.rs"]
+pub(crate) mod import_plist;
+#[path = "import_svg.rs"]
+pub(crate) mod import_svg;
 
 use import_json_atlas::{
     import_texture_atlas_data, parse_json_atlas_value, parse_starling_xml,
@@ -660,6 +670,12 @@ fn pick_zip_main_entry(zip: &ZipStore) -> Option<String> {
             } else {
                 50
             }
+        } else if base.ends_with(".aseprite") || base.ends_with(".ase") {
+            55
+        } else if base.ends_with(".scml") {
+            54
+        } else if base.ends_with(".plist") {
+            51
         } else if base.ends_with(".psd") || base.ends_with(".psb") {
             60
         } else if base.ends_with(".atlas") {
@@ -774,6 +790,37 @@ fn probe_bytes_inner(bytes: &[u8], name: &str, depth: u32) -> ProbeReport {
             };
         }
     }
+    if import_anim_image::is_gif_bytes(bytes) {
+        let ver = std::str::from_utf8(&bytes[3..6]).unwrap_or("89a").to_owned();
+        return ProbeReport {
+            format: "gif".to_owned(),
+            format_version: ver,
+            family: "gif".to_owned(),
+            confident: true,
+            detail: format!("GIF87a/GIF89a header signature ({name})"),
+        };
+    }
+    if import_aseprite::is_aseprite_bytes(bytes) {
+        let w = u16::from_le_bytes([bytes[8], bytes[9]]);
+        let h = u16::from_le_bytes([bytes[10], bytes[11]]);
+        let depth = u16::from_le_bytes([bytes[12], bytes[13]]);
+        return ProbeReport {
+            format: "aseprite".to_owned(),
+            format_version: "1".to_owned(),
+            family: "aseprite".to_owned(),
+            confident: true,
+            detail: format!("Aseprite header magic 0xA5E0 ({w}x{h}, {depth} bpp layered sprite); recognized by content, ignoring extension `{name}`"),
+        };
+    }
+    if import_anim_image::is_apng_bytes(bytes) {
+        return ProbeReport {
+            format: "apng".to_owned(),
+            format_version: "1.0".to_owned(),
+            family: "apng".to_owned(),
+            confident: true,
+            detail: "PNG stream contains acTL animation control chunk (Animated PNG)".to_owned(),
+        };
+    }
     if bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]) {
         return ProbeReport {
             format: "png".to_owned(),
@@ -873,6 +920,33 @@ fn probe_bytes_inner(bytes: &[u8], name: &str, depth: u32) -> ProbeReport {
                     detail: "Texture atlas JSON detected (`SubTexture` / `textureAtlas` / TexturePacker `frames`)".to_owned(),
                 };
             }
+        }
+        if (trimmed.starts_with('<') || trimmed.starts_with("<?xml")) && import_scml::is_scml_bytes(bytes) {
+            return ProbeReport {
+                format: "spriter-scml".to_owned(),
+                format_version: "1.0".to_owned(),
+                family: "spriter".to_owned(),
+                confident: true,
+                detail: "Spriter SCML `<spriter_data>` skeletal animation XML detected".to_owned(),
+            };
+        }
+        if (trimmed.starts_with('<') || trimmed.starts_with("<?xml")) && import_plist::is_plist_bytes(bytes) {
+            return ProbeReport {
+                format: "plist-atlas".to_owned(),
+                format_version: "1.0".to_owned(),
+                family: "texture-atlas".to_owned(),
+                confident: true,
+                detail: "TexturePacker XML plist (`<plist>` with `frames` dict) detected".to_owned(),
+            };
+        }
+        if (trimmed.starts_with('<') || trimmed.starts_with("<?xml")) && import_svg::is_svg_bytes(bytes) {
+            return ProbeReport {
+                format: "svg".to_owned(),
+                format_version: "1.1".to_owned(),
+                family: "svg".to_owned(),
+                confident: true,
+                detail: "SVG vector document (`<svg>` root) detected; layered native media-svg import".to_owned(),
+            };
         }
         if (trimmed.starts_with('<') || trimmed.starts_with("<?xml"))
             && let Some(Ok(atlas)) = parse_starling_xml(trimmed)
@@ -1145,6 +1219,9 @@ pub fn import_asset(request: &ImportAssetRequest) -> Result<ImportAssetResult, O
             let kind = format.strip_prefix("live2d-").unwrap_or("unknown");
             import_live2d_sidecar(kind, text, &name, request)
         }
+        "aseprite" => import_aseprite::import_aseprite(&bytes, &name, &probe, request),
+        "gif" => import_anim_image::import_gif(&bytes, &name, &probe, request),
+        "apng" => import_anim_image::import_apng(&bytes, &name, &probe, request),
         "dragonbones-json" => {
             let text = std::str::from_utf8(&bytes)
                 .map_err(|error| Open2dError::invalid_input(format!("DragonBones JSON is not UTF-8: {error}")))?;
@@ -1163,6 +1240,9 @@ pub fn import_asset(request: &ImportAssetRequest) -> Result<ImportAssetResult, O
                 None => Err(Open2dError::invalid_input("Texture atlas JSON has no valid SubTexture/frame regions")),
             }
         }
+        "spriter-scml" => import_scml::import_scml(&bytes, &name, &main_dir, &loader, request),
+        "plist-atlas" => import_plist::import_plist_atlas(&bytes, &name, &main_dir, &loader, request),
+        "svg" => import_svg::import_svg(&bytes, &name, &main_dir, &loader, request),
         "starling-atlas" => {
             let text = std::str::from_utf8(&bytes)
                 .map_err(|error| Open2dError::invalid_input(format!("Starling XML is not UTF-8: {error}")))?;
@@ -1186,7 +1266,7 @@ pub fn import_asset(request: &ImportAssetRequest) -> Result<ImportAssetResult, O
             "Input is already a native Open2D project JSON; use Project.open() instead of importAsset()",
         )),
         other => Err(Open2dError::invalid_input(format!(
-            "Unsupported or unrecognized content for `{name}` (detected `{other}`). Supported: PSD/PSB, PNG/JPEG/BMP stills & PNG sequences, Spine JSON/`.skel` (3.7/4.0/4.1/4.2) & `.atlas`, DragonBones JSON armatures, ORA OpenRaster, Starling/TexturePacker texture atlases, Live2D JSON family, and `.zip` asset bundles containing them. Extension is ignored."
+            "Unsupported or unrecognized content for `{name}` (detected `{other}`). Supported: PSD/PSB, PNG/JPEG/BMP stills, PNG sequences, GIF/APNG animations, Aseprite `.aseprite`/`.ase`, Spine JSON/`.skel` (3.5/3.6/3.7/4.0/4.1/4.2) & `.atlas`, DragonBones JSON armatures, Spriter `.scml`, ORA OpenRaster, Starling/Sparrow XML & TexturePacker JSON/plist texture atlases, SVG (layered native media-svg), Live2D JSON family, and `.zip` asset bundles containing them. Extension is ignored."
         ))),
     };
     let mut result = result?;

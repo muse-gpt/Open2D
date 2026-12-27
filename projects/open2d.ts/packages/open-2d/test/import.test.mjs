@@ -246,3 +246,188 @@ test('Batch-2 DragonBones JSON F1/F2/F4 and strict missing-texture atomic error 
     assert.equal(ok.report.achievedLevel, 'F4');
     assert.throws(() => Project.importAsset({ name: 'hero_ske.json', bytesBase64: b64(Buffer.from(ske)), strict: true }));
 });
+
+
+// --- Batch-3 format imports: Aseprite, GIF/APNG, Spriter SCML, plist/Sparrow, SVG ---
+const B3_ASE_RGBA_B64 = 'CgIAAOClAwBgAEAAIAABAAAAeAAAAAAAAAAAAAAAAAAAAAEBAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAADtAAAA+vEFAHgAAAAFAAAAIgAAAAQgAwAAAAAAAAAAAAAA/wAAAAoAYmFja2dyb3VuZB0AAAAEIAMAAAAAAAAAAAAAAP8AAAAFAGFjdG9yQQAAAAUgAAAKAAoA/wIAAAAAAAAAAEAALAB42u3DQQkAAAgEsDqX2LdNzxzCBstso6qqqqqqqqqqqqq+eJ2WAIc1AAAABSABABAAFgD/AgAAAAAAAAAAFgAWAHja+3pC7v/XUTyKR/EoHsWjeBQPKAYAJ0VkdCgAAAAYIAEAAAAAAAAAAAAAAAIAAAEAAAAAAAAA/wAAAAUAc2xpZGVdAAAA+vECAHgAAAACAAAAGAAAAAUgAAAKAAoA/wEAAAAAAAAAAAAANQAAAAUgAQAuABYA/wIAAAAAAAAAABYAFgB42vt6Qu7/11E8ikfxKB7Fo3gUDygGACdFZHRAAAAA+vECAHgAAAACAAAAGAAAAAUgAAAKAAoA/wEAAAAAAAAAAAAAGAAAAAUgAQBKABYA/wEAAAAAAAAAAAAA';
+const B3_ASE_IDX_B64 = 'BgUAAOClAQAgACAACAABAAAAeAAAAAAAAAAAAAAAAAAEAAEBAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACGBAAA+vEDAHgAAAADAAAAJQAAAAQgAwAAAAAAAAAAAAAA/wAAAA0AaW5kZXhlZF9sYXllchoEAAAFIAAAAAAAAP8AAAAAAAAAAAAgACAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAQEBAQEBAQECAgICAgICAgAAAAAAAAAAAAAAAAAAAAABAQEBAQEBAQICAgICAgICAAAAAAAAAAAAAAAAAAAAAAEBAQEBAQEBAgICAgICAgIAAAAAAAAAAAAAAAAAAAAAAQEBAQEBAQECAgICAgICAgAAAAAAAAAAAAAAAAAAAAABAQEBAQEBAQICAgICAgICAAAAAAAAAAAAAAAAAAAAAAEBAQEBAQEBAgICAgICAgIAAAAAAAAAAAAAAAAAAAAAAQEBAQEBAQECAgICAgICAgAAAAAAAAAAAAAAAAAAAAABAQEBAQEBAQICAgICAgICAAAAAAAAAAAAAAAAAAAAAAEBAQEBAQEBAwMDAwMDAwMAAAAAAAAAAAAAAAAAAAAAAQEBAQEBAQEDAwMDAwMDAwAAAAAAAAAAAAAAAAAAAAABAQEBAQEBAQMDAwMDAwMDAAAAAAAAAAAAAAAAAAAAAAEBAQEBAQEBAwMDAwMDAwMAAAAAAAAAAAAAAAAAAAAAAQEBAQEBAQEDAwMDAwMDAwAAAAAAAAAAAAAAAAAAAAABAQEBAQEBAQMDAwMDAwMDAAAAAAAAAAAAAAAAAAAAAAEBAQEBAQEBAwMDAwMDAwMAAAAAAAAAAAAAAAAAAAAAAQEBAQEBAQEDAwMDAwMDAwAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAADcAAAAZIAQAAAAAAAAAAwAAAAAAAAAAAAAAAAAAAAAAAQDmHh7/AwByZWQAAB7IKP8AAB485v8=';
+
+function encodeGifClearCodes(width, height, frames, palette, delayCs) {
+    // minCodeSize = 2 (clear=4, eoi=5), emit [clear, pixel] per pixel so code width never grows.
+    const out = [...Buffer.from('GIF89a')];
+    const u16 = (v) => { out.push(v & 0xff, (v >> 8) & 0xff); };
+    u16(width); u16(height); out.push(0x81, 0, 0); // GCT of 4 entries
+    for (let i = 0; i < 4; i++) out.push(...(palette[i] || [0, 0, 0]));
+    out.push(0x21, 0xff, 11, ...Buffer.from('NETSCAPE2.0'), 3, 1, 0, 0, 0); // loop forever
+    for (const indices of frames) {
+        out.push(0x21, 0xf9, 4, 0x04, delayCs & 0xff, (delayCs >> 8) & 0xff, 0, 0); // disposal=1
+        out.push(0x2c); u16(0); u16(0); u16(width); u16(height); out.push(0);
+        const codes = [];
+        for (const idx of indices) codes.push(4, idx);
+        codes.push(5);
+        const bytes = [];
+        let bitBuf = 0, bitCnt = 0;
+        for (const code of codes) {
+            bitBuf |= code << bitCnt; bitCnt += 3;
+            while (bitCnt >= 8) { bytes.push(bitBuf & 0xff); bitBuf >>= 8; bitCnt -= 8; }
+        }
+        if (bitCnt > 0) bytes.push(bitBuf & 0xff);
+        out.push(2); // min code size
+        for (let o = 0; o < bytes.length; o += 255) {
+            const slice = bytes.slice(o, o + 255);
+            out.push(slice.length, ...slice);
+        }
+        out.push(0);
+    }
+    out.push(0x3b);
+    return Uint8Array.from(out);
+}
+
+function encodeApng2Frames(width, height, rgba0, rgba1) {
+    const chunk = (type, data) => pngChunk(type, data);
+    const ihdr = Buffer.alloc(13);
+    ihdr.writeUInt32BE(width, 0); ihdr.writeUInt32BE(height, 4);
+    ihdr[8] = 8; ihdr[9] = 6;
+    const fctl = (seq, delayNum) => {
+        const b = Buffer.alloc(26);
+        b.writeUInt32BE(seq, 0); b.writeUInt32BE(width, 4); b.writeUInt32BE(height, 8);
+        b.writeUInt32BE(0, 12); b.writeUInt32BE(0, 16);
+        b.writeUInt16BE(delayNum, 20); b.writeUInt16BE(10, 22);
+        b[24] = 0; b[25] = 0;
+        return b;
+    };
+    const raw0 = Buffer.alloc((width * 4 + 1) * height);
+    const raw1 = Buffer.alloc((width * 4 + 1) * height);
+    for (let y = 0; y < height; y++) {
+        Buffer.from(rgba0.slice(y * width * 4, (y + 1) * width * 4)).copy(raw0, y * (width * 4 + 1) + 1);
+        Buffer.from(rgba1.slice(y * width * 4, (y + 1) * width * 4)).copy(raw1, y * (width * 4 + 1) + 1);
+    }
+    const fdatData = Buffer.alloc(4); fdatData.writeUInt32BE(2, 0);
+    const fdat = Buffer.concat([fdatData, deflateSync(raw1)]);
+    const actl = Buffer.alloc(8); actl.writeUInt32BE(2, 0); actl.writeUInt32BE(0, 4);
+    return new Uint8Array(Buffer.concat([
+        Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]),
+        chunk('IHDR', ihdr),
+        chunk('acTL', actl),
+        chunk('fcTL', fctl(0, 1)),
+        chunk('IDAT', deflateSync(raw0)),
+        chunk('fcTL', fctl(1, 1)),
+        chunk('fdAT', fdat),
+        chunk('IEND', Buffer.alloc(0)),
+    ]));
+}
+
+test('Batch-3 Aseprite (RGBA compressed/linked layers and indexed palette) and GIF/APNG through TS API', () => {
+    const aseRgba = Buffer.from(B3_ASE_RGBA_B64, 'base64');
+    assert.equal(probeAsset({ name: 'hero.bin', bytesBase64: b64(aseRgba) }).format, 'aseprite');
+    const aseRes = Project.importAsset({ name: 'py_rgba_layers.aseprite', bytesBase64: b64(aseRgba), strict: true });
+    assert.equal(aseRes.report.format, 'aseprite');
+    assert.equal(aseRes.report.achievedLevel, 'F4');
+    assert.equal(aseRes.report.verifiedRoundtrip, true);
+    const aseReopened = Project.open(aseRes.project.save());
+    for (const f of [0, 6, 14]) {
+        assert.deepEqual(aseReopened.renderPng(f), aseRes.project.renderPng(f));
+    }
+
+    const idxRes = Project.importAsset({ name: 'py_indexed.aseprite', bytesBase64: B3_ASE_IDX_B64, strict: true });
+    assert.equal(idxRes.report.format, 'aseprite');
+    assert.equal(idxRes.report.achievedLevel, 'F4');
+    const idxAsset = idxRes.project.data.assets.find(a => a.width === 32 && a.height === 32);
+    assert.ok(idxAsset);
+    const hasColor = (target) => {
+        for (let i = 0; i + 4 <= idxAsset.rgba.length; i += 4) {
+            if (idxAsset.rgba[i] === target[0] && idxAsset.rgba[i + 1] === target[1]
+                && idxAsset.rgba[i + 2] === target[2] && idxAsset.rgba[i + 3] === target[3]) return true;
+        }
+        return false;
+    };
+    assert.ok(hasColor([230, 30, 30, 255]) && hasColor([30, 200, 40, 255]) && hasColor([30, 60, 230, 255]));
+
+    const red = Array(64).fill([220, 40, 40, 255]).flat();
+    const green = Array(64).fill([30, 200, 60, 255]).flat();
+    const gifBytes = encodeGifClearCodes(8, 8, [
+        Array(64).fill(0), Array(64).fill(1), Array(64).fill(2),
+    ], [[220, 40, 40], [30, 200, 60], [30, 60, 220]], 10);
+    const gifRes = Project.importAsset({ name: 'loop.gif', bytesBase64: b64(gifBytes), strict: true });
+    assert.equal(gifRes.report.format, 'gif');
+    assert.equal(gifRes.report.achievedLevel, 'F4');
+    const gifRe = Project.open(gifRes.project.save());
+    for (const f of [0, 1, 2]) assert.deepEqual(gifRe.renderPng(f), gifRes.project.renderPng(f));
+
+    const apngBytes = encodeApng2Frames(8, 8, red, green);
+    assert.equal(probeAsset({ name: 'anim.png', bytesBase64: b64(apngBytes) }).format, 'apng');
+    const apngRes = Project.importAsset({ name: 'anim.png', bytesBase64: b64(apngBytes), strict: true });
+    assert.equal(apngRes.report.format, 'apng');
+    assert.equal(apngRes.report.achievedLevel, 'F4');
+    assert.deepEqual(Project.open(apngRes.project.save()).renderPng(1), apngRes.project.renderPng(1));
+});
+
+test('Batch-3 Spriter SCML, plist atlas, Sparrow rotate and SVG layered import through TS API', () => {
+    const tex = encodePng(32, 16, Array.from({ length: 512 }, () => [210, 90, 30, 255]).flat());
+    const scml = `<?xml version="1.0"?><spriter_data version="1.0" scml_version="1.0">
+      <folder id="0"><file id="0" name="part.png" width="32" height="16" pivot_x="0.25" pivot_y="0.5"/></folder>
+      <entity id="0" name="e0"><bones><bone id="0" name="root"/><bone id="1" name="arm" parent="0"/></bones>
+      <animations><animation id="0" name="wave" length="1000" looping="true">
+        <mainline>
+          <key id="0" time="0"><bone_ref id="0" timeline="0"/><bone_ref id="1" parent="0" timeline="1"/><object_ref id="2" parent="1" timeline="2"/></key>
+          <key id="1" time="1000"><bone_ref id="0" timeline="0"/><bone_ref id="1" parent="0" timeline="1"/><object_ref id="2" parent="1" timeline="2"/></key>
+        </mainline>
+        <timeline id="0" object_type="bone"><key id="0" time="0"><bone x="0" y="0" angle="0"/></key></timeline>
+        <timeline id="1" object_type="bone"><key id="0" time="0"><bone x="8" y="0" angle="0"/></key><key id="1" time="1000"><bone x="8" y="0" angle="90"/></key></timeline>
+        <timeline id="2" object_type="obj"><key id="0" time="0"><object folder="0" line="0" x="0" y="0"/></key></timeline>
+      </animation></animations></entity></spriter_data>`;
+    const scmlOk = Project.importAsset({
+        name: 'rig.scml', bytesBase64: b64(Buffer.from(scml)),
+        resourcesBase64: { 'part.png': b64(tex) }, strict: true,
+    });
+    assert.equal(scmlOk.report.format, 'spriter-scml');
+    assert.equal(scmlOk.report.achievedLevel, 'F4');
+    assert.ok(scmlOk.report.levels.some(l => l.level === 'F2' && l.status === 'achieved'));
+    assert.notDeepEqual(scmlOk.project.renderPng(0), scmlOk.project.renderPng(10));
+    assert.deepEqual(Project.open(scmlOk.project.save()).renderPng(10), scmlOk.project.renderPng(10));
+    assert.throws(() => Project.importAsset({
+        name: 'rig.scml', bytesBase64: b64(Buffer.from(scml)), strict: true,
+    }));
+    // SCML ZIP auto-main entry selection
+    const scmlZip = buildStoreZip([['part.png', tex], ['rig.scml', Buffer.from(scml)]]);
+    const scmlZipRes = Project.importAsset({ name: 'rig-bundle.zip', bytesBase64: b64(scmlZip), strict: true });
+    assert.equal(scmlZipRes.report.format, 'spriter-scml');
+
+    const sheet = encodePng(64, 32, Array.from({ length: 2048 }, (_, i) => {
+        const px = i % 64; return px < 32 ? [220, 30, 30, 255] : [30, 30, 220, 255];
+    }).flat());
+    const plistXml = `<?xml version="1.0"?><plist version="1.0"><dict><key>frames</key><dict>
+      <key>a.png</key><dict><key>frame</key><string>{{0,0},{32,32}}</string><key>sourceSize</key><string>{40,40}</string></dict>
+      <key>b.png</key><dict><key>frame</key><string>{{32,0},{32,16}}</string><key>rotated</key><true/></dict>
+    </dict><key>metadata</key><dict><key>textureFileName</key><string>sheet.png</string></dict></dict></plist>`;
+    const plistRes = Project.importAsset({
+        name: 'atlas.plist', bytesBase64: b64(Buffer.from(plistXml)),
+        resourcesBase64: { 'sheet.png': b64(sheet) }, strict: true,
+    });
+    assert.equal(plistRes.report.format, 'plist-atlas');
+    assert.equal(plistRes.report.layersCreated, 2);
+    assert.throws(() => Project.importAsset({
+        name: 'atlas.plist', bytesBase64: b64(Buffer.from(plistXml)), strict: true,
+    }));
+
+    const sparrowXml = `<TextureAtlas imagePath="sheet.png"><SubTexture name="r" x="32" y="0" width="16" height="32" rotate="true"/></TextureAtlas>`;
+    const sparrowRes = Project.importAsset({
+        name: 'sparrow.xml', bytesBase64: b64(Buffer.from(sparrowXml)),
+        resourcesBase64: { 'sheet.png': b64(sheet) }, strict: true,
+    });
+    assert.equal(sparrowRes.report.format, 'starling-atlas');
+
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="320" height="180" viewBox="0 0 320 180">
+      <defs><linearGradient id="g"><stop offset="0" stop-color="#ff0000"/><stop offset="1" stop-color="#0000ff"/></linearGradient></defs>
+      <style>.accent { fill: #00ff00; }</style>
+      <rect width="320" height="180" fill="url(#g)"/>
+      <circle class="accent" cx="80" cy="90" r="30"/>
+      <g opacity="0.8"><rect x="200" y="40" width="60" height="80" fill="#222222"/></g>
+    </svg>`;
+    assert.equal(probeAsset({ name: 'scene.svg', bytesBase64: b64(Buffer.from(svg)) }).format, 'svg');
+    const svgRes = Project.importAsset({ name: 'scene.svg', bytesBase64: b64(Buffer.from(svg)), strict: true });
+    assert.equal(svgRes.report.format, 'svg');
+    assert.equal(svgRes.report.layersCreated, 3);
+    assert.equal(svgRes.report.achievedLevel, 'F4');
+    assert.deepEqual(Project.open(svgRes.project.save()).renderPng(0), svgRes.project.renderPng(0));
+});
