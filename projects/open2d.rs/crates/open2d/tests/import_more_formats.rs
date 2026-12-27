@@ -486,6 +486,89 @@ fn spine_project_zip_entry_resolves_archived_companions_and_reports_malformed_ex
 }
 
 #[test]
+fn spine_project_nested_folder_resolves_ancestor_companion_for_zip_and_disk() {
+    let page = make_rgba_png(32, 32, |_, _| [30, 90, 230, 255]);
+    let atlas_text = "page.png\nsize: 32,32\nformat: RGBA8888\nfilter: Linear,Linear\nrepeat: none\npartA\n  xy: 4, 4\n  size: 24, 24\n  orig: 24, 24\n  offset: 0, 0\n  index: -1\n";
+    let spine = spine_project_fixture("3.8.7", "hero");
+    let rig = spine_fixture_json();
+
+    // Real archive layout: project stays in a nested folder, runtime export sits one level above.
+    let nested_zip = make_zip(vec![
+        ZipEntry::deflated("pack/hero/hero.spine", spine.clone()),
+        ZipEntry::deflated("pack/hero.json", rig.as_bytes().to_vec()),
+        ZipEntry::deflated("pack/hero.atlas", atlas_text.as_bytes().to_vec()),
+        ZipEntry::deflated("pack/page.png", page.clone()),
+    ]);
+    let by_ancestor = import_asset(&ImportAssetRequest {
+        name: Some("pack.zip".to_owned()),
+        bytes_base64: Some(encode_base64(&nested_zip)),
+        entry: Some("pack/hero/hero.spine".to_owned()),
+        strict: true,
+        ..ImportAssetRequest::default()
+    })
+    .expect("nested ZIP .spine resolves companion in its parent archive directory");
+    assert_eq!(by_ancestor.report.format, "spine-project");
+    assert_eq!(by_ancestor.report.achieved_level, "F4");
+    assert_eq!(by_ancestor.project.name, "hero.spine");
+    assert!(
+        by_ancestor.report.dependencies.iter().any(|d| d.kind == "spine-companion-export" && d.path == "../hero.json"),
+        "{:?}",
+        by_ancestor.report.dependencies
+    );
+    assert!(by_ancestor.report.notes.iter().any(|n| n.contains("ancestor folder (`../hero.json`)")), "{:?}", by_ancestor.report.notes);
+    let f0 = render_frame(&by_ancestor.project, 0).unwrap();
+    let f15 = render_frame(&by_ancestor.project, 15).unwrap();
+    assert!(f0.pixels.chunks_exact(4).any(|p| p[2] > 180 && p[0] < 80 && p[3] > 0), "blue atlas page painted at project-relative scale");
+    assert_ne!(f0.pixels, f15.pixels, "animation from ancestor export changes pixels");
+
+    // Sibling single export fallback also works when the nested project stem differs from the export stem.
+    let fallback_zip = make_zip(vec![
+        ZipEntry::deflated("pack/hero/hero.spine", spine.clone()),
+        ZipEntry::deflated("pack/other.json", rig.as_bytes().to_vec()),
+        ZipEntry::deflated("pack/other.atlas", atlas_text.as_bytes().to_vec()),
+        ZipEntry::deflated("pack/page.png", page.clone()),
+    ]);
+    let by_single_export = import_asset(&ImportAssetRequest {
+        name: Some("pack.zip".to_owned()),
+        bytes_base64: Some(encode_base64(&fallback_zip)),
+        entry: Some("pack/hero/hero.spine".to_owned()),
+        strict: true,
+        ..ImportAssetRequest::default()
+    })
+    .expect("nested ZIP .spine pairs with the parent's single runtime export");
+    assert_eq!(by_single_export.report.achieved_level, "F4");
+    assert!(
+        by_single_export.report.dependencies.iter().any(|d| d.kind == "spine-companion-export" && d.path == "../other.json"),
+        "{:?}",
+        by_single_export.report.dependencies
+    );
+    assert_eq!(render_frame(&by_single_export.project, 15).unwrap().pixels, f15.pixels);
+
+    // Filesystem path outside the selected file's folder: rebased loader reads parent atlas + page PNGs.
+    let dir = temp_dir("spine-project-nested-path");
+    std::fs::create_dir_all(dir.join("pack").join("hero")).unwrap();
+    std::fs::write(dir.join("pack").join("hero").join("hero.spine"), &spine).unwrap();
+    std::fs::write(dir.join("pack").join("hero.json"), rig.as_bytes()).unwrap();
+    std::fs::write(dir.join("pack").join("hero.atlas"), atlas_text.as_bytes()).unwrap();
+    std::fs::write(dir.join("pack").join("page.png"), &page).unwrap();
+    let by_path = import_asset(&ImportAssetRequest {
+        path: Some(dir.join("pack").join("hero").join("hero.spine").to_string_lossy().into_owned()),
+        strict: true,
+        ..ImportAssetRequest::default()
+    })
+    .expect("path-selected nested .spine resolves ancestor export directory");
+    assert_eq!(by_path.report.format, "spine-project");
+    assert_eq!(by_path.report.achieved_level, "F4");
+    assert!(
+        by_path.report.dependencies.iter().any(|d| d.kind == "spine-companion-export" && d.path == "../hero.json"),
+        "{:?}",
+        by_path.report.dependencies
+    );
+    assert_eq!(render_frame(&by_path.project, 15).unwrap().pixels, f15.pixels);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn zip_prefers_same_hash_supported_skel_over_derived_spine_json() {
     let derived_json = json!({
         "skeleton": { "hash": "hash", "spine": "4.1.0", "x": -8, "y": -8, "width": 16, "height": 16, "images": "" },

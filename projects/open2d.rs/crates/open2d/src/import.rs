@@ -63,7 +63,8 @@ use import_zip::ZipStore;
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ImportAssetRequest {
-    /// Filesystem path of the main asset; companion resources are resolved inside its directory (no traversal outside root).
+    /// Filesystem path of the main asset; companion resources are resolved inside its directory, plus bounded direct
+    /// ancestor directories for nested `.spine` editor projects whose runtime export sits one level above (no recursive traversal).
     #[serde(default)]
     pub path: Option<String>,
     /// Logical name of the main asset when passing in-memory bytes (also used for relative resource keys).
@@ -503,6 +504,17 @@ impl ResourceLoader {
             }
         }
         out
+    }
+
+    /// Creates a view rooted at an on-disk companion directory for project imports whose
+    /// runtime export lives in an ancestor folder of the selected `.spine` file.
+    fn rebased_disk_root(&self, root: PathBuf) -> Self {
+        Self {
+            root: Some(root),
+            resources: self.resources.clone(),
+            zip: None,
+            zip_label: None,
+        }
     }
 
     /// Lists bare file names directly inside `dir_rel` (in-memory resources, ZIP members, and disk).
@@ -3184,9 +3196,7 @@ fn spine_project_companion_stem(name: &str) -> String {
     }
 }
 
-fn ordered_spine_project_companion_names(name: &str, main_dir: &str, loader: &ResourceLoader) -> Vec<String> {
-    let stem = spine_project_companion_stem(name);
-    let siblings = loader.list_sibling_names(main_dir);
+fn ordered_spine_companion_candidates(siblings: &BTreeSet<String>, stem: &str, allow_fallback: bool) -> Vec<String> {
     let lookup: BTreeMap<String, String> = siblings
         .iter()
         .map(|sibling| (sibling.to_ascii_lowercase(), sibling.clone()))
@@ -3201,13 +3211,13 @@ fn ordered_spine_project_companion_names(name: &str, main_dir: &str, loader: &Re
             out.push(actual.clone());
         }
     }
-    if !out.is_empty() {
+    if !out.is_empty() || !allow_fallback {
         return out;
     }
     // Same-stem export missing: only when the directory has exactly one Spine-export-looking stem
     // do we consider a differently named companion (avoids attaching another character's rig).
     let mut groups: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for sibling in &siblings {
+    for sibling in siblings {
         let lower = sibling.to_ascii_lowercase();
         let Some(export_stem) = lower
             .strip_suffix(".skel.bytes")
@@ -3229,8 +3239,91 @@ fn ordered_spine_project_companion_names(name: &str, main_dir: &str, loader: &Re
     out
 }
 
+#[derive(Clone)]
+struct SpineProjectCompanionScope {
+    /// Base directory for `ResourceLoader` lookups (archive/resource-relative; empty for a disk rebase).
+    base_dir: String,
+    /// Display prefix relative to the `.spine` directory, e.g. `../`.
+    label_prefix: String,
+    /// When set, the companion directory is on disk above the selected `.spine` file's folder.
+    disk_root: Option<PathBuf>,
+}
+
+fn spine_project_companion_scopes(main_dir: &str, loader: &ResourceLoader) -> Vec<SpineProjectCompanionScope> {
+    let current = main_dir.trim_matches('/').to_owned();
+    let mut scopes = vec![SpineProjectCompanionScope {
+        base_dir: current.clone(),
+        label_prefix: String::new(),
+        disk_root: None,
+    }];
+    // Virtual ancestors inside in-memory resources or a ZIP archive (bounded to 3 levels).
+    let mut dir = current;
+    let mut depth = 0usize;
+    while let Some((parent, _)) = dir.rsplit_once('/') {
+        dir = parent.to_owned();
+        depth += 1;
+        if depth > 3 {
+            break;
+        }
+        scopes.push(SpineProjectCompanionScope {
+            base_dir: dir.clone(),
+            label_prefix: "../".repeat(depth),
+            disk_root: None,
+        });
+    }
+    // A path-selected `.spine` file is rooted at its own folder on disk. Archives commonly nest the
+    // author project one level below its official runtime export (`.skel`/`.json` + `.atlas` + page PNG),
+    // so inspect only the direct ancestor directories (bounded, no recursion, no symlink following).
+    if loader.zip.is_none()
+        && let Some(root) = &loader.root
+    {
+        let mut dir = root.clone();
+        for depth in 1..=3 {
+            let Some(parent) = dir.parent() else {
+                break;
+            };
+            dir = parent.to_path_buf();
+            scopes.push(SpineProjectCompanionScope {
+                base_dir: String::new(),
+                label_prefix: "../".repeat(depth),
+                disk_root: Some(dir.clone()),
+            });
+        }
+    }
+    scopes
+}
+
+fn list_disk_sibling_names(dir: &std::path::Path) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            if entry.file_type().map(|ft| ft.is_file()).unwrap_or(false) {
+                out.insert(entry.file_name().to_string_lossy().into_owned());
+            }
+        }
+    }
+    out
+}
+
+fn read_disk_sibling(dir: &std::path::Path, name: &str) -> Option<Vec<u8>> {
+    if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\\', ':']) {
+        return None;
+    }
+    let path = dir.join(name);
+    let meta = std::fs::metadata(&path).ok()?;
+    if !meta.is_file() || meta.len() > 64 * 1024 * 1024 {
+        return None;
+    }
+    std::fs::read(path).ok()
+}
+
 struct SpineProjectCompanion {
-    name: String,
+    /// Bare export filename used by `import_spine` to derive its `.atlas` name.
+    file_name: String,
+    base_dir: String,
+    disk_root: Option<PathBuf>,
+    /// Report path relative to the `.spine` directory, e.g. `../hero.skel` for a folder-nested project.
+    label: String,
     kind: &'static str,
     version: String,
     skeleton: SpineSkeleton,
@@ -3241,65 +3334,87 @@ fn load_spine_project_companion(
     main_dir: &str,
     loader: &ResourceLoader,
 ) -> (Option<SpineProjectCompanion>, Vec<String>) {
-    let candidates = ordered_spine_project_companion_names(name, main_dir, loader);
+    let stem = spine_project_companion_stem(name);
     let mut diagnostics = Vec::new();
-    for candidate in candidates {
-        let lower = candidate.to_ascii_lowercase();
-        let Some((_, bytes)) = loader.read_rel(main_dir, &candidate) else {
-            diagnostics.push(format!("`{candidate}` listed beside `.spine` but could not be read"));
-            continue;
+    let mut tried = BTreeSet::new();
+    for scope in spine_project_companion_scopes(main_dir, loader) {
+        let siblings = match &scope.disk_root {
+            Some(dir) => list_disk_sibling_names(dir),
+            None => loader.list_sibling_names(&scope.base_dir),
         };
-        if lower.ends_with(".skel") || lower.ends_with(".skel.bytes") {
-            let Some(version) = probe_skel_version(&bytes) else {
-                diagnostics.push(format!("`{candidate}` does not carry a recognizable Spine binary header"));
-                continue;
-            };
-            let group = spine_group(&version);
-            if !matches!(group, "3.7" | "4.0" | "4.1" | "4.2") {
-                diagnostics.push(format!("`{candidate}` uses Spine binary version {version} (group {group}); native parser supports 3.7/4.0/4.1/4.2"));
+        let allow_fallback = scope.label_prefix.is_empty() || scope.label_prefix == "../";
+        for candidate in ordered_spine_companion_candidates(&siblings, &stem, allow_fallback) {
+            let label = format!("{}{}", scope.label_prefix, candidate);
+            if !tried.insert(label.clone()) {
                 continue;
             }
-            match parse_skel(&bytes) {
-                Ok(skeleton) => {
-                    let version = if skeleton.version.is_empty() { version } else { skeleton.version.clone() };
-                    return (
-                        Some(SpineProjectCompanion {
-                            name: candidate,
-                            kind: "spine-skel",
-                            version,
-                            skeleton,
-                        }),
-                        diagnostics,
-                    );
-                }
-                Err(error) => {
-                    diagnostics.push(format!("`{candidate}` Spine binary parse failed: {error}"));
+            let bytes = match &scope.disk_root {
+                Some(dir) => read_disk_sibling(dir, &candidate),
+                None => loader.read_rel(&scope.base_dir, &candidate).map(|(_, bytes)| bytes),
+            };
+            let Some(bytes) = bytes else {
+                diagnostics.push(format!("`{label}` listed beside `.spine` but could not be read"));
+                continue;
+            };
+            let lower = candidate.to_ascii_lowercase();
+            if lower.ends_with(".skel") || lower.ends_with(".skel.bytes") {
+                let Some(version) = probe_skel_version(&bytes) else {
+                    diagnostics.push(format!("`{label}` does not carry a recognizable Spine binary header"));
                     continue;
+                };
+                let group = spine_group(&version);
+                if !matches!(group, "3.7" | "4.0" | "4.1" | "4.2") {
+                    diagnostics.push(format!("`{label}` uses Spine binary version {version} (group {group}); native parser supports 3.7/4.0/4.1/4.2"));
+                    continue;
+                }
+                match parse_skel(&bytes) {
+                    Ok(skeleton) => {
+                        let version = if skeleton.version.is_empty() { version } else { skeleton.version.clone() };
+                        return (
+                            Some(SpineProjectCompanion {
+                                file_name: candidate,
+                                base_dir: scope.base_dir.clone(),
+                                disk_root: scope.disk_root.clone(),
+                                label,
+                                kind: "spine-skel",
+                                version,
+                                skeleton,
+                            }),
+                            diagnostics,
+                        );
+                    }
+                    Err(error) => {
+                        diagnostics.push(format!("`{label}` Spine binary parse failed: {error}"));
+                        continue;
+                    }
                 }
             }
-        }
-        if lower.ends_with(".json") {
-            let text = match std::str::from_utf8(&bytes) {
-                Ok(text) => text,
-                Err(error) => {
-                    diagnostics.push(format!("`{candidate}` is not UTF-8 JSON: {error}"));
-                    continue;
+            if lower.ends_with(".json") {
+                let text = match std::str::from_utf8(&bytes) {
+                    Ok(text) => text,
+                    Err(error) => {
+                        diagnostics.push(format!("`{label}` is not UTF-8 JSON: {error}"));
+                        continue;
+                    }
+                };
+                match data_text_spine::json::parse_json(text) {
+                    Ok(skeleton) => {
+                        let version = if skeleton.version.is_empty() { "unknown".to_owned() } else { skeleton.version.clone() };
+                        return (
+                            Some(SpineProjectCompanion {
+                                file_name: candidate,
+                                base_dir: scope.base_dir.clone(),
+                                disk_root: scope.disk_root.clone(),
+                                label,
+                                kind: "spine-json",
+                                version,
+                                skeleton,
+                            }),
+                            diagnostics,
+                        );
+                    }
+                    Err(error) => diagnostics.push(format!("`{label}` Spine JSON parse failed: {error}")),
                 }
-            };
-            match data_text_spine::json::parse_json(text) {
-                Ok(skeleton) => {
-                    let version = if skeleton.version.is_empty() { "unknown".to_owned() } else { skeleton.version.clone() };
-                    return (
-                        Some(SpineProjectCompanion {
-                            name: candidate,
-                            kind: "spine-json",
-                            version,
-                            skeleton,
-                        }),
-                        diagnostics,
-                    );
-                }
-                Err(error) => diagnostics.push(format!("`{candidate}` Spine JSON parse failed: {error}")),
             }
         }
     }
@@ -3328,17 +3443,19 @@ fn import_spine_project(
     };
     let (companion, diagnostics) = load_spine_project_companion(name, main_dir, loader);
     if let Some(companion) = companion {
-        let mut result = import_spine(companion.skeleton, &companion.name, main_dir, "spine-project", loader, request)?;
+        let companion_loader = companion.disk_root.as_ref().map(|dir| loader.rebased_disk_root(dir.clone()));
+        let active_loader = companion_loader.as_ref().unwrap_or(loader);
+        let mut result = import_spine(companion.skeleton, &companion.file_name, &companion.base_dir, "spine-project", active_loader, request)?;
         result.project.name = name.to_owned();
         result.report.format = "spine-project".to_owned();
         result.report.format_version = meta.editor_version.clone();
         result.report.dependencies.insert(0, DependencyStatus {
             kind: "spine-companion-export".to_owned(),
-            path: companion.name.clone(),
+            path: companion.label.clone(),
             status: "present".to_owned(),
             detail: format!(
-                "Spine runtime export ({}, version {}) read beside the `.spine` author project; the private Kryo project payload itself is not decoded",
-                companion.kind, companion.version
+                "Spine runtime export ({}, version {}) read beside the `.spine` author project at `{}`; the private Kryo project payload itself is not decoded",
+                companion.kind, companion.version, companion.label
             ),
         });
         result.report.notes.insert(0, format!(
@@ -3347,8 +3464,14 @@ fn import_spine_project(
         ));
         result.report.notes.insert(1, format!(
             "Skeleton, skins and animation data were read from the official companion runtime export `{}` ({}, Spine {}), not parsed from the private `.spine` payload; keep `.spine` beside its `.skel`/`.json`, `.atlas` and page PNGs (or bundle them in a ZIP)",
-            companion.name, companion.kind, companion.version
+            companion.label, companion.kind, companion.version
         ));
+        if companion.label.contains('/') {
+            result.report.notes.insert(2, format!(
+                "Companion runtime export is located in an ancestor folder (`{}`) of the natively nested `.spine` project; its `.atlas` and texture pages resolve relative to that export folder",
+                companion.label
+            ));
+        }
         return Ok(result);
     }
     let mut detail_suffix = String::new();

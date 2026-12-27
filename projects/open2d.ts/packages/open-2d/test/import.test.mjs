@@ -479,5 +479,17 @@ test('Spine Editor .spine project pairs with companion runtime export and ZIP me
     assert.equal(byEntry.report.achievedLevel, 'F4');
     assert.deepEqual(byEntry.project.renderPng(15), res.project.renderPng(15));
 
+    const nestedBundle = buildStoreZip([
+        ['pack/hero/hero.spine', spine],
+        ['pack/hero.json', Buffer.from(rig)],
+        ['pack/hero.atlas', Buffer.from(atlas)],
+        ['pack/page.png', page],
+    ]);
+    const nested = Project.importAsset({ name: 'nested.zip', bytesBase64: b64(nestedBundle), entry: 'pack/hero/hero.spine', strict: true });
+    assert.equal(nested.report.format, 'spine-project');
+    assert.equal(nested.report.achievedLevel, 'F4');
+    assert.ok(nested.report.dependencies.some(d => d.kind === 'spine-companion-export' && d.path === '../hero.json'));
+    assert.deepEqual(nested.project.renderPng(15), res.project.renderPng(15));
+
     assert.throws(() => Project.importAsset({ name: 'hero.spine', bytesBase64: b64(Buffer.from(spine)), strict: true }));
 });
