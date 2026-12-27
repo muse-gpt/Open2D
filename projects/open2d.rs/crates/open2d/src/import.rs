@@ -6,6 +6,7 @@
 //! structured [`ImportReport`] with honest F0–F5 levels, explicit losses, source
 //! mappings, dependency status and animation manifests.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
@@ -845,6 +846,28 @@ fn spine_group(version: &str) -> &'static str {
     "unknown"
 }
 
+fn spine_json_probe_report(value: &Value) -> Option<ProbeReport> {
+    let is_spine = value.get("skeleton").and_then(Value::as_object).is_some()
+        && (value.get("bones").is_some() || value.get("slots").is_some());
+    if !is_spine {
+        return None;
+    }
+    let version = value
+        .get("skeleton")
+        .and_then(|s| s.get("spine"))
+        .and_then(Value::as_str)
+        .unwrap_or("unknown")
+        .to_owned();
+    let group = spine_group(&version);
+    Some(ProbeReport {
+        format: "spine-json".to_owned(),
+        format_version: version,
+        family: "spine".to_owned(),
+        confident: true,
+        detail: format!("Spine JSON skeleton (`skeleton` + bones/slots), version group {group}"),
+    })
+}
+
 fn probe_bytes(bytes: &[u8], name: &str) -> ProbeReport {
     probe_bytes_inner(bytes, name, 0)
 }
@@ -972,8 +995,8 @@ fn zip_spine_project_entry(zip: &ZipStore, keys: &[String]) -> Option<String> {
                 return Some(project_key.clone());
             }
         } else if (base.ends_with(".json") || base.ends_with(".json.txt"))
-            && let Ok(text) = std::str::from_utf8(&candidate_bytes)
-            && data_text_spine::json::parse_json(spine_json_text(text)).is_ok()
+            && let Ok(text) = decode_spine_json_text(&candidate_bytes)
+            && data_text_spine::json::parse_json(&text).is_ok()
         {
             return Some(project_key.clone());
         }
@@ -1012,8 +1035,8 @@ fn zip_spine_project_entry(zip: &ZipStore, keys: &[String]) -> Option<String> {
             {
                 valid_export = true;
             }
-        } else if let Ok(text) = std::str::from_utf8(&candidate_bytes)
-            && data_text_spine::json::parse_json(spine_json_text(text)).is_ok()
+        } else if let Ok(text) = decode_spine_json_text(&candidate_bytes)
+            && data_text_spine::json::parse_json(&text).is_ok()
         {
             export_stems.insert(export_stem.to_owned());
             valid_export = true;
@@ -1341,11 +1364,22 @@ fn probe_bytes_inner(bytes: &[u8], name: &str, depth: u32) -> ProbeReport {
         };
     }
 
+    if (bytes.starts_with(&[0xff, 0xfe]) || bytes.starts_with(&[0xfe, 0xff]))
+        && let Ok(text) = decode_spine_json_text(bytes)
+        && let Ok(value) = serde_json::from_str::<Value>(text.trim())
+        && let Some(report) = spine_json_probe_report(&value)
+    {
+        return report;
+    }
+
     if let Ok(text) = std::str::from_utf8(bytes) {
         let trimmed = text.trim_start_matches('\u{feff}').trim();
         if trimmed.starts_with('{')
             && let Ok(value) = serde_json::from_str::<Value>(trimmed)
         {
+            if let Some(report) = spine_json_probe_report(&value) {
+                return report;
+            }
             let schema = value.get("schema").and_then(Value::as_str).unwrap_or("");
             if schema.starts_with("open-2d") {
                 return ProbeReport {
@@ -1363,24 +1397,6 @@ fn probe_bytes_inner(bytes: &[u8], name: &str, depth: u32) -> ProbeReport {
                     family: "live2d".to_owned(),
                     confident: true,
                     detail: format!("Live2D Cubism public JSON family: {kind}"),
-                };
-            }
-            let is_spine = value.get("skeleton").and_then(Value::as_object).is_some()
-                && (value.get("bones").is_some() || value.get("slots").is_some());
-            if is_spine {
-                let version = value
-                    .get("skeleton")
-                    .and_then(|s| s.get("spine"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("unknown")
-                    .to_owned();
-                let group = spine_group(&version);
-                return ProbeReport {
-                    format: "spine-json".to_owned(),
-                    format_version: version,
-                    family: "spine".to_owned(),
-                    confident: true,
-                    detail: format!("Spine JSON skeleton (`skeleton` + bones/slots), version group {group}"),
                 };
             }
             if value.get("armature").and_then(Value::as_array).map(|a| !a.is_empty()).unwrap_or(false) {
@@ -1728,9 +1744,8 @@ pub fn import_asset(request: &ImportAssetRequest) -> Result<ImportAssetResult, O
         "jpeg" | "bmp" => import_still_image(&bytes, &name, &probe, request),
         "spine-project" => import_spine_project(&bytes, &name, &main_dir, &loader, &probe, request),
         "spine-json" => {
-            let text = std::str::from_utf8(&bytes)
-                .map_err(|error| Open2dError::invalid_input(format!("Spine JSON is not UTF-8: {error}")))?;
-            let skel = data_text_spine::json::parse_json(spine_json_text(text))
+            let text = decode_spine_json_text(&bytes)?;
+            let skel = data_text_spine::json::parse_json(&text)
                 .map_err(|error| Open2dError::invalid_input(format!("Spine JSON parse failed: {error}")))?;
             import_spine(skel, &name, &main_dir, "spine-json", &loader, request, &[])
         }
@@ -3677,6 +3692,37 @@ fn spine_json_text(text: &str) -> &str {
     text.strip_prefix('\u{feff}').unwrap_or(text)
 }
 
+/// Decodes Spine JSON text, accepting UTF-8 (with or without its BOM) and BOM-marked UTF-16
+/// little/big endian exports. Official exports are UTF-8, but Windows-authored/editor tooling can
+/// re-save `.json` as UTF-16 with a BOM; rejecting it made an otherwise valid companion runtime
+/// export look unusable.
+fn decode_spine_json_text(bytes: &[u8]) -> Result<Cow<'_, str>, Open2dError> {
+    if bytes.starts_with(&[0x00, 0x00, 0xfe, 0xff]) || bytes.starts_with(&[0xff, 0xfe, 0x00, 0x00]) {
+        return Err(Open2dError::invalid_input("Spine JSON is UTF-32; only UTF-8 and BOM-marked UTF-16 are supported"));
+    }
+    if let Some(rest) = bytes.strip_prefix(&[0xff, 0xfe]) {
+        if rest.len() % 2 != 0 {
+            return Err(Open2dError::invalid_input("Spine JSON UTF-16LE payload has an odd byte count"));
+        }
+        let units: Vec<u16> = rest.chunks_exact(2).map(|pair| u16::from_le_bytes([pair[0], pair[1]])).collect();
+        let text = String::from_utf16(&units)
+            .map_err(|error| Open2dError::invalid_input(format!("Spine JSON UTF-16LE decode failed: {error}")))?;
+        return Ok(Cow::Owned(spine_json_text(&text).to_owned()));
+    }
+    if let Some(rest) = bytes.strip_prefix(&[0xfe, 0xff]) {
+        if rest.len() % 2 != 0 {
+            return Err(Open2dError::invalid_input("Spine JSON UTF-16BE payload has an odd byte count"));
+        }
+        let units: Vec<u16> = rest.chunks_exact(2).map(|pair| u16::from_be_bytes([pair[0], pair[1]])).collect();
+        let text = String::from_utf16(&units)
+            .map_err(|error| Open2dError::invalid_input(format!("Spine JSON UTF-16BE decode failed: {error}")))?;
+        return Ok(Cow::Owned(spine_json_text(&text).to_owned()));
+    }
+    let text = std::str::from_utf8(bytes)
+        .map_err(|error| Open2dError::invalid_input(format!("Spine JSON is not UTF-8 or BOM-marked UTF-16: {error}")))?;
+    Ok(Cow::Borrowed(spine_json_text(text)))
+}
+
 fn spine_project_companion_stem(name: &str) -> String {
     let base = name.rsplit('/').next().unwrap_or(name);
     if base.len() >= 6 && base.to_ascii_lowercase().ends_with(".spine") {
@@ -3992,28 +4038,24 @@ fn try_spine_project_companion_candidate(
         }
     }
     if lower.ends_with(".json") || lower.ends_with(".json.txt") {
-        let text = match std::str::from_utf8(&bytes) {
-            Ok(text) => text,
-            Err(error) => {
-                diagnostics.push(format!("`{label}` is not UTF-8 JSON: {error}"));
-                return None;
-            }
-        };
-        match data_text_spine::json::parse_json(spine_json_text(text)) {
-            Ok(skeleton) => {
-                let version = if skeleton.version.is_empty() { "unknown".to_owned() } else { skeleton.version.clone() };
-                return Some(SpineProjectCompanion {
-                    file_name: candidate.to_owned(),
-                    base_dir: scope.base_dir.clone(),
-                    disk_root: scope.disk_root.clone(),
-                    label,
-                    kind: "spine-json",
-                    version,
-                    skeleton,
-                    matched_by_skeleton_name: false,
-                });
-            }
-            Err(error) => diagnostics.push(format!("`{label}` Spine JSON parse failed: {error}")),
+        match decode_spine_json_text(&bytes) {
+            Ok(text) => match data_text_spine::json::parse_json(&text) {
+                Ok(skeleton) => {
+                    let version = if skeleton.version.is_empty() { "unknown".to_owned() } else { skeleton.version.clone() };
+                    return Some(SpineProjectCompanion {
+                        file_name: candidate.to_owned(),
+                        base_dir: scope.base_dir.clone(),
+                        disk_root: scope.disk_root.clone(),
+                        label,
+                        kind: "spine-json",
+                        version,
+                        skeleton,
+                        matched_by_skeleton_name: false,
+                    });
+                }
+                Err(error) => diagnostics.push(format!("`{label}` Spine JSON parse failed: {error}")),
+            },
+            Err(error) => diagnostics.push(format!("`{label}` Spine JSON decode failed: {error}")),
         }
     }
     None
@@ -4044,8 +4086,8 @@ fn spine_export_groups_for_scope(
         }
         *json_budget -= 1;
         let Some(bytes) = read_spine_project_scope_file(scope, loader, &sibling) else { continue };
-        let Ok(text) = std::str::from_utf8(&bytes) else { continue };
-        if data_text_spine::json::parse_json(spine_json_text(text)).is_ok() {
+        let Ok(text) = decode_spine_json_text(&bytes) else { continue };
+        if data_text_spine::json::parse_json(&text).is_ok() {
             groups.entry(stem).or_default().push(sibling);
         }
     }

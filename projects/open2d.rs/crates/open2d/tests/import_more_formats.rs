@@ -1373,6 +1373,94 @@ fn spine_json_accepts_utf8_bom_for_direct_import_and_project_companion() {
 }
 
 #[test]
+fn spine_json_accepts_utf16_bom_for_direct_import_and_project_companion() {
+    let page = make_rgba_png(32, 32, |_, _| [30, 90, 230, 255]);
+    let atlas_text = "page.png\nsize: 32,32\nformat: RGBA8888\nfilter: Linear,Linear\nrepeat: none\npartA\n  xy: 4, 4\n  size: 24, 24\n  orig: 24, 24\n  offset: 0, 0\n  index: -1\n";
+    let spine = spine_project_fixture("3.8.7", "hero");
+    let rig = spine_fixture_json();
+    let utf16_rig = |little_endian: bool| -> Vec<u8> {
+        let mut out = if little_endian { vec![0xFF, 0xFE] } else { vec![0xFE, 0xFF] };
+        for unit in rig.encode_utf16() {
+            let bytes = if little_endian { unit.to_le_bytes() } else { unit.to_be_bytes() };
+            out.extend_from_slice(&bytes);
+        }
+        out
+    };
+
+    for little_endian in [true, false] {
+        let encoded_rig = utf16_rig(little_endian);
+        // Direct runtime JSON import: content probing and parsing must decode BOM-marked UTF-16.
+        let direct_resources: BTreeMap<String, String> = BTreeMap::from([
+            ("rig.atlas".to_owned(), encode_base64(atlas_text.as_bytes())),
+            ("page.png".to_owned(), encode_base64(&page)),
+        ]);
+        let direct = import_asset(&ImportAssetRequest {
+            name: Some("rig.json".to_owned()),
+            bytes_base64: Some(encode_base64(&encoded_rig)),
+            resources_base64: direct_resources,
+            strict: true,
+            ..ImportAssetRequest::default()
+        })
+        .unwrap_or_else(|e| panic!("UTF-16 Spine JSON (le={little_endian}) direct import failed: {e}"));
+        assert_eq!(direct.report.format, "spine-json");
+        assert_eq!(direct.report.achieved_level, "F4");
+        let f15 = render_frame(&direct.project, 15).unwrap();
+        assert!(f15.pixels.chunks_exact(4).any(|p| p[2] > 180 && p[0] < 80 && p[3] > 0), "blue atlas page painted from direct UTF-16 JSON");
+        assert_ne!(render_frame(&direct.project, 0).unwrap().pixels, f15.pixels);
+
+        // `.spine` project whose companion runtime JSON is UTF-16 with BOM.
+        let resources: BTreeMap<String, String> = BTreeMap::from([
+            ("hero.json".to_owned(), encode_base64(&encoded_rig)),
+            ("hero.atlas".to_owned(), encode_base64(atlas_text.as_bytes())),
+            ("page.png".to_owned(), encode_base64(&page)),
+        ]);
+        let by_resources = import_asset(&ImportAssetRequest {
+            name: Some("hero.spine".to_owned()),
+            bytes_base64: Some(encode_base64(&spine)),
+            resources_base64: resources,
+            strict: true,
+            ..ImportAssetRequest::default()
+        })
+        .unwrap_or_else(|e| panic!("UTF-16 companion JSON (le={little_endian}) project import failed: {e}"));
+        assert_eq!(by_resources.report.format, "spine-project");
+        assert_eq!(by_resources.report.achieved_level, "F4");
+        assert!(
+            by_resources.report.dependencies.iter().any(|d| d.kind == "spine-companion-export" && d.path == "hero.json"),
+            "{:?}",
+            by_resources.report.dependencies
+        );
+        assert_eq!(render_frame(&by_resources.project, 15).unwrap().pixels, f15.pixels);
+
+        // Renamed companion JSON (different stem) exercises the global single-export fallback's
+        // JSON validity probe, and archive auto-entry selection must also accept UTF-16 companion.
+        let zip_bytes = make_zip(vec![
+            ZipEntry::deflated("pack/hero.spine", spine.clone()),
+            ZipEntry::deflated("pack/export/Character.json", encoded_rig),
+            ZipEntry::deflated("pack/export/sheet.atlas", atlas_text.as_bytes().to_vec()),
+            ZipEntry::deflated("pack/export/page.png", page.clone()),
+        ]);
+        for entry in [Some("pack/hero.spine".to_owned()), None] {
+            let by_zip = import_asset(&ImportAssetRequest {
+                name: Some("pack.zip".to_owned()),
+                bytes_base64: Some(encode_base64(&zip_bytes)),
+                entry: entry.clone(),
+                strict: true,
+                ..ImportAssetRequest::default()
+            })
+            .unwrap_or_else(|e| panic!("UTF-16 renamed ZIP companion (le={little_endian}, entry={entry:?}) failed: {e}"));
+            assert_eq!(by_zip.report.format, "spine-project");
+            assert_eq!(by_zip.report.achieved_level, "F4");
+            assert!(
+                by_zip.report.dependencies.iter().any(|d| d.kind == "spine-companion-export" && d.path == "export/Character.json"),
+                "{:?}",
+                by_zip.report.dependencies
+            );
+            assert_eq!(render_frame(&by_zip.project, 15).unwrap().pixels, f15.pixels);
+        }
+    }
+}
+
+#[test]
 fn zip_path_import_stays_confined_to_archive_members() {
     let page = make_rgba_png(32, 32, |_, _| [30, 90, 230, 255]);
     let atlas_text = "page.png\nsize: 32,32\nformat: RGBA8888\nfilter: Linear,Linear\nrepeat: none\npartA\n  xy: 4, 4\n  size: 24, 24\n  orig: 24, 24\n  offset: 0, 0\n  index: -1\n";

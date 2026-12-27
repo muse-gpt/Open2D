@@ -856,6 +856,45 @@ test('Spine Editor .spine project pairs with companion runtime export and ZIP me
     assert.ok(resBom.report.dependencies.some(d => d.kind === 'spine-companion-export' && d.path === 'hero.json'));
     assert.deepEqual(resBom.project.renderPng(15), res.project.renderPng(15));
 
+    // BOM-marked UTF-16LE/BE runtime Spine JSON (direct import, companion pairing and ZIP auto entry).
+    const utf16Rig = (littleEndian) => {
+        const body = Buffer.from(rig, 'utf16le');
+        if (littleEndian) return Buffer.concat([Buffer.from([0xFF, 0xFE]), body]);
+        const be = Buffer.alloc(body.length);
+        for (let i = 0; i < body.length; i += 2) {
+            be[i] = body[i + 1];
+            be[i + 1] = body[i];
+        }
+        return Buffer.concat([Buffer.from([0xFE, 0xFF]), be]);
+    };
+    for (const littleEndian of [true, false]) {
+        const encodedRig = utf16Rig(littleEndian);
+        const directUtf16 = Project.importAsset({ name: 'rig.json', bytesBase64: b64(encodedRig), resourcesBase64: { 'rig.atlas': b64(Buffer.from(atlas)), 'page.png': b64(page) }, strict: true });
+        assert.equal(directUtf16.report.format, 'spine-json');
+        assert.equal(directUtf16.report.achievedLevel, 'F4');
+        assert.deepEqual(directUtf16.project.renderPng(15), res.project.renderPng(15));
+        const resUtf16 = Project.importAsset({
+            name: 'hero.spine', bytesBase64: b64(Buffer.from(spine)),
+            resourcesBase64: { 'hero.json': b64(encodedRig), 'hero.atlas': b64(Buffer.from(atlas)), 'page.png': b64(page) },
+            strict: true,
+        });
+        assert.equal(resUtf16.report.format, 'spine-project');
+        assert.equal(resUtf16.report.achievedLevel, 'F4');
+        assert.ok(resUtf16.report.dependencies.some(d => d.kind === 'spine-companion-export' && d.path === 'hero.json'));
+        assert.deepEqual(resUtf16.project.renderPng(15), res.project.renderPng(15));
+        const utf16Zip = buildStoreZip([
+            ['pack/hero.spine', spine],
+            ['pack/export/Character.json', encodedRig],
+            ['pack/export/sheet.atlas', Buffer.from(atlas)],
+            ['pack/export/page.png', page],
+        ]);
+        const zipUtf16 = Project.importAsset({ name: 'utf16.zip', bytesBase64: b64(utf16Zip), strict: true });
+        assert.equal(zipUtf16.report.format, 'spine-project');
+        assert.equal(zipUtf16.report.achievedLevel, 'F4');
+        assert.ok(zipUtf16.report.dependencies.some(d => d.kind === 'spine-companion-export' && d.path === 'export/Character.json'));
+        assert.deepEqual(zipUtf16.project.renderPng(15), res.project.renderPng(15));
+    }
+
     // A selected ZIP path is self-contained: sibling export files on disk must not fill missing members.
     const zipDir = mkdtempSync(join(tmpdir(), 'open2d-zip-confine-'));
     try {
