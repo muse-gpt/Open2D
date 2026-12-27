@@ -1796,18 +1796,34 @@ fn import_standalone_atlas(
 }
 
 fn load_atlas_page_bytes(loader: &ResourceLoader, atlas_dir: &str, page_name: &str, main_dir: &str) -> Option<(String, Vec<u8>)> {
-    loader
-        .read_rel(atlas_dir, page_name)
-        .or_else(|| loader.read_rel(main_dir, page_name))
-        .or_else(|| loader.read_rel("", page_name))
-        .or_else(|| {
-            let tail = page_name.rsplit('/').next().unwrap_or(page_name);
-            loader.read_rel(atlas_dir, tail).or_else(|| loader.read_rel(main_dir, tail)).or_else(|| loader.read_rel("", tail))
-        })
-        .or_else(|| {
-            let tail = page_name.rsplit('/').next().unwrap_or(page_name);
-            loader.find_named_file(tail)
-        })
+    let tail = page_name.rsplit('/').next().unwrap_or(page_name);
+    // Walk the atlas directory's ancestors first: packages (e.g. Spine exports) often keep the
+    // atlas in a nested export subfolder while the page PNG sits in the package folder above it.
+    // Trying ancestors before a global basename lookup prevents an unrelated same-named preview
+    // image elsewhere in the archive (e.g. one `0目录/<name>.png` preview per character) from
+    // shadowing the real atlas page.
+    let mut dirs: Vec<String> = Vec::new();
+    for base in [atlas_dir, main_dir] {
+        let mut dir = base.to_owned();
+        while !dir.is_empty() {
+            if !dirs.contains(&dir) {
+                dirs.push(dir.clone());
+            }
+            dir = dir.rsplit_once('/').map(|(parent, _)| parent.to_owned()).unwrap_or_default();
+        }
+    }
+    dirs.push(String::new());
+    for dir in &dirs {
+        if let Some(hit) = loader.read_rel(dir, page_name) {
+            return Some(hit);
+        }
+    }
+    for dir in &dirs {
+        if let Some(hit) = loader.read_rel(dir, tail) {
+            return Some(hit);
+        }
+    }
+    loader.find_named_file(tail)
 }
 
 // ---------------------------------------------------------------------------
@@ -2537,11 +2553,25 @@ fn import_spine(
                 }
             }
             let deform_keys = deform_lookup.get(&(s_idx, key.clone())).cloned();
+            // Spine skin attachments may rename an attachment key (`face1`) while `name` (`00/face`)
+            // points at the atlas region. The JSON parser stores the key in `path` when no explicit
+            // `path` exists, so include the attachment name before falling back to the key.
+            let attachment_region_name = match attachment {
+                SpineAttachment::Region { name, .. } => name.clone(),
+                SpineAttachment::Mesh(m) => m.name.clone(),
+                _ => key.clone(),
+            };
+            let mut region_candidates: Vec<&str> = Vec::new();
+            for c in [texture_path.as_str(), attachment_region_name.as_str(), key.as_str()] {
+                if !c.is_empty() && !region_candidates.contains(&c) {
+                    region_candidates.push(c);
+                }
+            }
 
             let mut loose_hit: Option<(u32, u32, Vec<u8>)> = None;
             let asset_id: String;
             if let Some(bundle) = &atlas_bundle {
-                let found_region = resolve_spine_region(&bundle.atlas, &[texture_path.as_str(), key.as_str()]);
+                let found_region = resolve_spine_region(&bundle.atlas, &region_candidates);
                 if let Some((page, region)) = found_region {
                     let cache_key = (page.name.clone(), region.name.clone());
                     if let Some(existing_id) = region_asset_cache.get(&cache_key) {

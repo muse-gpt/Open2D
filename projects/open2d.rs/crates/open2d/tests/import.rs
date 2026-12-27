@@ -325,6 +325,31 @@ fn spine_json_import_mesh_skin_lbs_attachment_switch_and_roundtrip() {
 }
 
 #[test]
+fn spine_json_attachment_name_resolves_atlas_region_when_path_absent() {
+    // Spine JSON skin entries may rename an attachment key (`m1`) while `name` (`meshTex`) is the
+    // atlas region (e.g. Nikke skin 00 `body2` -> `00/body`). Without explicit `path`, the region
+    // lookup must try the attachment name before the key.
+    let mut val = spine_json_value();
+    let att = val["skins"][0]["attachments"]["slotMesh"]["m1"].as_object_mut().unwrap();
+    att.remove("path");
+    att.insert("name".to_owned(), json!("meshTex"));
+    let text = serde_json::to_string(&val).unwrap();
+    let mut resources = BTreeMap::new();
+    resources.insert("hero.atlas".to_owned(), encode_base64(spine_atlas_text().as_bytes()));
+    resources.insert("page.png".to_owned(), encode_base64(&make_png_page(32, 32)));
+    let req = ImportAssetRequest {
+        name: Some("hero.json".to_owned()),
+        bytes_base64: Some(encode_base64(text.as_bytes())),
+        resources_base64: resources,
+        width: Some(200),
+        height: Some(200),
+        ..ImportAssetRequest::default()
+    };
+    let res = import_asset(&req).expect("spine import");
+    assert!(!res.report.losses.iter().any(|l| l.code == "placeholder-texture"), "attachment name must resolve atlas region `meshTex`, losses: {:?}", res.report.losses);
+}
+
+#[test]
 fn spine_json_legit_rig_renders_and_switches_attachments_with_pixel_identity() {
     let mut val = spine_json_value();
     // Put mWeighted timeline on slotMesh where it exists, and keep slotQuad switching between q1 and qAlt.

@@ -275,6 +275,40 @@ fn zip_bundle_direct_import_lazy_members_entry_and_path_safety() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn zip_nested_spine_atlas_page_prefers_package_parent_over_same_named_preview() {
+    // Mirrors real collection archives: `<pkg>/新建文件夹/hero.json` + `.atlas` reference `hero.png`
+    // stored one level up at `<pkg>/hero.png`, while a preview image with the same basename lives in
+    // `0目录/hero.png` with different dimensions. The preview must never shadow the real atlas page.
+    let real_page = make_rgba_png(32, 32, |_, _| [20, 220, 40, 255]);
+    let preview = make_rgba_png(16, 16, |_, _| [220, 20, 40, 255]);
+    let atlas_text = "hero.png\nsize: 32,32\nformat: RGBA8888\nfilter: Linear,Linear\nrepeat: none\npartA\n  xy: 4, 4\n  size: 24, 24\n  orig: 24, 24\n  offset: 0, 0\n  index: -1\n";
+    let zip_bytes = make_zip(vec![
+        ZipEntry::deflated("0目录/hero.png", preview),
+        ZipEntry::deflated("pkg/hero.png", real_page),
+        ZipEntry::deflated("pkg/新建文件夹/hero.json", spine_fixture_json().into_bytes()),
+        ZipEntry::deflated("pkg/新建文件夹/hero.atlas", atlas_text.as_bytes().to_vec()),
+    ]);
+    let dir = temp_dir("zip-nested-atlas-page");
+    let zip_path = dir.join("bundle.zip");
+    std::fs::write(&zip_path, &zip_bytes).unwrap();
+    let res = import_asset(&ImportAssetRequest {
+        path: Some(zip_path.to_string_lossy().into_owned()),
+        entry: Some("pkg/新建文件夹/hero.json".to_owned()),
+        strict: true,
+        ..ImportAssetRequest::default()
+    })
+    .expect("nested spine zip import");
+    assert!(!res.report.losses.iter().any(|l| l.code == "atlas-page-size-mismatch"), "real 32x32 page must be chosen, losses: {:?}", res.report.losses);
+    let page = res.report.dependencies.iter().find(|d| d.kind == "texture-page").expect("texture-page dependency");
+    assert_eq!(page.path, "pkg/hero.png", "atlas page must resolve to package parent, not 0目录 preview");
+    assert!(page.detail.contains("32x32"), "decoded page must be the 32x32 atlas page: {}", page.detail);
+    let region = res.project.assets.iter().find(|a| a.width == 24 && a.height == 24).expect("24x24 region extracted");
+    let px = pixel_at(&region.rgba, 24, 0, 0);
+    assert!(px[1] > 150 && px[0] < 100, "extracted region must come from the green real page, got {px:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 // ---------------------------------------------------------------------------
 // ORA OpenRaster
 // ---------------------------------------------------------------------------
