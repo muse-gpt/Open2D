@@ -970,6 +970,8 @@ export interface ImportAssetOptions {
     width?: number;
     /** Target canvas height override. */
     height?: number;
+    /** Member path inside a `.zip` (or `.ora`) bundle to import as the main asset; auto-selected when omitted. */
+    entry?: string;
 }
 
 /** Content-based probe result (never trusts filename extension). */

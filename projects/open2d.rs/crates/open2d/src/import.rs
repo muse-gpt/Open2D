@@ -30,6 +30,18 @@ use crate::model::{
 use crate::skeleton::{BoneDef, BoneWeight, SkeletonDef, SkeletonPoseKey};
 use crate::{Open2dError, evaluate};
 
+#[path = "import_json_atlas.rs"]
+pub(crate) mod import_json_atlas;
+#[path = "import_zip.rs"]
+pub(crate) mod import_zip;
+#[path = "import_db.rs"]
+pub(crate) mod import_db;
+
+use import_json_atlas::{
+    import_texture_atlas_data, parse_json_atlas_value, parse_starling_xml,
+};
+use import_zip::ZipStore;
+
 /// Input request shared by `project.importAsset`, `asset.probe` and the Rust API.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -52,6 +64,9 @@ pub struct ImportAssetRequest {
     /// Explicit `.atlas` path (relative to the main file's directory or root-relative key) for Spine imports.
     #[serde(default)]
     pub atlas_path: Option<String>,
+    /// Member path inside a `.zip` (or `.ora`) bundle to import as the main asset; when omitted, a main asset is auto-selected from indexed entries without bulk-extracting the archive.
+    #[serde(default)]
+    pub entry: Option<String>,
     /// Spine animation name to bake onto the main component timeline (default: first animation).
     #[serde(default)]
     pub animation: Option<String>,
@@ -242,6 +257,8 @@ pub fn encode_base64(bytes: &[u8]) -> String {
 struct ResourceLoader {
     root: Option<PathBuf>,
     resources: BTreeMap<String, Vec<u8>>,
+    zip: Option<ZipStore>,
+    zip_label: Option<String>,
 }
 
 impl ResourceLoader {
@@ -253,21 +270,67 @@ impl ResourceLoader {
             })?;
             resources.insert(norm, decode_base64(encoded)?);
         }
+        let mut zip: Option<ZipStore> = None;
+        let mut zip_label: Option<String> = None;
         let root = match &request.path {
             Some(path) => {
                 let canonical = std::fs::canonicalize(path).map_err(|error| {
                     Open2dError::invalid_input(format!("cannot canonicalize import path `{path}`: {error}"))
                 })?;
-                let parent = canonical.parent().map(Path::to_path_buf).unwrap_or(canonical);
+                let is_file = canonical.is_file();
+                let parent = if is_file { canonical.parent().map(Path::to_path_buf).unwrap_or_else(|| canonical.clone()) } else { canonical.clone() };
+                if is_file
+                    && let Ok(head) = std::fs::read(&canonical)
+                    && import_zip::is_zip_magic(&head)
+                {
+                    let z = ZipStore::open(head)?;
+                    zip_label = canonical.file_name().map(|s| s.to_string_lossy().into_owned());
+                    zip = Some(z);
+                }
                 Some(parent)
             }
             None => None,
         };
-        Ok(Self { root, resources })
+        if zip.is_none()
+            && let Some(encoded) = &request.bytes_base64
+        {
+            let bytes = decode_base64(encoded)?;
+            if import_zip::is_zip_magic(&bytes) {
+                zip_label = request.name.clone().or_else(|| Some("bundle.zip".to_owned()));
+                zip = Some(ZipStore::open(bytes)?);
+            }
+        }
+        Ok(Self { root, resources, zip, zip_label })
     }
 
     fn read_main(&self, request: &ImportAssetRequest) -> Result<(String, Vec<u8>, String), Open2dError> {
+        if let Some(zip) = &self.zip {
+            let key = if let Some(want) = &request.entry {
+                if want.trim().is_empty() {
+                    return Err(Open2dError::invalid_input("Import `entry` cannot be empty"));
+                }
+                zip.find_member(want).map(|idx| zip.norm_key(idx)).ok_or_else(|| {
+                    Open2dError::invalid_input(format!("ZIP archive `{}` does not contain requested `entry` `{want}`", self.zip_label.as_deref().unwrap_or("bundle")))
+                })?
+            } else {
+                pick_zip_main_entry(zip).ok_or_else(|| {
+                    Open2dError::invalid_input(format!("ZIP archive `{}` contains no importable 2D asset member (supports Spine/DragonBones/PSD/ORA/still images inside ZIP; `.spine` editor project files are not runtime assets)", self.zip_label.as_deref().unwrap_or("bundle")))
+                })?
+            };
+            let bytes = zip.read_exact_norm(&key).map(|(_, b)| b).ok_or_else(|| {
+                Open2dError::invalid_input(format!("Failed to decode ZIP member `{key}` (encrypted, unsafe path or exceeds decompression budget)"))
+            })?;
+            let dir = key.rsplit_once('/').map(|(d, _)| d.to_owned()).unwrap_or_default();
+            let name = key.rsplit('/').next().unwrap_or(&key).to_owned();
+            return Ok((name, bytes, dir));
+        }
         if let Some(path) = &request.path {
+            let meta = std::fs::metadata(path).map_err(|error| {
+                Open2dError::invalid_input(format!("cannot stat import path `{path}`: {error}"))
+            })?;
+            if meta.is_dir() {
+                return Err(Open2dError::invalid_input(format!("import path `{path}` is a directory, expected a file")));
+            }
             let bytes = std::fs::read(path).map_err(|error| {
                 Open2dError::invalid_input(format!("cannot read import file `{path}`: {error}"))
             })?;
@@ -308,6 +371,16 @@ impl ResourceLoader {
                 return Some((norm, bytes));
             }
         }
+        if let Some(zip) = &self.zip {
+            if let Some(hit) = zip.read_exact_norm(&norm) {
+                return Some(hit);
+            }
+            if let Some(rel_norm) = normalize_rel(rel)
+                && let Some(hit) = zip.read_exact_norm(&rel_norm)
+            {
+                return Some(hit);
+            }
+        }
         None
     }
 
@@ -328,6 +401,11 @@ impl ResourceLoader {
                 return Some((k.clone(), v.clone()));
             }
         }
+        if let Some(zip) = &self.zip
+            && let Some(hit) = zip.read_named(bare)
+        {
+            return Some(hit);
+        }
         let root = self.root.as_ref()?;
         if let Some(hit) = find_named_under_dir(root, bare, 4) {
             return Some(hit);
@@ -338,6 +416,99 @@ impl ResourceLoader {
             return find_named_under_dir(parent, bare, 2);
         }
         None
+    }
+
+    /// Lists candidate companion files ending in `suffix` (bounded size/count) as `(norm_path, parent_dir, bytes)`.
+    fn find_files_with_suffix(&self, suffix: &str, max_bytes: u64) -> Vec<(String, String, Vec<u8>)> {
+        let mut out: Vec<(String, String, Vec<u8>)> = Vec::new();
+        let mut seen: BTreeSet<String> = BTreeSet::new();
+        for (k, v) in &self.resources {
+            if k.ends_with(suffix) && (v.len() as u64) <= max_bytes {
+                let dir = k.rsplit_once('/').map(|(d, _)| d.to_owned()).unwrap_or_default();
+                seen.insert(k.clone());
+                out.push((k.clone(), dir, v.clone()));
+            }
+        }
+        if let Some(zip) = &self.zip {
+            for key in zip.norm_keys() {
+                if out.len() >= 512 { break; }
+                if !key.ends_with(suffix) || seen.contains(&key) { continue; }
+                if let Some(idx) = zip.find_member(&key)
+                    && zip.member_uncompressed_size(idx) > max_bytes
+                { continue; }
+                if let Some((norm, bytes)) = zip.read_exact_norm(&key) {
+                    let dir = norm.rsplit_once('/').map(|(d, _)| d.to_owned()).unwrap_or_default();
+                    seen.insert(norm.clone());
+                    out.push((norm, dir, bytes));
+                }
+            }
+        }
+        if let Some(root) = &self.root {
+            let mut queue = std::collections::VecDeque::new();
+            queue.push_back((root.clone(), 0usize));
+            let mut visited = 0usize;
+            while let Some((dir, depth)) = queue.pop_front() {
+                if visited > 8000 || out.len() >= 512 { break; }
+                let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+                for entry in entries {
+                    visited += 1;
+                    if visited > 8000 || out.len() >= 512 { break; }
+                    let Ok(entry) = entry else { continue };
+                    let Ok(ft) = entry.file_type() else { continue };
+                    if ft.is_symlink() { continue; }
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    if ft.is_dir() {
+                        if depth < 5 && !name.starts_with('.') && name != "node_modules" && name != "target" {
+                            queue.push_back((entry.path(), depth + 1));
+                        }
+                    } else if ft.is_file() && name.ends_with(suffix) {
+                        let full = entry.path();
+                        let rel = full.strip_prefix(root).ok().map(|p| p.to_string_lossy().replace('\\', "/")).unwrap_or(name.clone());
+                        if seen.contains(&rel) { continue; }
+                        if let Ok(meta) = entry.metadata()
+                            && meta.len() <= max_bytes
+                            && let Ok(bytes) = std::fs::read(&full)
+                        {
+                            let dir_s = rel.rsplit_once('/').map(|(d, _)| d.to_owned()).unwrap_or_default();
+                            seen.insert(rel.clone());
+                            out.push((rel, dir_s, bytes));
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Lists bare file names directly inside `dir_rel` (in-memory resources, ZIP members, and disk).
+    fn list_sibling_names(&self, dir_rel: &str) -> BTreeSet<String> {
+        let mut out = BTreeSet::new();
+        let norm_dir = dir_rel.trim_matches('/');
+        for k in self.resources.keys() {
+            let parent = k.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+            if parent == norm_dir {
+                if let Some(b) = k.rsplit('/').next() { out.insert(b.to_owned()); }
+            }
+        }
+        if let Some(zip) = &self.zip {
+            for k in zip.norm_keys() {
+                let parent = k.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+                if parent == norm_dir {
+                    if let Some(b) = k.rsplit('/').next() { out.insert(b.to_owned()); }
+                }
+            }
+        }
+        if let Some(root) = &self.root {
+            let dir = if norm_dir.is_empty() { root.clone() } else { root.join(norm_dir) };
+            if let Ok(entries) = std::fs::read_dir(&dir) {
+                for entry in entries.flatten() {
+                    if entry.file_type().map(|ft| ft.is_file()).unwrap_or(false) {
+                        out.insert(entry.file_name().to_string_lossy().into_owned());
+                    }
+                }
+            }
+        }
+        out
     }
 }
 
@@ -441,9 +612,10 @@ fn replace_extension(name: &str, new_ext: &str) -> String {
 // ---------------------------------------------------------------------------
 
 fn spine_group(version: &str) -> &'static str {
-    for group in ["3.6", "3.7", "3.8", "4.0", "4.1", "4.2"] {
+    for group in ["3.5", "3.6", "3.7", "3.8", "4.0", "4.1", "4.2"] {
         if version.starts_with(group) {
             return match group {
+                "3.5" => "3.5",
                 "3.6" => "3.6",
                 "3.7" => "3.7",
                 "3.8" => "3.8",
@@ -457,6 +629,138 @@ fn spine_group(version: &str) -> &'static str {
 }
 
 fn probe_bytes(bytes: &[u8], name: &str) -> ProbeReport {
+    probe_bytes_inner(bytes, name, 0)
+}
+
+fn pick_zip_main_entry(zip: &ZipStore) -> Option<String> {
+    let keys = zip.norm_keys();
+    // Auto-detect ORA `stack.xml` is handled by caller; pick best runtime asset entry.
+    let mut scored: Vec<(u32, usize, String)> = Vec::new();
+    for key in &keys {
+        let lower = key.to_ascii_lowercase();
+        let base = lower.rsplit('/').next().unwrap_or(&lower);
+        if base.starts_with('.') || lower.contains("__macosx/") { continue; }
+        if base.ends_with(".spine") || base.ends_with(".exe") || base.ends_with(".dll") { continue; }
+        let depth_pen = (key.matches('/').count() as u32).min(10);
+        let score = if base.ends_with(".skel") {
+            20
+        } else if base.ends_with(".ora") {
+            5
+        } else if base.ends_with("_ske.json") {
+            15
+        } else if base.ends_with(".json") {
+            if base.ends_with("_tex.json") || base.ends_with("_atlas.json")
+                || base.ends_with(".model3.json") || base.ends_with(".motion3.json")
+                || base.ends_with(".exp3.json") || base.ends_with(".cdi3.json")
+                || base.ends_with(".physics3.json") || base.ends_with(".pose3.json")
+                || base.ends_with(".userdata3.json") || base.ends_with(".motionsync3.json")
+                || base.ends_with("textureatlas.json")
+            {
+                95
+            } else {
+                50
+            }
+        } else if base.ends_with(".psd") || base.ends_with(".psb") {
+            60
+        } else if base.ends_with(".atlas") {
+            85
+        } else if base.ends_with(".png") || base.ends_with(".jpg") || base.ends_with(".jpeg") || base.ends_with(".bmp") {
+            100
+        } else {
+            continue;
+        };
+        // Penalize deep texture/animation folders slightly so root/character JSON wins ties.
+        let final_score = score + depth_pen;
+        scored.push((final_score, key.len(), key.clone()));
+    }
+    scored.sort();
+
+    // Inspect top JSON candidates by content to identify Spine JSON / DragonBones JSON accurately.
+    let inspect_keys: Vec<(u32, String)> = scored.iter()
+        .filter(|(score, _, k)| *score < 100 && k.to_ascii_lowercase().ends_with(".json"))
+        .take(40)
+        .map(|(score, _, k)| (*score, k.clone()))
+        .collect();
+    let mut content_ranked: Vec<(u32, usize, String)> = Vec::new();
+    for (_, key) in &inspect_keys {
+        let Some(bytes) = zip.read_by_norm(key) else { continue };
+        let probe = probe_bytes_inner(&bytes, key, 2);
+        let content_rank = match probe.format.as_str() {
+            "spine-json" => 10,
+            "dragonbones-json" => 14,
+            "live2d-model3" => 40,
+            "open2d-project" | "texture-atlas-json" => continue,
+            _ => continue,
+        };
+        let rank = content_rank + (key.matches('/').count() as u32).min(5);
+        content_ranked.push((rank, key.len(), key.clone()));
+    }
+    content_ranked.sort_by(|a, b| (a.0, a.1, &a.2).cmp(&(b.0, b.1, &b.2)));
+    if let Some(best) = content_ranked.into_iter().next() {
+        return Some(best.2);
+    }
+    // No inspectable skeleton JSON matched: prefer named non-JSON assets (.skel/.ora/.psd), then first candidate.
+    scored.iter().find(|(score, _, k)| *score < 100 && !k.to_ascii_lowercase().ends_with(".json"))
+        .cloned()
+        .or_else(|| scored.first().cloned())
+        .map(|(_, _, k)| k)
+}
+
+fn probe_zip_bytes(bytes: &[u8]) -> ProbeReport {
+    let Ok(zip) = ZipStore::open(bytes.to_vec()) else {
+        return ProbeReport {
+            format: "zip-bundle".to_owned(),
+            format_version: "unknown".to_owned(),
+            family: "archive".to_owned(),
+            confident: false,
+            detail: "ZIP signature present but central directory could not be indexed".to_owned(),
+        };
+    };
+    if zip.find_ora_stack_xml().is_some() {
+        return ProbeReport {
+            format: "ora".to_owned(),
+            format_version: "0.0.1".to_owned(),
+            family: "ora".to_owned(),
+            confident: true,
+            detail: "OpenRaster layered document detected inside ZIP archive (`stack.xml` present)".to_owned(),
+        };
+    }
+    if let Some(key) = pick_zip_main_entry(&zip)
+        && let Some(mbytes) = zip.read_by_norm(&key)
+    {
+        let inner = probe_bytes_inner(&mbytes, &key, 1);
+        if inner.confident {
+            return ProbeReport {
+                format: inner.format,
+                format_version: inner.format_version,
+                family: inner.family,
+                confident: true,
+                detail: format!("ZIP bundle member `{key}`: {}", inner.detail),
+            };
+        }
+    }
+    ProbeReport {
+        format: "zip-bundle".to_owned(),
+        format_version: "zip".to_owned(),
+        family: "archive".to_owned(),
+        confident: true,
+        detail: format!("ZIP bundle indexed ({} file members); pass `entry` to select a specific member", zip.norm_keys().len()),
+    }
+}
+
+fn probe_bytes_inner(bytes: &[u8], name: &str, depth: u32) -> ProbeReport {
+    if import_zip::is_zip_magic(bytes) {
+        if depth == 0 {
+            return probe_zip_bytes(bytes);
+        }
+        return ProbeReport {
+            format: "zip-bundle".to_owned(),
+            format_version: "zip".to_owned(),
+            family: "archive".to_owned(),
+            confident: true,
+            detail: "Nested ZIP archive".to_owned(),
+        };
+    }
     if bytes.len() >= 26 && bytes.starts_with(b"8BPS") {
         let version = u16::from_be_bytes([bytes[4], bytes[5]]);
         if version == 1 || version == 2 {
@@ -486,6 +790,15 @@ fn probe_bytes(bytes: &[u8], name: &str) -> ProbeReport {
             family: "image".to_owned(),
             confident: true,
             detail: "JPEG SOI/APP marker".to_owned(),
+        };
+    }
+    if bytes.starts_with(b"BM") && bytes.len() >= 26 {
+        return ProbeReport {
+            format: "bmp".to_owned(),
+            format_version: "windows-bmp".to_owned(),
+            family: "image".to_owned(),
+            confident: true,
+            detail: "BMP bitmap `BM` file header signature".to_owned(),
         };
     }
     if bytes.starts_with(b"MOC3") {
@@ -541,15 +854,37 @@ fn probe_bytes(bytes: &[u8], name: &str) -> ProbeReport {
                     detail: format!("Spine JSON skeleton (`skeleton` + bones/slots), version group {group}"),
                 };
             }
-            if value.get("armature").is_some() && value.get("frameRate").is_some() {
+            if value.get("armature").and_then(Value::as_array).map(|a| !a.is_empty()).unwrap_or(false) {
+                let ver = value.get("version").map(|v| v.as_str().map(str::to_owned).unwrap_or_else(|| v.to_string())).unwrap_or_else(|| "5.x".to_owned());
                 return ProbeReport {
                     format: "dragonbones-json".to_owned(),
-                    format_version: value.get("version").and_then(Value::as_str).unwrap_or("5.x").to_owned(),
+                    format_version: ver,
                     family: "dragonbones".to_owned(),
                     confident: true,
-                    detail: "DragonBones JSON armature detected (F0 recognition only in batch 1)".to_owned(),
+                    detail: "DragonBones JSON armature detected (`armature` array); native armature/mesh/timeline importer enabled".to_owned(),
                 };
             }
+            if import_json_atlas::is_json_atlas(&value) {
+                return ProbeReport {
+                    format: "texture-atlas-json".to_owned(),
+                    format_version: "1".to_owned(),
+                    family: "texture-atlas".to_owned(),
+                    confident: true,
+                    detail: "Texture atlas JSON detected (`SubTexture` / `textureAtlas` / TexturePacker `frames`)".to_owned(),
+                };
+            }
+        }
+        if (trimmed.starts_with('<') || trimmed.starts_with("<?xml"))
+            && let Some(Ok(atlas)) = parse_starling_xml(trimmed)
+            && !atlas.regions.is_empty()
+        {
+            return ProbeReport {
+                format: "starling-atlas".to_owned(),
+                format_version: "starling".to_owned(),
+                family: "texture-atlas".to_owned(),
+                confident: true,
+                detail: format!("Starling/Sparrow XML `<TextureAtlas>` detected with {} SubTexture regions", atlas.regions.len()),
+            };
         }
         if looks_like_spine_atlas(trimmed) {
             return ProbeReport {
@@ -607,6 +942,21 @@ fn looks_like_spine_atlas(text: &str) -> bool {
 /// Probes an asset from disk or in-memory bytes purely by content.
 pub fn probe_asset(request: &ImportAssetRequest) -> Result<ProbeReport, Open2dError> {
     let loader = ResourceLoader::new(request)?;
+    if let Some(zip) = &loader.zip {
+        if request.entry.is_none() && zip.find_ora_stack_xml().is_some() {
+            return Ok(ProbeReport {
+                format: "ora".to_owned(),
+                format_version: "0.0.1".to_owned(),
+                family: "ora".to_owned(),
+                confident: true,
+                detail: format!("OpenRaster layered document inside `{}` (`stack.xml` present)", loader.zip_label.as_deref().unwrap_or("bundle")),
+            });
+        }
+        let (name, bytes, _) = loader.read_main(request)?;
+        let mut inner = probe_bytes(&bytes, &name);
+        inner.detail = format!("ZIP member `{name}` (from `{}`): {}", loader.zip_label.as_deref().unwrap_or("bundle"), inner.detail);
+        return Ok(inner);
+    }
     let (name, bytes, _) = loader.read_main(request)?;
     Ok(probe_bytes(&bytes, &name))
 }
@@ -699,12 +1049,35 @@ fn unpremultiply_rgba(rgba: &mut [u8]) {
 /// so strict mode is inherently atomic.
 pub fn import_asset(request: &ImportAssetRequest) -> Result<ImportAssetResult, Open2dError> {
     let loader = ResourceLoader::new(request)?;
+    if let Some(zip) = &loader.zip {
+        if request.entry.is_none() && zip.find_ora_stack_xml().is_some() {
+            let mut ora_res = import_zip::import_ora(&loader, loader.zip_label.as_deref().unwrap_or("openraster.ora"), request)?;
+            ora_res.report.notes.push(format!("OpenRaster document read directly from ZIP `{}` without disk extraction", loader.zip_label.as_deref().unwrap_or("bundle")));
+            return Ok(ora_res);
+        }
+    }
     let (name, bytes, main_dir) = loader.read_main(request)?;
     let probe = probe_bytes(&bytes, &name);
-    match probe.format.as_str() {
+    let from_zip_note = loader.zip.as_ref().map(|zip| {
+        let dir_part = if main_dir.is_empty() { String::new() } else { format!("{main_dir}/") };
+        let member_key = format!("{dir_part}{name}");
+        DependencyStatus {
+            kind: "source-archive".to_owned(),
+            path: loader.zip_label.clone().unwrap_or_else(|| "bundle.zip".to_owned()),
+            status: "embedded-member-imported".to_owned(),
+            detail: format!("Main asset imported from ZIP member `{member_key}` (members decompressed on demand from central directory; {} accessible file members)", zip.norm_keys().len()),
+        }
+    });
+    let result = match probe.format.as_str() {
         "psd" | "psb" => import_psd(&bytes, &name, &probe, request),
-        "png" => import_still_image(&bytes, &name, &probe, request),
-        "jpeg" => Err(Open2dError::invalid_input("JPEG still import is not enabled in this batch; export PNG or PSD")),
+        "png" => {
+            if let Some(seq) = try_import_png_sequence(&bytes, &name, &main_dir, &loader, request)? {
+                Ok(seq)
+            } else {
+                import_still_image(&bytes, &name, &probe, request)
+            }
+        }
+        "jpeg" | "bmp" => import_still_image(&bytes, &name, &probe, request),
         "spine-json" => {
             let text = std::str::from_utf8(&bytes)
                 .map_err(|error| Open2dError::invalid_input(format!("Spine JSON is not UTF-8: {error}")))?;
@@ -773,40 +1146,57 @@ pub fn import_asset(request: &ImportAssetRequest) -> Result<ImportAssetResult, O
             import_live2d_sidecar(kind, text, &name, request)
         }
         "dragonbones-json" => {
-            if request.strict {
-                return Err(Open2dError::invalid_input("DragonBones JSON is F0-recognized only in batch 1; strict mode requires a supported importer"));
+            let text = std::str::from_utf8(&bytes)
+                .map_err(|error| Open2dError::invalid_input(format!("DragonBones JSON is not UTF-8: {error}")))?;
+            let val: Value = serde_json::from_str(text)
+                .map_err(|error| Open2dError::invalid_input(format!("DragonBones JSON parse failed: {error}")))?;
+            import_db::import_dragonbones(&val, &name, &main_dir, &loader, request)
+        }
+        "texture-atlas-json" => {
+            let text = std::str::from_utf8(&bytes)
+                .map_err(|error| Open2dError::invalid_input(format!("Texture atlas JSON is not UTF-8: {error}")))?;
+            let val: Value = serde_json::from_str(text)
+                .map_err(|error| Open2dError::invalid_input(format!("Texture atlas JSON parse failed: {error}")))?;
+            match parse_json_atlas_value(&val) {
+                Some(Ok(atlas)) => import_texture_atlas_data(&atlas, &name, &main_dir, "texture-atlas-json", &loader, request),
+                Some(Err(e)) => Err(Open2dError::invalid_input(format!("Texture atlas JSON region error: {e}"))),
+                None => Err(Open2dError::invalid_input("Texture atlas JSON has no valid SubTexture/frame regions")),
             }
-            let mut project = new_project(&name, request.width.unwrap_or(1024), request.height.unwrap_or(1024), request.fps.unwrap_or(24), 1, false)?;
-            project.name = name.clone();
-            let mut losses = Vec::new();
-            add_loss(&mut losses, "dragonbones-not-imported", "DragonBones animation", "dragonbones-json", "F0 content recognition only in batch 1; armature/timeline conversion scheduled for batch 3");
-            let achieved = ["F0"];
-            Ok(ImportAssetResult {
-                project,
-                report: ImportReport {
-                    format: "dragonbones-json".to_owned(),
-                    format_version: probe.format_version,
-                    achieved_level: "F0".to_owned(),
-                    levels: levels_for(&achieved),
-                    losses,
-                    source_map: BTreeMap::new(),
-                    dependencies: Vec::new(),
-                    animations: Vec::new(),
-                    layers_created: 0,
-                    parameters_created: 0,
-                    assets_created: 0,
-                    verified_roundtrip: false,
-                    notes: vec!["DragonBones JSON recognized by content (`armature` + `frameRate`)".to_owned()],
-                },
-            })
+        }
+        "starling-atlas" => {
+            let text = std::str::from_utf8(&bytes)
+                .map_err(|error| Open2dError::invalid_input(format!("Starling XML is not UTF-8: {error}")))?;
+            match parse_starling_xml(text) {
+                Some(Ok(atlas)) => import_texture_atlas_data(&atlas, &name, &main_dir, "starling-atlas", &loader, request),
+                Some(Err(e)) => Err(Open2dError::invalid_input(format!("Starling XML parse failed: {e}"))),
+                None => Err(Open2dError::invalid_input("Not a Starling `<TextureAtlas>` XML document")),
+            }
+        }
+        "ora" => {
+            if loader.zip.is_some() {
+                import_zip::import_ora(&loader, &name, request)
+            } else if import_zip::is_zip_magic(&bytes) {
+                let owned_loader = ResourceLoader { root: None, resources: BTreeMap::new(), zip: Some(ZipStore::open(bytes.clone())?), zip_label: Some(name.clone()) };
+                import_zip::import_ora(&owned_loader, &name, request)
+            } else {
+                Err(Open2dError::invalid_input("ORA OpenRaster document must be a ZIP container with stack.xml"))
+            }
         }
         "open2d-project" => Err(Open2dError::invalid_input(
             "Input is already a native Open2D project JSON; use Project.open() instead of importAsset()",
         )),
         other => Err(Open2dError::invalid_input(format!(
-            "Unsupported or unrecognized content for `{name}` (detected `{other}`). Supported: PSD/PSB, Spine JSON/`.skel` (4.0–4.2, `.atlas`), Live2D `.model3.json`/`.motion3.json`/`.exp3.json` family and `.moc3` (F0). Extension is ignored."
+            "Unsupported or unrecognized content for `{name}` (detected `{other}`). Supported: PSD/PSB, PNG/JPEG/BMP stills & PNG sequences, Spine JSON/`.skel` (3.7/4.0/4.1/4.2) & `.atlas`, DragonBones JSON armatures, ORA OpenRaster, Starling/TexturePacker texture atlases, Live2D JSON family, and `.zip` asset bundles containing them. Extension is ignored."
         ))),
+    };
+    let mut result = result?;
+    if let Some(dep) = from_zip_note {
+        if result.report.format != "ora" {
+            result.report.dependencies.push(dep);
+        }
+        result.report.notes.push("ZIP bundle main asset imported via Boost `data-binary-zip` central-directory index with lazy per-member decompression (no full-archive extraction to disk); pass `entry` to import a different member".to_owned());
     }
+    Ok(result)
 }
 
 // ---------------------------------------------------------------------------
@@ -988,7 +1378,8 @@ fn import_psd(bytes: &[u8], name: &str, probe: &ProbeReport, request: &ImportAss
 // ---------------------------------------------------------------------------
 
 fn import_still_image(bytes: &[u8], name: &str, probe: &ProbeReport, request: &ImportAssetRequest) -> Result<ImportAssetResult, Open2dError> {
-    let (w, h, rgba) = decode_png_rgba(bytes)?;
+    let (w, h, rgba) = import_json_atlas::decode_still_bytes(bytes)
+        .map_err(Open2dError::invalid_input)?;
     let width = request.width.unwrap_or(w).max(1);
     let height = request.height.unwrap_or(h).max(1);
     let fps = request.fps.unwrap_or(24).clamp(1, 120);
@@ -1040,6 +1431,172 @@ fn import_still_image(bytes: &[u8], name: &str, probe: &ProbeReport, request: &I
             notes: vec![format!("Decoded still image {}x{} placed at canvas origin (0,0)", w, h)],
         },
     })
+}
+
+fn split_png_sequence_stem(stem: &str) -> Option<(&str, &str)> {
+    let bytes = stem.as_bytes();
+    let mut end = bytes.len();
+    while end > 0 && bytes[end - 1].is_ascii_digit() {
+        end -= 1;
+    }
+    if end == bytes.len() {
+        return None;
+    }
+    let digits = &stem[end..];
+    let prefix = &stem[..end];
+    if digits.len() > 9 {
+        return None;
+    }
+    Some((prefix, digits))
+}
+
+fn try_import_png_sequence(
+    main_bytes: &[u8],
+    name: &str,
+    main_dir: &str,
+    loader: &ResourceLoader,
+    request: &ImportAssetRequest,
+) -> Result<Option<ImportAssetResult>, Open2dError> {
+    let base = name.rsplit(['/', '\\']).next().unwrap_or(name);
+    let stem = base.strip_suffix(".png").or_else(|| base.strip_suffix(".PNG")).unwrap_or(base);
+    let Some((prefix, digits)) = split_png_sequence_stem(stem) else { return Ok(None); };
+    let digit_len = digits.len();
+
+    let mut found: Vec<(u32, String)> = Vec::new();
+    for fname in loader.list_sibling_names(main_dir) {
+        let lower = fname.to_ascii_lowercase();
+        if !lower.ends_with(".png") { continue; }
+        let fstem = &fname[..fname.len() - 4];
+        if !fstem.starts_with(prefix) { continue; }
+        let mid = &fstem[prefix.len()..];
+        if mid.len() != digit_len || mid.is_empty() || !mid.bytes().all(|b| b.is_ascii_digit()) { continue; }
+        if let Ok(num) = mid.parse::<u32>() {
+            found.push((num, fname));
+        }
+    }
+    found.sort_by_key(|(n, _)| *n);
+    found.dedup_by_key(|(n, _)| *n);
+    if found.len() < 2 {
+        return Ok(None);
+    }
+
+    // Include the requested main bytes if it is not already present by exact name (e.g. bytesBase64 with custom name).
+    let mut frames_data: Vec<(String, u32, u32, Vec<u8>)> = Vec::new();
+    let mut skipped = 0usize;
+    for (num, fname) in &found {
+        let loaded = if fname == base {
+            Some((fname.clone(), main_bytes.to_vec()))
+        } else {
+            loader.read_rel(main_dir, fname)
+        };
+        let Some((_, bytes)) = loaded else {
+            skipped += 1;
+            continue;
+        };
+        let Ok((w, h, rgba)) = decode_png_rgba(&bytes) else {
+            if request.strict {
+                return Err(Open2dError::invalid_input(format!("Strict PNG sequence import: frame `{fname}` failed PNG decode")));
+            }
+            skipped += 1;
+            continue;
+        };
+        let _ = num;
+        frames_data.push((fname.clone(), w, h, rgba));
+    }
+    if frames_data.len() < 2 {
+        return Ok(None);
+    }
+
+    let max_w = frames_data.iter().map(|(_, w, _, _)| *w).max().unwrap_or(64);
+    let max_h = frames_data.iter().map(|(_, _, h, _)| *h).max().unwrap_or(64);
+    let width = request.width.unwrap_or(max_w).max(1);
+    let height = request.height.unwrap_or(max_h).max(1);
+    let fps = request.fps.unwrap_or(24).clamp(1, 120);
+    let n_frames = frames_data.len();
+    let duration_frames = request.duration_frames.unwrap_or(n_frames as u32).max(1);
+    let mut project = new_project(name, width, height, fps, duration_frames, true)?;
+    project.name = name.to_owned();
+
+    let mut assets = Vec::with_capacity(n_frames);
+    let mut elements = Vec::with_capacity(n_frames);
+    let mut elem_ids = Vec::with_capacity(n_frames);
+    for (i, (_fname, w, h, rgba)) in frames_data.iter().enumerate() {
+        let aid = format!("seq-asset-{i}");
+        let eid = format!("seq-elem-{i}");
+        assets.push(BitmapAsset { id: aid.clone(), width: *w, height: *h, rgba: rgba.clone() });
+        elements.push(Element::Bitmap {
+            id: eid.clone(),
+            asset: aid,
+            x: 0.0,
+            y: 0.0,
+            width: *w as f32,
+            height: *h as f32,
+        });
+        elem_ids.push(eid);
+    }
+    let frames: Vec<Option<String>> = (0..duration_frames)
+        .map(|f| Some(elem_ids[(f as usize) % n_frames].clone()))
+        .collect();
+    let layer = Layer {
+        id: "seq-layer-0".to_owned(),
+        name: format!("{prefix}sequence ({} frames)", n_frames),
+        order: 0,
+        frames,
+        transform: Transform::default(),
+        opacity: 1.0,
+        tween: None,
+        mask: None,
+        binding: None,
+        visible: true,
+        deformers: Vec::new(),
+        secondary: false,
+    };
+    project.assets = assets;
+    project.components[0].elements = elements;
+    project.components[0].layers = vec![layer];
+
+    let seq_nums: Vec<u32> = found.iter().map(|(n, _)| *n).collect();
+    let min_seq = *seq_nums.first().unwrap_or(&0);
+    let max_seq = *seq_nums.last().unwrap_or(&0);
+    let missing_nums = (max_seq - min_seq + 1).saturating_sub(seq_nums.len() as u32);
+
+    verify_roundtrip(&project)?;
+    let mut source_map = BTreeMap::new();
+    for (i, (fname, _, _, _)) in frames_data.iter().enumerate() {
+        source_map.insert(format!("png-sequence:frame:{fname}"), elem_ids[i].clone());
+    }
+    source_map.insert("png-sequence:layer".to_owned(), "seq-layer-0".to_owned());
+    Ok(Some(ImportAssetResult {
+        project,
+        report: ImportReport {
+            format: "png".to_owned(),
+            format_version: "png-sequence".to_owned(),
+            achieved_level: "F4".to_owned(),
+            levels: levels_for(&["F0", "F1", "F3", "F4"]),
+            losses: Vec::new(),
+            source_map,
+            dependencies: Vec::new(),
+            animations: Vec::new(),
+            layers_created: 1,
+            parameters_created: 0,
+            assets_created: n_frames,
+            verified_roundtrip: true,
+            notes: vec![
+                format!("PNG sequence frame animation (T1-Seq): filename pattern `^{}([0-9]{{{digit_len}}})\\.png$`, frame index range {min_seq}..={max_seq}, {n_frames} consecutive frames decoded (missing index slots: {missing_nums}, unreadable skipped: {skipped}), loop span {duration_frames} frames in a single Layer.frames track", regex_escape_simple(prefix)),
+            ],
+        },
+    }))
+}
+
+fn regex_escape_simple(text: &str) -> String {
+    let mut out = String::new();
+    for ch in text.chars() {
+        if matches!(ch, '.' | '+' | '*' | '?' | '(' | ')' | '[' | ']' | '{' | '}' | '^' | '$' | '|' | '\\') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
 }
 
 fn import_standalone_atlas(
@@ -1547,7 +2104,7 @@ fn import_spine(
     let group = spine_group(&version);
     if group == "unknown" {
         if request.strict {
-            return Err(Open2dError::invalid_input(format!("Spine version `{version}` not recognized into 3.6–3.8 or 4.0–4.2 groups")));
+            return Err(Open2dError::invalid_input(format!("Spine version `{version}` not recognized into 3.5–3.8 or 4.0–4.2 groups")));
         }
     }
 

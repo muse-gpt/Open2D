@@ -1,0 +1,795 @@
+//! Batch-2 format tests: ZIP bundle direct import, ORA OpenRaster, DragonBones JSON,
+//! PNG sequences, JPEG/BMP stills, and JSON/Starling texture atlases.
+//! All fixtures are hermetic (generated in-memory or in per-test temp directories).
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+
+use data_binary_zip::{ZipEntry, ZipWriter};
+use open2d::import::{ImportAssetRequest, encode_base64, import_asset, probe_asset};
+use open2d::{LayerDeformer, Project, render_frame, render_png};
+use serde_json::{Value, json};
+
+fn decode_b64(s: &str) -> Vec<u8> {
+    // Reuse standard base64 decoding via open2d's dependency-free helper by round-trip:
+    // open2d exposes encode_base64, decode manually for test fixtures.
+    let clean: String = s.chars().filter(|c| !c.is_whitespace()).collect();
+    let table = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = Vec::new();
+    let mut acc: u32 = 0;
+    let mut bits = 0u32;
+    for ch in clean.bytes() {
+        if ch == b'=' { break; }
+        let Some(pos) = table.iter().position(|&t| t == ch) else { continue };
+        acc = (acc << 6) | pos as u32;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+        }
+    }
+    out
+}
+
+fn make_rgba_png(w: u32, h: u32, mut pixel: impl FnMut(u32, u32) -> [u8; 4]) -> Vec<u8> {
+    // Use Boost PNG encoder through Open2D's canvas/project? Simpler: write a minimal uncompressed
+    // deflate PNG directly (valid PNG with stored deflate blocks + CRC/Adler32).
+    let raw_len = (w as usize * 4 + 1) * (h as usize);
+    let mut raw = Vec::with_capacity(raw_len);
+    for y in 0..h {
+        raw.push(0u8); // filter None
+        for x in 0..w {
+            raw.extend_from_slice(&pixel(x, y));
+        }
+    }
+    let mut idat = Vec::new();
+    // zlib header (deflate, 32K window, no preset dict, fastest)
+    idat.extend_from_slice(&[0x78, 0x01]);
+    let mut offset = 0usize;
+    while offset < raw.len() {
+        let chunk = (raw.len() - offset).min(65535);
+        let is_last = offset + chunk == raw.len();
+        idat.push(if is_last { 1u8 } else { 0u8 });
+        idat.extend_from_slice(&(chunk as u16).to_le_bytes());
+        idat.extend_from_slice(&(!(chunk as u16)).to_le_bytes());
+        idat.extend_from_slice(&raw[offset..offset + chunk]);
+        offset += chunk;
+    }
+    // Adler32
+    let mut a: u32 = 1;
+    let mut b: u32 = 0;
+    for &byte in &raw {
+        a = (a + byte as u32) % 65521;
+        b = (b + a) % 65521;
+    }
+    idat.extend_from_slice(&((b << 16) | a).to_be_bytes());
+
+    let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
+    let ihdr = |out: &mut Vec<u8>| {
+        let mut body = Vec::new();
+        body.extend_from_slice(&w.to_be_bytes());
+        body.extend_from_slice(&h.to_be_bytes());
+        body.extend_from_slice(&[8, 6, 0, 0, 0]);
+        write_chunk(out, b"IHDR", &body);
+    };
+    ihdr(&mut out);
+    write_chunk(&mut out, b"IDAT", &idat);
+    write_chunk(&mut out, b"IEND", &[]);
+    out
+}
+
+fn crc32(data: &[u8]) -> u32 {
+    let mut crc = 0xffff_ffffu32;
+    for &b in data {
+        crc ^= b as u32;
+        for _ in 0..8 {
+            crc = if crc & 1 != 0 { (crc >> 1) ^ 0xedb8_8320 } else { crc >> 1 };
+        }
+    }
+    !crc
+}
+
+fn write_chunk(out: &mut Vec<u8>, tag: &[u8; 4], data: &[u8]) {
+    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    out.extend_from_slice(tag);
+    out.extend_from_slice(data);
+    let mut crc_data = tag.to_vec();
+    crc_data.extend_from_slice(data);
+    out.extend_from_slice(&crc32(&crc_data).to_be_bytes());
+}
+
+fn make_bmp_2x2() -> Vec<u8> {
+    // 2x2 24-bit BMP: bottom-up rows. Logical top-left = red, top-right = green,
+    // bottom-left = blue, bottom-right = white. Padded to 8-byte rows.
+    let mut v = Vec::new();
+    let file_size = 54 + 16u32;
+    v.extend_from_slice(b"BM");
+    v.extend_from_slice(&file_size.to_le_bytes());
+    v.extend_from_slice(&[0, 0, 0, 0]);
+    v.extend_from_slice(&54u32.to_le_bytes());
+    v.extend_from_slice(&40u32.to_le_bytes());
+    v.extend_from_slice(&2i32.to_le_bytes());
+    v.extend_from_slice(&2i32.to_le_bytes());
+    v.extend_from_slice(&1u16.to_le_bytes());
+    v.extend_from_slice(&24u16.to_le_bytes());
+    v.extend_from_slice(&[0; 24]); // compression + resolution + palette
+    // Bottom row: blue (BGR 255,0,0), white (255,255,255)
+    v.extend_from_slice(&[255, 0, 0, 255, 255, 255, 0, 0]);
+    // Top row: red (0,0,255), green (0,255,0)
+    v.extend_from_slice(&[0, 0, 255, 0, 255, 0, 0, 0]);
+    v
+}
+
+fn make_zip(entries: Vec<ZipEntry>) -> Vec<u8> {
+    let mut w = ZipWriter::new();
+    for e in entries {
+        w.push(e);
+    }
+    w.into_bytes().expect("zip write")
+}
+
+fn temp_dir(tag: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("open2d-b2-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn pixel_at(rgba: &[u8], width: u32, x: u32, y: u32) -> [u8; 4] {
+    let o = ((y * width + x) as usize) * 4;
+    [rgba[o], rgba[o + 1], rgba[o + 2], rgba[o + 3]]
+}
+
+fn save_render_png(name: &str, png_bytes: &[u8]) -> PathBuf {
+    let dir = std::env::temp_dir().join("open2d-b2-renders");
+    std::fs::create_dir_all(&dir).unwrap();
+    let p = dir.join(format!("{name}.png"));
+    std::fs::write(&p, png_bytes).unwrap();
+    p
+}
+
+fn spine_fixture_json() -> String {
+    json!({
+        "skeleton": { "spine": "4.1.0", "x": -20, "y": -20, "width": 40, "height": 40, "images": "" },
+        "bones": [ { "name": "root", "length": 20 }, { "name": "arm", "parent": "root", "x": 0, "y": 0 } ],
+        "slots": [ { "name": "slotA", "bone": "arm", "attachment": "quadA" } ],
+        "skins": [ { "name": "default", "attachments": {
+            "slotA": { "quadA": { "type": "region", "width": 24, "height": 24, "path": "partA" } }
+        } } ],
+        "animations": { "idle": { "bones": { "arm": { "rotate": [ { "time": 0, "value": 0 }, { "time": 1, "value": 45 } ] } } } }
+    }).to_string()
+}
+
+// ---------------------------------------------------------------------------
+// JPEG / BMP
+// ---------------------------------------------------------------------------
+
+#[test]
+fn jpeg_and_bmp_still_import_decode_and_render() {
+    let bmp = make_bmp_2x2();
+    let p_bmp = probe_asset(&ImportAssetRequest { name: Some("pix.dat".to_owned()), bytes_base64: Some(encode_base64(&bmp)), ..ImportAssetRequest::default() }).unwrap();
+    assert_eq!(p_bmp.format, "bmp");
+    assert!(p_bmp.confident);
+    let r_bmp = import_asset(&ImportAssetRequest { name: Some("pix.bmp".to_owned()), bytes_base64: Some(encode_base64(&bmp)), strict: true, ..ImportAssetRequest::default() }).unwrap();
+    assert_eq!(r_bmp.report.format, "bmp");
+    assert_eq!(r_bmp.report.achieved_level, "F4");
+    assert_eq!(r_bmp.project.assets[0].width, 2);
+    assert_eq!(pixel_at(&r_bmp.project.assets[0].rgba, 2, 0, 0)[0..3], [255, 0, 0], "top-left red");
+    assert_eq!(pixel_at(&r_bmp.project.assets[0].rgba, 2, 0, 1)[0..3], [0, 0, 255], "bottom-left blue");
+
+    const SAMPLE_JPEG_B64: &str = "/9j/4AAQSkZJRgABAQEAYABgAAD/2wBDAAIBAQEBAQIBAQECAgICAgQDAgICAgUEBAMEBgUGBgYFBgYGBwkIBgcJBwYGCAsICQoKCgoKBggLDAsKDAkKCgr/2wBDAQICAgICAgUDAwUKBwYHCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgr/wAARCAAgACADASIAAhEBAxEB/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/8QAHwEAAwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAECAxEEBSExBhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3uLm6wsPExcbHyMnK0tPU1dbX2Nna4uPk5ebn6Onq8vP09fb3+Pn6/9oADAMBAAIRAxEAPwD4vooor+Uz/fwKKKKAPkOiiiv+qg/5rwooooA//9k=";
+    let jpeg = decode_b64(SAMPLE_JPEG_B64);
+    let p_jpg = probe_asset(&ImportAssetRequest { name: Some("x.bin".to_owned()), bytes_base64: Some(encode_base64(&jpeg)), ..ImportAssetRequest::default() }).unwrap();
+    assert_eq!(p_jpg.format, "jpeg", "probe should recognize JPEG magic");
+    let r_jpg = import_asset(&ImportAssetRequest { name: Some("x.jpg".to_owned()), bytes_base64: Some(encode_base64(&jpeg)), strict: true, ..ImportAssetRequest::default() }).unwrap();
+    assert_eq!(r_jpg.report.format, "jpeg");
+    assert_eq!(r_jpg.report.achieved_level, "F4");
+    let asset = &r_jpg.project.assets[0];
+    assert_eq!((asset.width, asset.height), (32, 32));
+    let top_px = pixel_at(&asset.rgba, 32, 16, 4);
+    let bot_px = pixel_at(&asset.rgba, 32, 16, 28);
+    assert!(top_px[0] > 200 && top_px[2] < 60, "JPEG top should decode red, got {top_px:?}");
+    assert!(bot_px[2] > 200 && bot_px[0] < 60, "JPEG bottom should decode blue, got {bot_px:?}");
+}
+
+// ---------------------------------------------------------------------------
+// ZIP bundle direct import
+// ---------------------------------------------------------------------------
+
+#[test]
+fn zip_bundle_direct_import_lazy_members_entry_and_path_safety() {
+    let page = make_rgba_png(32, 32, |_, _| [120, 200, 60, 255]);
+    let atlas_text = "page.png\nsize: 32,32\nformat: RGBA8888\nfilter: Linear,Linear\nrepeat: none\npartA\n  xy: 4, 4\n  size: 24, 24\n  orig: 24, 24\n  offset: 0, 0\n  index: -1\n";
+    let mut entries = vec![
+        ZipEntry::deflated("charA/hero.json", spine_fixture_json().into_bytes()),
+        ZipEntry::deflated("charA/hero.atlas", atlas_text.as_bytes().to_vec()),
+        ZipEntry::deflated("charA/page.png", page.clone()),
+        ZipEntry::stored("../evil_escape.png", page.clone()),
+        ZipEntry::stored("C:/drive_abs.png", page.clone()),
+    ];
+    for i in 0..80 {
+        entries.push(ZipEntry::deflated(format!("images/extra_{i:03}.png"), make_rgba_png(32, 32, |x, y| [(x * 8) as u8, (y * 8) as u8, 100, 255])));
+    }
+    let zip_bytes = make_zip(entries);
+    let dir = temp_dir("zip-import");
+    let zip_path = dir.join("bundle.zip");
+    std::fs::write(&zip_path, &zip_bytes).unwrap();
+
+    let probe = probe_asset(&ImportAssetRequest { path: Some(zip_path.to_string_lossy().into_owned()), ..ImportAssetRequest::default() }).unwrap();
+    assert_eq!(probe.format, "spine-json", "probe through ZIP bundle: {}", probe.detail);
+
+    let res = import_asset(&ImportAssetRequest {
+        path: Some(zip_path.to_string_lossy().into_owned()),
+        strict: true,
+        ..ImportAssetRequest::default()
+    }).expect("zip main asset import");
+    assert_eq!(res.report.format, "spine-json");
+    assert!(res.report.achieved_level == "F4", "levels: {:?}", res.report.levels);
+    assert!(res.report.levels.iter().any(|l| l.level == "F1" && l.status == "achieved"), "F1 achieved");
+    assert!(res.report.dependencies.iter().any(|d| d.kind == "source-archive"));
+    assert!(res.project.assets.iter().any(|a| a.width == 24 || a.rgba.len() > 64), "atlas sub-region extracted");
+
+    // Specific entry selection: import a specific PNG member inside the ZIP.
+    let png_res = import_asset(&ImportAssetRequest {
+        path: Some(zip_path.to_string_lossy().into_owned()),
+        entry: Some("charA/page.png".to_owned()),
+        strict: true,
+        ..ImportAssetRequest::default()
+    }).expect("zip entry png");
+    assert_eq!(png_res.report.format, "png");
+    assert_eq!(png_res.project.assets.len(), 1);
+
+    // Non-existent or traversal entries fail atomically with Err.
+    for bad_entry in ["../evil_escape.png", "C:/drive_abs.png", "missing/does-not-exist.json"] {
+        let r = import_asset(&ImportAssetRequest {
+            path: Some(zip_path.to_string_lossy().into_owned()),
+            entry: Some(bad_entry.to_owned()),
+            strict: false,
+            ..ImportAssetRequest::default()
+        });
+        assert!(r.is_err(), "entry `{bad_entry}` must fail atomically");
+    }
+
+    // In-memory ZIP bytes work too.
+    let mem_res = import_asset(&ImportAssetRequest {
+        name: Some("mem-bundle.zip".to_owned()),
+        bytes_base64: Some(encode_base64(&zip_bytes)),
+        entry: Some("charA/hero.json".to_owned()),
+        strict: true,
+        ..ImportAssetRequest::default()
+    }).expect("in-memory zip bytes");
+    assert_eq!(mem_res.report.format, "spine-json");
+
+    // Pure editor .spine files are not runtime assets and report clearly.
+    let only_spine = make_zip(vec![
+        ZipEntry::stored("editor/project.spine", vec![0xec, 0x7d, 0x09, 0x58, 0x00, 0x11, 0x22]),
+        ZipEntry::stored("tools/tool.exe", vec![b'M', b'Z', 0x90, 0x00]),
+    ]);
+    let r_none = import_asset(&ImportAssetRequest {
+        name: Some("editor-only.zip".to_owned()),
+        bytes_base64: Some(encode_base64(&only_spine)),
+        strict: true,
+        ..ImportAssetRequest::default()
+    });
+    assert!(r_none.is_err(), "editor .spine only zip must error instead of faking import");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------------------
+// ORA OpenRaster
+// ---------------------------------------------------------------------------
+
+#[test]
+fn ora_layers_compose_in_correct_z_order_and_strict_missing_src_errors() {
+    // OpenRaster XML order is TOP first. Top layer = red square on upper-left 16x16; bottom = blue full canvas.
+    let red = make_rgba_png(16, 16, |_, _| [255, 0, 0, 255]);
+    let blue = make_rgba_png(32, 32, |_, _| [0, 0, 255, 255]);
+    let stack_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<image w="32" h="32" xres="72" yres="72" version="0.0.3">
+  <stack name="root">
+    <layer name="TopRed" src="data/top.png" x="0" y="0" opacity="1.0" visibility="visible"/>
+    <stack name="group" opacity="1.0">
+      <layer name="BottomBlue" src="data/bottom.png" x="0" y="0" composite-op="svg:multiply"/>
+    </stack>
+  </stack>
+</image>"#;
+    let mut zw = ZipWriter::new();
+    zw.push(ZipEntry::deflated("stack.xml", stack_xml.as_bytes().to_vec()));
+    zw.push(ZipEntry::deflated("data/top.png", red));
+    zw.push(ZipEntry::deflated("data/bottom.png", blue));
+    let ora_bytes = make_zip(zw.entries().to_vec());
+
+    let dir = temp_dir("ora");
+    let ora_path = dir.join("sample.ora");
+    std::fs::write(&ora_path, &ora_bytes).unwrap();
+
+    let probe = probe_asset(&ImportAssetRequest { path: Some(ora_path.to_string_lossy().into_owned()), ..ImportAssetRequest::default() }).unwrap();
+    assert_eq!(probe.format, "ora");
+
+    let res = import_asset(&ImportAssetRequest {
+        path: Some(ora_path.to_string_lossy().into_owned()),
+        strict: true,
+        ..ImportAssetRequest::default()
+    }).expect("ORA import");
+    assert_eq!(res.report.format, "ora");
+    assert_eq!(res.report.achieved_level, "F4");
+    let layers = &res.project.components[0].layers;
+    assert_eq!(layers.len(), 2);
+    let top = layers.iter().find(|l| l.name == "TopRed").unwrap();
+    let bottom = layers.iter().find(|l| l.name == "BottomBlue").unwrap();
+    assert!(bottom.order < top.order, "bottom order {} must be < top order {}", bottom.order, top.order);
+
+    let frame = render_frame(&res.project, 0).unwrap();
+    let tl = pixel_at(&frame.pixels, frame.width, 8, 8);
+    let br = pixel_at(&frame.pixels, frame.width, 26, 26);
+    assert_eq!(tl[0..3], [255, 0, 0], "top-left (covered by top red layer) must render red, got {tl:?}");
+    assert_eq!(br[0..3], [0, 0, 255], "bottom-right (uncovered blue bottom layer) must render blue, got {br:?}");
+    let png = render_png(&res.project, 0).unwrap();
+    save_render_png("ora-layer-order", &png);
+    assert!(res.report.losses.iter().any(|l| l.code == "blend-mode-normalized"));
+
+    // Strict mode fails atomically when a referenced layer PNG is absent.
+    let mut zw_bad = ZipWriter::new();
+    zw_bad.push(ZipEntry::deflated("stack.xml", stack_xml.as_bytes().to_vec()));
+    zw_bad.push(ZipEntry::deflated("data/top.png", make_rgba_png(16, 16, |_, _| [255, 0, 0, 255])));
+    let bad_ora = make_zip(zw_bad.entries().to_vec());
+    let r_bad = import_asset(&ImportAssetRequest {
+        name: Some("missing.ora".to_owned()),
+        bytes_base64: Some(encode_base64(&bad_ora)),
+        strict: true,
+        ..ImportAssetRequest::default()
+    });
+    assert!(r_bad.is_err(), "strict ORA with missing PNG must fail");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------------------
+// PNG sequence frame batch (T1-Seq)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn png_sequence_merges_into_one_layer_and_renders_ordered_frames() {
+    let dir = temp_dir("png-seq");
+    let colors = [[255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255], [255, 255, 0, 255]];
+    let seqs = [(0u32, 0usize), (1, 1), (2, 2), (4, 3)];
+    for (num, cidx) in seqs {
+        let png = make_rgba_png(16, 16, move |_, _| colors[cidx]);
+        std::fs::write(dir.join(format!("walk_{num:02}.png")), png).unwrap();
+    }
+    // A single unrelated numeric PNG must NOT merge into the sequence.
+    let solo = make_rgba_png(8, 8, |_, _| [10, 20, 30, 255]);
+    std::fs::write(dir.join("solo_01.png"), &solo).unwrap();
+
+    let res = import_asset(&ImportAssetRequest {
+        path: Some(dir.join("walk_01.png").to_string_lossy().into_owned()),
+        strict: true,
+        ..ImportAssetRequest::default()
+    }).expect("png sequence import");
+    assert_eq!(res.report.format, "png");
+    assert_eq!(res.report.layers_created, 1, "sequence must merge into a single Layer");
+    assert_eq!(res.report.assets_created, 4);
+    assert_eq!(res.project.duration_frames, 4);
+    let frames = &res.project.components[0].layers[0].frames;
+    assert_eq!(frames.len(), 4);
+    assert!(frames.windows(2).all(|w| w[0] != w[1]), "each sequence frame switches element");
+
+    for (f, expected_rgb) in [[255, 0, 0], [0, 255, 0], [0, 0, 255], [255, 255, 0]].iter().enumerate() {
+        let fr = render_frame(&res.project, f as u32).unwrap();
+        assert_eq!(pixel_at(&fr.pixels, fr.width, 8, 8)[0..3], *expected_rgb, "frame {f} color mismatch");
+    }
+    assert!(res.report.notes.iter().any(|n| n.contains("0..=4") && n.contains("missing index slots: 1")), "notes report range & missing: {:?}", res.report.notes);
+
+    let solo_res = import_asset(&ImportAssetRequest {
+        path: Some(dir.join("solo_01.png").to_string_lossy().into_owned()),
+        strict: true,
+        ..ImportAssetRequest::default()
+    }).unwrap();
+    assert_eq!(solo_res.report.assets_created, 1, "isolated numeric-named PNG must not be merged");
+    assert!(!solo_res.report.notes.iter().any(|n| n.contains("T1-Seq")));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------------------
+// Texture atlases (JSON SubTexture rotated/trimmed, TexturePacker, Starling XML)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn json_and_starling_atlas_rotated_trim_pixel_restoration() {
+    // Page 32x32. Packed block for rotated region at (x=4,y=4), packed 3x2 (packed_w=3, packed_h=2):
+    // upright is 2x3: rows [R,G], [B,Y], [C,M].
+    // Our rotation unpack: (ix,iy) -> original (ox=iy, oy=packed_w-1-ix) -> packed rows [C,B,R] and [M,Y,G].
+    let r = [255, 0, 0, 255];
+    let g = [0, 255, 0, 255];
+    let b = [0, 0, 255, 255];
+    let y = [255, 255, 0, 255];
+    let c = [0, 255, 255, 255];
+    let m = [255, 0, 255, 255];
+    let packed_rows = [[c, b, r], [m, y, g]];
+    let page = make_rgba_png(32, 32, |x, py| {
+        if x >= 4 && x < 7 && py >= 4 && py < 6 {
+            packed_rows[(py - 4) as usize][(x - 4) as usize]
+        } else if x >= 16 && x < 20 && py >= 4 && py < 8 {
+            [50, 150, 200, 255]
+        } else {
+            [0, 0, 0, 0]
+        }
+    });
+    let page_name = "page.png";
+    let atlas_json = json!({
+        "imagePath": page_name,
+        "SubTexture": [
+            { "name": "hero", "x": 4, "y": 4, "width": 3, "height": 2, "rotated": true, "frameWidth": 5, "frameHeight": 6, "frameX": -2, "frameY": -1 },
+            { "name": "star", "x": 16, "y": 4, "width": 4, "height": 4 }
+        ]
+    }).to_string();
+
+    let mut resources = BTreeMap::new();
+    resources.insert(page_name.to_owned(), encode_base64(&page));
+    let p = probe_asset(&ImportAssetRequest { name: Some("tex.json".to_owned()), bytes_base64: Some(encode_base64(atlas_json.as_bytes())), resources_base64: resources.clone(), ..ImportAssetRequest::default() }).unwrap();
+    assert_eq!(p.format, "texture-atlas-json");
+
+    let res = import_asset(&ImportAssetRequest {
+        name: Some("hero_tex.json".to_owned()),
+        bytes_base64: Some(encode_base64(atlas_json.as_bytes())),
+        resources_base64: resources.clone(),
+        strict: true,
+        ..ImportAssetRequest::default()
+    }).expect("atlas json import");
+    assert_eq!(res.report.format, "texture-atlas-json");
+    assert_eq!(res.report.achieved_level, "F4");
+    assert_eq!(res.report.layers_created, 2);
+    assert!(res.report.levels.iter().any(|l| l.level == "F1" && l.status == "achieved"));
+    // Find 5x6 hero asset (untrimmed original canvas).
+    let hero_asset = res.project.assets.iter().find(|a| a.width == 5 && a.height == 6).expect("hero 5x6 untrimmed canvas");
+    assert_eq!(pixel_at(&hero_asset.rgba, 5, 2, 1), r, "unrotated (0,0) at trimmed offset (2,1)");
+    assert_eq!(pixel_at(&hero_asset.rgba, 5, 3, 1), g, "unrotated (1,0)");
+    assert_eq!(pixel_at(&hero_asset.rgba, 5, 2, 2), b, "unrotated (0,1)");
+    assert_eq!(pixel_at(&hero_asset.rgba, 5, 3, 2), y, "unrotated (1,1)");
+    assert_eq!(pixel_at(&hero_asset.rgba, 5, 2, 3), c, "unrotated (0,2)");
+    assert_eq!(pixel_at(&hero_asset.rgba, 5, 3, 3), m, "unrotated (1,2)");
+    assert_eq!(pixel_at(&hero_asset.rgba, 5, 0, 0)[3], 0, "trim margin transparent");
+
+    // Starling XML with the same regions produces equivalent restored pixel canvases.
+    let starling_xml = r#"<TextureAtlas imagePath="page.png">
+        <SubTexture name="hero" x="4" y="4" width="3" height="2" rotated="true" frameWidth="5" frameHeight="6" frameX="-2" frameY="-1"/>
+        <SubTexture name="star" x="16" y="4" width="4" height="4"/>
+    </TextureAtlas>"#;
+    let px = probe_asset(&ImportAssetRequest { name: Some("tex.xml".to_owned()), bytes_base64: Some(encode_base64(starling_xml.as_bytes())), ..ImportAssetRequest::default() }).unwrap();
+    assert_eq!(px.format, "starling-atlas");
+    let sx = import_asset(&ImportAssetRequest {
+        name: Some("starling.xml".to_owned()),
+        bytes_base64: Some(encode_base64(starling_xml.as_bytes())),
+        resources_base64: resources.clone(),
+        strict: true,
+        ..ImportAssetRequest::default()
+    }).unwrap();
+    assert_eq!(sx.report.format, "starling-atlas");
+    let shero = sx.project.assets.iter().find(|a| a.width == 5 && a.height == 6).unwrap();
+    assert_eq!(pixel_at(&shero.rgba, 5, 2, 1), r);
+    assert_eq!(pixel_at(&shero.rgba, 5, 3, 3), m);
+
+    // TexturePacker `frames` map format.
+    let tp = json!({
+        "frames": {
+            "spriteA": { "frame": { "x": 16, "y": 4, "w": 4, "h": 4 }, "rotated": false, "sourceSize": { "w": 4, "h": 4 }, "spriteSourceSize": { "x": 0, "y": 0, "w": 4, "h": 4 } }
+        },
+        "meta": { "image": "page.png" }
+    }).to_string();
+    let tpr = import_asset(&ImportAssetRequest {
+        name: Some("tp.json".to_owned()),
+        bytes_base64: Some(encode_base64(tp.as_bytes())),
+        resources_base64: resources,
+        strict: true,
+        ..ImportAssetRequest::default()
+    }).unwrap();
+    assert_eq!(tpr.report.format, "texture-atlas-json");
+    assert_eq!(tpr.project.assets.len(), 1);
+    assert_eq!(pixel_at(&tpr.project.assets[0].rgba, 4, 1, 1), [50, 150, 200, 255]);
+}
+
+// ---------------------------------------------------------------------------
+// DragonBones JSON native armature import
+// ---------------------------------------------------------------------------
+
+fn dragonbones_fixture(with_textures: bool, include_armature_display: bool) -> (String, String, Vec<u8>) {
+    // Texture atlas page 64x64: `bodyFront` at (0,0) 32x32 red-orange, `bodyAlt` at (32,0) 32x32 blue, `armMesh` at (0,32) 32x32 green.
+    let page = make_rgba_png(64, 64, |x, y| {
+        if x < 32 && y < 32 { [220, 80, 30, 255] }
+        else if x >= 32 && y < 32 { [30, 80, 220, 255] }
+        else if y >= 32 && x < 32 { [40, 200, 90, 255] }
+        else { [160, 120, 200, 255] }
+    });
+    let tex_json = json!({
+        "name": "hero_tex",
+        "imagePath": "hero_tex.png",
+        "SubTexture": [
+            { "name": "bodyFront", "x": 0, "y": 0, "width": 32, "height": 32 },
+            { "name": "bodyAlt", "x": 32, "y": 0, "width": 32, "height": 32 },
+            { "name": "armMesh", "x": 0, "y": 32, "width": 32, "height": 32 }
+        ]
+    }).to_string();
+
+    // Weighted mesh 4-vertex quad for arm bone (raw bone index 1).
+    // With slotPose = identity and bonePose = identity (q_b = v_local), component rest = rest_world[arm] * v_local.
+    // Local vertices around origin (-12..12, -12..12) in slot/arm space.
+    let mut displays_arm_slot = vec![
+        json!({
+            "name": "armMesh", "type": "mesh",
+            "vertices": [-12, -12, 12, -12, 12, 12, -12, 12],
+            "uvs": [0, 0, 1, 0, 1, 1, 0, 1],
+            "triangles": [0, 1, 2, 0, 2, 3],
+            "slotPose": [1, 0, 0, 1, 0, 0],
+            "bonePose": [1, 1, 0, 0, 1, 0, 0],
+            "weights": [1, 1, 1, 1, 1, 1, 1, 1]
+        })
+    ];
+    if include_armature_display {
+        displays_arm_slot.push(json!({ "name": "childArm", "type": "armature" }));
+    }
+
+    let ske = json!({
+        "version": "5.5",
+        "frameRate": 24,
+        "name": "hero",
+        "armature": [ {
+            "name": "HeroArmature",
+            "aabb": { "x": -60, "y": -120, "width": 120, "height": 160 },
+            "bone": [
+                { "name": "root", "transform": { "x": 0, "y": 0 } },
+                { "name": "arm", "parent": "root", "transform": { "x": 0, "y": -40, "rotate": 10 } }
+            ],
+            "slot": [
+                { "name": "body", "parent": "root", "displayIndex": 0 },
+                { "name": "armSlot", "parent": "arm", "displayIndex": 0 }
+            ],
+            "skin": [ {
+                "name": "default",
+                "slot": [
+                    { "name": "body", "display": [
+                        { "name": "bodyFront", "type": "image", "pivot": { "x": 0.5, "y": 0.5 } },
+                        { "name": "bodyAlt", "type": "image" }
+                    ] },
+                    { "name": "armSlot", "display": displays_arm_slot }
+                ]
+            } ],
+            "animation": [
+                {
+                    "name": "wave",
+                    "duration": 12,
+                    "playTimes": 0,
+                    "bone": [
+                        { "name": "arm", "rotateFrame": [
+                            { "duration": 6, "rotate": 0, "tweenEasing": 0 },
+                            { "duration": 6, "rotate": 90 }
+                        ] },
+                        { "name": "root", "translateFrame": [
+                            { "duration": 6, "x": 0, "y": 0 },
+                            { "duration": 6, "x": 5, "y": -2 }
+                        ] }
+                    ],
+                    "slot": [
+                        { "name": "body", "displayFrame": [
+                            { "duration": 6, "value": 0 },
+                            { "duration": 6, "value": 1 }
+                        ] }
+                    ],
+                    "frame": [
+                        { "duration": 6, "event": { "name": "hit", "int": 1 } },
+                        { "duration": 6 }
+                    ]
+                },
+                { "name": "idle", "duration": 8 }
+            ]
+        } ]
+    });
+    let _ = with_textures;
+    (ske.to_string(), tex_json, page)
+}
+
+#[test]
+fn dragonbones_full_import_f1_f2_f4_bake_switch_and_render() {
+    let (ske_text, tex_text, page_png) = dragonbones_fixture(true, false);
+    let mut res_map = BTreeMap::new();
+    res_map.insert("hero_ske.json".to_owned(), encode_base64(ske_text.as_bytes()));
+    res_map.insert("hero_tex.json".to_owned(), encode_base64(tex_text.as_bytes()));
+    res_map.insert("hero_tex.png".to_owned(), encode_base64(&page_png));
+
+    let req = ImportAssetRequest {
+        name: Some("hero_ske.json".to_owned()),
+        bytes_base64: Some(encode_base64(ske_text.as_bytes())),
+        resources_base64: res_map,
+        animation: Some("wave".to_owned()),
+        strict: true,
+        ..ImportAssetRequest::default()
+    };
+    let probe = probe_asset(&req).unwrap();
+    assert_eq!(probe.format, "dragonbones-json");
+
+    let res = import_asset(&req).expect("DragonBones import");
+    assert_eq!(res.report.format, "dragonbones-json");
+    assert!(res.report.levels.iter().any(|l| l.level == "F1" && l.status == "achieved"), "F1 levels: {:?} losses: {:?}", res.report.levels, res.report.losses);
+    assert!(res.report.levels.iter().any(|l| l.level == "F2" && l.status == "achieved"));
+    assert_eq!(res.report.achieved_level, "F4");
+    assert!(res.report.verified_roundtrip);
+
+    let comp = &res.project.components[0];
+    let skel = comp.skeleton.as_ref().expect("skeleton imported");
+    assert_eq!(skel.bones.len(), 2);
+    assert!(!skel.pose_keys.is_empty(), "pose keys baked");
+    // Check rotation delta at last key frame vs frame 0 on arm bone.
+    let arm_bone = skel.bones.iter().find(|b| b.id.contains("arm")).unwrap();
+    let rot_f0 = skel.pose_keys[0].locals[&arm_bone.id].rotation;
+    let last = skel.pose_keys.len() - 1;
+    let rot_last = skel.pose_keys[last].locals[&arm_bone.id].rotation;
+    assert!((rot_last - rot_f0 - 90.0).abs() < 1.0, "arm rotation delta expected ~90 deg, got {rot_f0} -> {rot_last}");
+
+    // Slot display switching: body has 2 display layers; at frame 0 only display 0 exposed, at last frame only display 1.
+    let body_layers: Vec<_> = comp.layers.iter().filter(|l| l.name.starts_with("body")).collect();
+    assert_eq!(body_layers.len(), 2, "body slot has 2 attachment layers");
+    let active_body_at = |f: usize| body_layers.iter().filter(|l| l.frames.get(f).and_then(|x| x.as_deref()).is_some()).count();
+    assert_eq!(active_body_at(0), 1, "exactly 1 body attachment active at frame 0");
+    assert_eq!(active_body_at(last), 1, "exactly 1 body attachment active at last frame");
+    let f0_active_id = body_layers.iter().find(|l| l.frames[0].is_some()).unwrap().id.clone();
+    let fl_active_id = body_layers.iter().find(|l| l.frames[last].is_some()).unwrap().id.clone();
+    assert_ne!(f0_active_id, fl_active_id, "different attachment element shown after displayFrame switch");
+
+    assert!(comp.events.iter().any(|e| e.name == "hit"), "DragonBones event imported");
+
+    let f0 = render_frame(&res.project, 0).unwrap();
+    let fl = render_frame(&res.project, last as u32).unwrap();
+    assert!(f0.pixels.chunks_exact(4).any(|p| p[3] > 0), "frame 0 paints pixels");
+    assert_ne!(f0.pixels, fl.pixels, "animation changes rendered pixels");
+    assert!(f0.pixels.chunks_exact(4).all(|p| !(p[0] == 255 && p[1] == 0 && p[2] == 255 && p[3] == 255)), "no magenta placeholder pixels");
+    save_render_png("dragonbones-f0", &render_png(&res.project, 0).unwrap());
+    save_render_png("dragonbones-flast", &render_png(&res.project, last as u32).unwrap());
+
+    let reopened = Project::open(&res.project.save().unwrap()).unwrap();
+    assert_eq!(render_frame(&reopened, last as u32).unwrap().pixels, fl.pixels, "roundtrip pixel identity");
+}
+
+#[test]
+fn dragonbones_strict_missing_texture_errors_and_legacy_weights_supported() {
+    let (ske_text, _tex, _png) = dragonbones_fixture(false, false);
+    // Missing atlas and loose textures: strict must Err atomically.
+    let r_strict = import_asset(&ImportAssetRequest {
+        name: Some("hero_ske.json".to_owned()),
+        bytes_base64: Some(encode_base64(ske_text.as_bytes())),
+        strict: true,
+        ..ImportAssetRequest::default()
+    });
+    assert!(r_strict.is_err(), "strict DB import without textures must Err");
+
+    // Non-strict: honest F1 not-achieved with placeholder-texture loss.
+    let r_loose = import_asset(&ImportAssetRequest {
+        name: Some("hero_ske.json".to_owned()),
+        bytes_base64: Some(encode_base64(ske_text.as_bytes())),
+        strict: false,
+        ..ImportAssetRequest::default()
+    }).unwrap();
+    assert!(!r_loose.report.levels.iter().any(|l| l.level == "F1" && l.status == "achieved"));
+    assert!(r_loose.report.losses.iter().any(|l| l.code == "placeholder-texture"));
+
+    // Legacy weighted mesh format: `bones` + `weights` interleaved with vertex pairs.
+    let mut val: Value = serde_json::from_str(&ske_text).unwrap();
+    let disp = &mut val["armature"][0]["skin"][0]["slot"][1]["display"][0];
+    *disp = json!({
+        "name": "armMesh", "type": "mesh",
+        "vertices": [-8.0, -8.0, 8.0, -8.0, 8.0, 8.0, -8.0, 8.0],
+        "uvs": [0, 0, 1, 0, 1, 1, 0, 1],
+        "triangles": [0, 1, 2, 0, 2, 3],
+        "bones": [1],
+        "weights": [1, 0, 1.0, 1, 0, 1.0, 1, 0, 1.0, 1, 0, 1.0]
+    });
+    let mut res_map = BTreeMap::new();
+    res_map.insert("hero_tex.json".to_owned(), encode_base64(_tex.as_bytes()));
+    res_map.insert("hero_tex.png".to_owned(), encode_base64(&_png));
+    let legacy = import_asset(&ImportAssetRequest {
+        name: Some("hero_ske.json".to_owned()),
+        bytes_base64: Some(encode_base64(val.to_string().as_bytes())),
+        resources_base64: res_map,
+        strict: true,
+        ..ImportAssetRequest::default()
+    }).expect("legacy weights DB import");
+    assert!(legacy.report.levels.iter().any(|l| l.level == "F1" && l.status == "achieved"));
+    assert!(legacy.project.components[0].layers.iter().any(|l| matches!(l.deformers.first(), Some(LayerDeformer::Mesh { .. }))));
+
+    // Nested child armature display must be honest and withhold F1.
+    let (nested_text, tex_text, page_png) = dragonbones_fixture(true, true);
+    let mut nested_res = BTreeMap::new();
+    nested_res.insert("hero_tex.json".to_owned(), encode_base64(tex_text.as_bytes()));
+    nested_res.insert("hero_tex.png".to_owned(), encode_base64(&page_png));
+    let nested = import_asset(&ImportAssetRequest {
+        name: Some("hero_ske.json".to_owned()),
+        bytes_base64: Some(encode_base64(nested_text.as_bytes())),
+        resources_base64: nested_res,
+        strict: false,
+        ..ImportAssetRequest::default()
+    }).unwrap();
+    assert!(!nested.report.levels.iter().any(|l| l.level == "F1" && l.status == "achieved"), "nested armature display must withhold F1");
+    assert!(nested.report.losses.iter().any(|l| l.code == "dragonbones-armature-display-unmapped"));
+}
+
+// Minimal store-only ZIP writer that lets us write raw non-UTF8 (GBK) member name bytes
+// with general purpose flag = 0 (no UTF-8 flag), matching Chinese Windows archivers.
+fn make_raw_name_zip(name_bytes: &[u8], content: &[u8]) -> Vec<u8> {
+    let crc = crc32(content);
+    let size = content.len() as u32;
+    let nlen = name_bytes.len() as u16;
+    let mut out = Vec::new();
+    // Local file header (30 bytes + name)
+    out.extend_from_slice(&0x04034b50u32.to_le_bytes());
+    out.extend_from_slice(&20u16.to_le_bytes()); // version needed
+    out.extend_from_slice(&0u16.to_le_bytes()); // flag: NO utf-8 bit
+    out.extend_from_slice(&0u16.to_le_bytes()); // method: store
+    out.extend_from_slice(&0u16.to_le_bytes()); // mod time
+    out.extend_from_slice(&0x5421u16.to_le_bytes()); // mod date
+    out.extend_from_slice(&crc.to_le_bytes());
+    out.extend_from_slice(&size.to_le_bytes());
+    out.extend_from_slice(&size.to_le_bytes());
+    out.extend_from_slice(&nlen.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes()); // extra len
+    out.extend_from_slice(name_bytes);
+    out.extend_from_slice(content);
+    let cd_offset = out.len() as u32;
+    // Central directory header
+    out.extend_from_slice(&0x02014b50u32.to_le_bytes());
+    out.extend_from_slice(&20u16.to_le_bytes()); // version made by
+    out.extend_from_slice(&20u16.to_le_bytes()); // version needed
+    out.extend_from_slice(&0u16.to_le_bytes()); // flag
+    out.extend_from_slice(&0u16.to_le_bytes()); // method
+    out.extend_from_slice(&0u16.to_le_bytes()); // time
+    out.extend_from_slice(&0x5421u16.to_le_bytes()); // date
+    out.extend_from_slice(&crc.to_le_bytes());
+    out.extend_from_slice(&size.to_le_bytes());
+    out.extend_from_slice(&size.to_le_bytes());
+    out.extend_from_slice(&nlen.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes()); // extra
+    out.extend_from_slice(&0u16.to_le_bytes()); // comment
+    out.extend_from_slice(&0u16.to_le_bytes()); // disk start
+    out.extend_from_slice(&0u16.to_le_bytes()); // internal attr
+    out.extend_from_slice(&0u32.to_le_bytes()); // external attr
+    out.extend_from_slice(&0u32.to_le_bytes()); // local header offset
+    out.extend_from_slice(name_bytes);
+    let cd_size = (out.len() as u32) - cd_offset;
+    // EOCD
+    out.extend_from_slice(&0x06054b50u32.to_le_bytes());
+    out.extend_from_slice(&[0; 4]); // disk numbers
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&cd_size.to_le_bytes());
+    out.extend_from_slice(&cd_offset.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out
+}
+
+#[test]
+fn zip_gbk_non_utf8_member_names_decode_to_utf8_for_entry_matching() {
+    // GBK bytes of "素材/贴图红.png" without UTF-8 flag.
+    let gbk_name: Vec<u8> = "cbd8b2c42fccf9cdbcbaec2e706e67".as_bytes().chunks_exact(2).map(|p| {
+        u8::from_str_radix(std::str::from_utf8(p).unwrap(), 16).unwrap()
+    }).collect();
+    let png = make_rgba_png(12, 12, |_, _| [200, 30, 40, 255]);
+    let zip_bytes = make_raw_name_zip(&gbk_name, &png);
+    let dir = temp_dir("gbk-zip");
+    let zp = dir.join("gbk素材包.zip");
+    std::fs::write(&zp, &zip_bytes).unwrap();
+
+    let res = import_asset(&ImportAssetRequest {
+        path: Some(zp.to_string_lossy().into_owned()),
+        entry: Some("素材/贴图红.png".to_owned()),
+        strict: true,
+        ..ImportAssetRequest::default()
+    }).expect("UTF-8 entry path must match GBK-encoded ZIP member name");
+    assert_eq!(res.project.assets[0].width, 12);
+    assert_eq!(pixel_at(&res.project.assets[0].rgba, 12, 6, 6), [200, 30, 40, 255]);
+
+    // Chinese basename-only entry selection also resolves via by_bare index.
+    let res2 = import_asset(&ImportAssetRequest {
+        path: Some(zp.to_string_lossy().into_owned()),
+        entry: Some("贴图红.png".to_owned()),
+        strict: true,
+        ..ImportAssetRequest::default()
+    }).expect("GBK basename lookup");
+    assert_eq!(res2.project.assets[0].width, 12);
+    let _ = std::fs::remove_dir_all(&dir);
+}

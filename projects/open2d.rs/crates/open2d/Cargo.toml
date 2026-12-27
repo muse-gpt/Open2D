@@ -9,6 +9,7 @@ repository.workspace = true
 description = "Open2D domain engine: 2D stage evaluation, runtime playback, rendering and wardrobe outfits"
 
 [dependencies]
+encoding_rs.workspace = true
 geometry = { workspace = true }
 media-types = { workspace = true }
 media-image = { workspace = true }
@@ -21,3 +22,6 @@ data-binary-psd = { workspace = true }
 data-text-spine = { workspace = true }
 data-binary-spine = { workspace = true }
 data-text-live2d = { workspace = true }
+data-binary-zip.workspace = true
+data-binary-core.workspace = true
+boost-source.workspace = true
