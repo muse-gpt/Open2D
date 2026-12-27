@@ -1409,7 +1409,7 @@ pub fn import_asset(request: &ImportAssetRequest) -> Result<ImportAssetResult, O
                 .map_err(|error| Open2dError::invalid_input(format!("Spine JSON is not UTF-8: {error}")))?;
             let skel = data_text_spine::json::parse_json(text)
                 .map_err(|error| Open2dError::invalid_input(format!("Spine JSON parse failed: {error}")))?;
-            import_spine(skel, &name, &main_dir, "spine-json", &loader, request)
+            import_spine(skel, &name, &main_dir, "spine-json", &loader, request, &[])
         }
         "spine-skel" => {
             let group = spine_group(&probe.format_version);
@@ -1452,7 +1452,7 @@ pub fn import_asset(request: &ImportAssetRequest) -> Result<ImportAssetResult, O
             }
             let skel = parse_skel(&bytes)
                 .map_err(|error| Open2dError::invalid_input(format!("Spine `.skel` parse failed (group {group}): {error}")))?;
-            import_spine(skel, &name, &main_dir, "spine-skel", &loader, request)
+            import_spine(skel, &name, &main_dir, "spine-skel", &loader, request, &[])
         }
         "spine-atlas" => {
             let text = std::str::from_utf8(&bytes)
@@ -2123,6 +2123,7 @@ struct LoadedAtlas {
 fn load_spine_atlas(
     main_name: &str,
     main_dir: &str,
+    fallback_dirs: &[String],
     loader: &ResourceLoader,
     request: &ImportAssetRequest,
     report_losses: &mut Vec<ImportLoss>,
@@ -2146,6 +2147,7 @@ fn load_spine_atlas(
 
     let mut found: Option<(String, String, Vec<u8>)> = None;
     let mut unique_sibling_atlas = false;
+    let mut project_fallback_atlas = false;
     for candidate in &candidates {
         if let Some((key, bytes)) = loader.read_rel(main_dir, candidate) {
             found = Some((candidate.clone(), key, bytes));
@@ -2173,6 +2175,45 @@ fn load_spine_atlas(
             unique_sibling_atlas = true;
         }
     }
+    // Some projects keep `.atlas` and its page PNGs beside the `.spine` author project while the
+    // runtime `.skel`/`.json` is exported into `export/` or a sibling export folder. Only after the
+    // companion export folder (including its own unique-atlas rule) yields nothing do we try the
+    // project-side directories, still by atlas name first and then a single-atlas rule.
+    if found.is_none()
+        && request.atlas_path.is_none()
+    {
+        for fallback_dir in fallback_dirs {
+            if fallback_dir == main_dir {
+                continue;
+            }
+            for candidate in &candidates {
+                if let Some((key, bytes)) = loader.read_rel(fallback_dir, candidate) {
+                    found = Some((candidate.clone(), key, bytes));
+                    project_fallback_atlas = true;
+                    break;
+                }
+            }
+            if found.is_some() {
+                break;
+            }
+            let atlases: Vec<String> = loader
+                .list_sibling_names(fallback_dir)
+                .into_iter()
+                .filter(|sibling| {
+                    let lower = sibling.to_ascii_lowercase();
+                    lower.ends_with(".atlas") || lower.ends_with(".atlas.txt")
+                })
+                .collect();
+            if atlases.len() == 1
+                && let Some((key, bytes)) = loader.read_rel(fallback_dir, &atlases[0])
+            {
+                found = Some((atlases[0].clone(), key, bytes));
+                unique_sibling_atlas = true;
+                project_fallback_atlas = true;
+                break;
+            }
+        }
+    }
     let Some((used_rel, used_key, atlas_bytes)) = found else {
         dependencies.push(DependencyStatus {
             kind: "spine-atlas".to_owned(),
@@ -2196,7 +2237,11 @@ fn load_spine_atlas(
         status: "present".to_owned(),
         detail: format!("Parsed {} page(s)", atlas.pages.len()),
     });
-    if unique_sibling_atlas {
+    if unique_sibling_atlas && project_fallback_atlas {
+        notes.push(format!("Spine atlas `{used_rel}` located via the only `.atlas`/`.atlas.txt` file beside the `.spine` project (the companion export folder has none; filename differs from the skeleton stem)"));
+    } else if project_fallback_atlas {
+        notes.push(format!("Spine atlas `{used_rel}` was not in the companion export folder; resolved beside the `.spine` author project instead"));
+    } else if unique_sibling_atlas {
         notes.push(format!("Spine atlas `{used_rel}` located via the only `.atlas`/`.atlas.txt` file in the export folder (filename differs from the skeleton stem)"));
     }
 
@@ -2573,6 +2618,7 @@ fn import_spine(
     format_id: &str,
     loader: &ResourceLoader,
     request: &ImportAssetRequest,
+    fallback_atlas_dirs: &[String],
 ) -> Result<ImportAssetResult, Open2dError> {
     let version = if skel.version.is_empty() { "unknown".to_owned() } else { skel.version.clone() };
     let group = spine_group(&version);
@@ -2617,7 +2663,7 @@ fn import_spine(
         "Pivots are zero so bone-art local space equals bone local space; Skin deformer rest vertices are in component setup coordinates (equivalent to official Spine LBS)".to_owned(),
     ];
 
-    let atlas_bundle = load_spine_atlas(main_name, main_dir, loader, request, &mut losses, &mut dependencies, &mut notes)?;
+    let atlas_bundle = load_spine_atlas(main_name, main_dir, fallback_atlas_dirs, loader, request, &mut losses, &mut dependencies, &mut notes)?;
     let mut region_asset_cache: BTreeMap<(String, String), String> = BTreeMap::new();
 
     let root_index = project.components.iter().position(|c| c.id == project.root).unwrap_or(0);
@@ -3700,6 +3746,24 @@ fn load_spine_project_companion(
     (None, diagnostics)
 }
 
+/// Builds an on-disk loader rooted at the common ancestor of the selected `.spine` folder and its
+/// companion export folder, returning `(loader, companion_base_dir, project_dir)` relative to that
+/// shared root. This lets the companion catalogue and project-side fallback files (e.g. an `.atlas`
+/// kept beside the `.spine`) resolve from one confined view without `..` escaping the loader root.
+fn spine_project_disk_view(
+    loader: &ResourceLoader,
+    companion_dir: &std::path::Path,
+) -> Option<(ResourceLoader, String, String)> {
+    let project_dir = loader.root.as_ref()?;
+    let mut common = project_dir.clone();
+    while !companion_dir.starts_with(&common) {
+        common = common.parent()?.to_path_buf();
+    }
+    let companion_base = companion_dir.strip_prefix(&common).ok()?.to_string_lossy().replace('\\', "/");
+    let project_relative = project_dir.strip_prefix(&common).ok()?.to_string_lossy().replace('\\', "/");
+    Some((loader.rebased_disk_root(common), companion_base, project_relative))
+}
+
 /// Imports a `.spine` Editor author project by pairing it with its official runtime export.
 ///
 /// The `.spine` container itself is a private, editor-versioned Kryo object graph with no public
@@ -3722,9 +3786,26 @@ fn import_spine_project(
     };
     let (companion, diagnostics) = load_spine_project_companion(name, main_dir, loader);
     if let Some(companion) = companion {
-        let companion_loader = companion.disk_root.as_ref().map(|dir| loader.rebased_disk_root(dir.clone()));
+        let (companion_loader, companion_base, project_atlas_dir) = if let Some(dir) = companion.disk_root.as_ref() {
+            match spine_project_disk_view(loader, dir) {
+                Some((rebased, base, project_dir)) => (Some(rebased), base, project_dir),
+                None => (None, companion.base_dir.clone(), main_dir.to_owned()),
+            }
+        } else {
+            (None, companion.base_dir.clone(), main_dir.to_owned())
+        };
         let active_loader = companion_loader.as_ref().unwrap_or(loader);
-        let mut result = import_spine(companion.skeleton, &companion.file_name, &companion.base_dir, "spine-project", active_loader, request)?;
+        let fallback_atlas_dirs: Vec<String> =
+            if project_atlas_dir != companion_base { vec![project_atlas_dir] } else { Vec::new() };
+        let mut result = import_spine(
+            companion.skeleton,
+            &companion.file_name,
+            &companion_base,
+            "spine-project",
+            active_loader,
+            request,
+            &fallback_atlas_dirs,
+        )?;
         result.project.name = name.to_owned();
         result.report.format = "spine-project".to_owned();
         result.report.format_version = meta.editor_version.clone();
@@ -3751,17 +3832,17 @@ fn import_spine_project(
         }
         if companion.label.starts_with("../") && companion_rest.contains('/') {
             result.report.notes.insert(2, format!(
-                "Companion runtime export is located in a sibling export folder (`{}`) of the `.spine` project; its `.atlas` and texture pages resolve relative to that export folder",
+                "Companion runtime export is located in a sibling export folder (`{}`) of the `.spine` project; its `.atlas` and texture pages resolve relative to that export folder (atlas falls back beside the `.spine` project when absent there)",
                 companion.label
             ));
         } else if companion.label.starts_with("../") {
             result.report.notes.insert(2, format!(
-                "Companion runtime export is located in an ancestor folder (`{}`) of the natively nested `.spine` project; its `.atlas` and texture pages resolve relative to that export folder",
+                "Companion runtime export is located in an ancestor folder (`{}`) of the natively nested `.spine` project; its `.atlas` and texture pages resolve relative to that export folder (atlas falls back beside the `.spine` project when absent there)",
                 companion.label
             ));
         } else if companion.label.contains('/') {
             result.report.notes.insert(2, format!(
-                "Companion runtime export is located in a child export folder (`{}`) below the `.spine` project; its `.atlas` and texture pages resolve relative to that export folder",
+                "Companion runtime export is located in a child export folder (`{}`) below the `.spine` project; its `.atlas` and texture pages resolve relative to that export folder (atlas falls back beside the `.spine` project when absent there)",
                 companion.label
             ));
         }

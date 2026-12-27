@@ -565,6 +565,20 @@ test('Spine Editor .spine project pairs with companion runtime export and ZIP me
     assert.ok(nestedSiblingZip.report.dependencies.some(d => d.kind === 'spine-companion-export' && d.path === '../exports/hero/hero.json'));
     assert.deepEqual(nestedSiblingZip.project.renderPng(15), res.project.renderPng(15));
 
+    // Export folder carries only the runtime skeleton; atlas and page PNG stay beside the `.spine`.
+    const projectAtlasResources = {
+        'characters/exports/hero/hero.json': b64(Buffer.from(rig)),
+        'characters/hero/rig_sheet.atlas': b64(Buffer.from(atlas)),
+        'characters/hero/page.png': b64(page),
+    };
+    const resProjectAtlas = Project.importAsset({ name: 'characters/hero/hero.spine', bytesBase64: b64(Buffer.from(spine)), resourcesBase64: projectAtlasResources, strict: true });
+    assert.equal(resProjectAtlas.report.format, 'spine-project');
+    assert.equal(resProjectAtlas.report.achievedLevel, 'F4');
+    assert.ok(resProjectAtlas.report.dependencies.some(d => d.kind === 'spine-companion-export' && d.path === '../exports/hero/hero.json'));
+    assert.ok(resProjectAtlas.report.dependencies.some(d => d.kind === 'spine-atlas' && d.path === 'rig_sheet.atlas'));
+    assert.ok(resProjectAtlas.report.notes.some(n => n.includes('beside the `.spine` project')));
+    assert.deepEqual(resProjectAtlas.project.renderPng(15), res.project.renderPng(15));
+
     const renamedResources = {
         'export/Character.json': b64(Buffer.from(rig)),
         'export/notes.json': b64(Buffer.from('{"note":"not a spine export"}')),
