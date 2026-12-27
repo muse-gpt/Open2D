@@ -492,6 +492,29 @@ test('Spine Editor .spine project pairs with companion runtime export and ZIP me
     assert.ok(txtZip.report.dependencies.some(d => d.kind === 'spine-companion-export' && d.path === 'hero.json.txt'));
     assert.deepEqual(txtZip.project.renderPng(15), res.project.renderPng(15));
 
+    const childResources = {
+        'export/hero.json': b64(Buffer.from(rig)),
+        'export/hero.atlas': b64(Buffer.from(atlas)),
+        'export/page.png': b64(page),
+    };
+    const resChild = Project.importAsset({ name: 'hero.spine', bytesBase64: b64(Buffer.from(spine)), resourcesBase64: childResources, strict: true });
+    assert.equal(resChild.report.format, 'spine-project');
+    assert.equal(resChild.report.achievedLevel, 'F4');
+    assert.ok(resChild.report.dependencies.some(d => d.kind === 'spine-companion-export' && d.path === 'export/hero.json'));
+    assert.deepEqual(resChild.project.renderPng(15), res.project.renderPng(15));
+
+    const childBundle = buildStoreZip([
+        ['pack/hero.spine', spine],
+        ['pack/export/hero.json', Buffer.from(rig)],
+        ['pack/export/hero.atlas', Buffer.from(atlas)],
+        ['pack/export/page.png', page],
+    ]);
+    const childZip = Project.importAsset({ name: 'pack.zip', bytesBase64: b64(childBundle), entry: 'pack/hero.spine', strict: true });
+    assert.equal(childZip.report.format, 'spine-project');
+    assert.equal(childZip.report.achievedLevel, 'F4');
+    assert.ok(childZip.report.dependencies.some(d => d.kind === 'spine-companion-export' && d.path === 'export/hero.json'));
+    assert.deepEqual(childZip.project.renderPng(15), res.project.renderPng(15));
+
     const bundle = buildStoreZip([
         ['pack/hero.spine', spine],
         ['pack/hero.json', Buffer.from(rig)],

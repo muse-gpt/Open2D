@@ -547,6 +547,42 @@ impl ResourceLoader {
         }
         out
     }
+
+    /// Lists direct child directory names inside `dir_rel` (in-memory resources, ZIP members, and disk).
+    fn list_child_dirs(&self, dir_rel: &str) -> BTreeSet<String> {
+        let mut out = BTreeSet::new();
+        let norm_dir = dir_rel.trim_matches('/');
+        let prefix = if norm_dir.is_empty() { String::new() } else { format!("{norm_dir}/") };
+        let mut collect = |key: &str| {
+            let Some(rest) = key.strip_prefix(&prefix) else { return };
+            if let Some((child, _)) = rest.split_once('/') {
+                out.insert(child.to_owned());
+            }
+        };
+        for k in self.resources.keys() {
+            collect(k);
+        }
+        if let Some(zip) = &self.zip {
+            for k in zip.norm_keys() {
+                collect(&k);
+            }
+        }
+        if let Some(root) = &self.root {
+            let dir = if norm_dir.is_empty() { root.clone() } else { root.join(norm_dir) };
+            if let Ok(entries) = std::fs::read_dir(&dir) {
+                for entry in entries.flatten() {
+                    let Ok(ft) = entry.file_type() else { continue };
+                    if ft.is_symlink() || !ft.is_dir() { continue; }
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    if name.starts_with('.') || name == "node_modules" || name == "target" {
+                        continue;
+                    }
+                    out.insert(name);
+                }
+            }
+        }
+        out
+    }
 }
 
 fn find_named_under_dir(start: &std::path::Path, bare: &str, max_depth: usize) -> Option<(String, Vec<u8>)> {
@@ -3271,7 +3307,7 @@ fn spine_project_companion_scopes(main_dir: &str, loader: &ResourceLoader) -> Ve
         disk_root: None,
     }];
     // Virtual ancestors inside in-memory resources or a ZIP archive (bounded to 3 levels).
-    let mut dir = current;
+    let mut dir = current.clone();
     let mut depth = 0usize;
     while let Some((parent, _)) = dir.rsplit_once('/') {
         dir = parent.to_owned();
@@ -3302,6 +3338,26 @@ fn spine_project_companion_scopes(main_dir: &str, loader: &ResourceLoader) -> Ve
                 label_prefix: "../".repeat(depth),
                 disk_root: Some(dir.clone()),
             });
+        }
+    }
+    // Spine Editor projects often keep the `.spine` author file at the project root while exporting
+    // runtime files into a child directory such as `export/`. Search only bounded descendant folders
+    // (2 levels) and only accept a same-stem export there; richer current/ancestor fallbacks stay first.
+    let mut queue: std::collections::VecDeque<(String, String, usize)> =
+        std::collections::VecDeque::from([(current.clone(), String::new(), 0usize)]);
+    while let Some((base_dir, label_prefix, depth)) = queue.pop_front() {
+        if depth >= 2 {
+            continue;
+        }
+        for child in loader.list_child_dirs(&base_dir) {
+            let child_base = if base_dir.is_empty() { child.clone() } else { format!("{base_dir}/{child}") };
+            let child_prefix = format!("{label_prefix}{child}/");
+            scopes.push(SpineProjectCompanionScope {
+                base_dir: child_base.clone(),
+                label_prefix: child_prefix.clone(),
+                disk_root: None,
+            });
+            queue.push_back((child_base, child_prefix, depth + 1));
         }
     }
     scopes
@@ -3480,9 +3536,14 @@ fn import_spine_project(
             "Skeleton, skins and animation data were read from the official companion runtime export `{}` ({}, Spine {}), not parsed from the private `.spine` payload; keep `.spine` beside its `.skel`/`.json`, `.atlas` and page PNGs (or bundle them in a ZIP)",
             companion.label, companion.kind, companion.version
         ));
-        if companion.label.contains('/') {
+        if companion.label.starts_with("../") {
             result.report.notes.insert(2, format!(
                 "Companion runtime export is located in an ancestor folder (`{}`) of the natively nested `.spine` project; its `.atlas` and texture pages resolve relative to that export folder",
+                companion.label
+            ));
+        } else if companion.label.contains('/') {
+            result.report.notes.insert(2, format!(
+                "Companion runtime export is located in a child export folder (`{}`) below the `.spine` project; its `.atlas` and texture pages resolve relative to that export folder",
                 companion.label
             ));
         }
@@ -3495,7 +3556,7 @@ fn import_spine_project(
     if request.strict {
         let stem = spine_project_companion_stem(name);
         return Err(Open2dError::invalid_input(format!(
-            "Spine Editor `.spine` author project (editor {}, skeleton `{}`) is a private Kryo project payload, not a runtime skeleton export; no usable companion export was found. Keep `{stem}.skel` (supported 3.7/4.0/4.1/4.2) or `{stem}.json` beside the project with its `.atlas` and page PNGs, place them in `resourcesBase64`, or import a runtime export directly.{}",
+            "Spine Editor `.spine` author project (editor {}, skeleton `{}`) is a private Kryo project payload, not a runtime skeleton export; no usable companion export was found. Keep `{stem}.skel` (supported 3.7/4.0/4.1/4.2) or `{stem}.json` beside the project or in a child export folder with its `.atlas` and page PNGs, place them in `resourcesBase64`, or import a runtime export directly.{}",
             meta.editor_version, meta.skeleton_name, detail_suffix
         )));
     }
