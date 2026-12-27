@@ -1552,6 +1552,91 @@ fn spine_project_unique_export_fallback_covers_renamed_child_export_and_rejects_
 }
 
 #[test]
+fn spine_project_single_renamed_local_export_ignores_unrelated_json_manifests() {
+    let page = make_rgba_png(32, 32, |_, _| [30, 90, 230, 255]);
+    let atlas_text = "page.png\nsize: 32,32\nformat: RGBA8888\nfilter: Linear,Linear\nrepeat: none\npartA\n  xy: 4, 4\n  size: 24, 24\n  orig: 24, 24\n  offset: 0, 0\n  index: -1\n";
+    let spine = spine_project_fixture("3.8.7", "hero");
+    let rig = spine_fixture_json();
+
+    // The project directory has one renamed Spine export (`Character.json`) alongside unrelated
+    // manifest/package JSON. Those must not split the export groups or block the unique export.
+    let resources: BTreeMap<String, String> = BTreeMap::from([
+        ("Character.json".to_owned(), encode_base64(rig.as_bytes())),
+        ("manifest.json".to_owned(), encode_base64(br#"{"name":"launcher","entry":"index.html"}"#)),
+        ("package.json".to_owned(), encode_base64(br#"{"name":"asset-pack","version":"1.0.0"}"#)),
+        ("Character.atlas".to_owned(), encode_base64(atlas_text.as_bytes())),
+        ("page.png".to_owned(), encode_base64(&page)),
+    ]);
+    let imported = import_asset(&ImportAssetRequest {
+        name: Some("hero.spine".to_owned()),
+        bytes_base64: Some(encode_base64(&spine)),
+        resources_base64: resources.clone(),
+        strict: true,
+        ..ImportAssetRequest::default()
+    })
+    .expect("unique renamed local export pairs despite unrelated manifest/package JSON");
+    assert_eq!(imported.report.format, "spine-project");
+    assert_eq!(imported.report.achieved_level, "F4");
+    assert!(
+        imported.report.dependencies.iter().any(|d| d.kind == "spine-companion-export" && d.path == "Character.json"),
+        "{:?}",
+        imported.report.dependencies
+    );
+    let blue = render_frame(&imported.project, 15).unwrap();
+    assert!(blue.pixels.chunks_exact(4).any(|p| p[2] > 180 && p[0] < 80 && p[3] > 0));
+
+    let bundle = make_zip(vec![
+        ZipEntry::deflated("hero.spine", spine.clone()),
+        ZipEntry::deflated("Character.json", rig.as_bytes().to_vec()),
+        ZipEntry::deflated("manifest.json", br#"{"name":"launcher","entry":"index.html"}"#.to_vec()),
+        ZipEntry::deflated("package.json", br#"{"name":"asset-pack","version":"1.0.0"}"#.to_vec()),
+        ZipEntry::deflated("Character.atlas", atlas_text.as_bytes().to_vec()),
+        ZipEntry::deflated("page.png", page.clone()),
+    ]);
+    let probe = probe_asset(&ImportAssetRequest {
+        name: Some("with-manifests.zip".to_owned()),
+        bytes_base64: Some(encode_base64(&bundle)),
+        strict: true,
+        ..ImportAssetRequest::default()
+    })
+    .expect("probe ZIP equivalent");
+    assert_eq!(probe.format, "spine-project");
+    let auto = import_asset(&ImportAssetRequest {
+        name: Some("with-manifests.zip".to_owned()),
+        bytes_base64: Some(encode_base64(&bundle)),
+        strict: true,
+        ..ImportAssetRequest::default()
+    })
+    .expect("ZIP auto-import pairs unique renamed local export despite unrelated JSON manifests");
+    assert_eq!(auto.report.format, "spine-project");
+    assert_eq!(auto.report.achieved_level, "F4");
+    assert_eq!(render_frame(&auto.project, 15).unwrap().pixels, blue.pixels);
+    let explicit = import_asset(&ImportAssetRequest {
+        name: Some("with-manifests.zip".to_owned()),
+        bytes_base64: Some(encode_base64(&bundle)),
+        entry: Some("hero.spine".to_owned()),
+        strict: true,
+        ..ImportAssetRequest::default()
+    })
+    .expect("explicit ZIP .spine entry pairs unique renamed local export despite unrelated manifests");
+    assert_eq!(explicit.report.format, "spine-project");
+    assert_eq!(explicit.report.achieved_level, "F4");
+
+    // Two real Spine exports beside unrelated JSON stay ambiguous in strict mode.
+    let mut ambiguous = resources;
+    ambiguous.insert("Other.json".to_owned(), encode_base64(rig.as_bytes()));
+    let err = import_asset(&ImportAssetRequest {
+        name: Some("hero.spine".to_owned()),
+        bytes_base64: Some(encode_base64(&spine)),
+        resources_base64: ambiguous,
+        strict: true,
+        ..ImportAssetRequest::default()
+    })
+    .expect_err("two local Spine exports must remain ambiguous");
+    assert!(format!("{err:?}").contains("no usable companion export was found"), "{err:?}");
+}
+
+#[test]
 fn spine_project_supports_official_json_txt_atlas_txt_and_skel_bytes_exports() {
     let page = make_rgba_png(32, 32, |_, _| [30, 90, 230, 255]);
     let atlas_text = "page.png\nsize: 32,32\nformat: RGBA8888\nfilter: Linear,Linear\nrepeat: none\npartA\n  xy: 4, 4\n  size: 24, 24\n  orig: 24, 24\n  offset: 0, 0\n  index: -1\n";

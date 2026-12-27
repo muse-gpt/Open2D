@@ -745,6 +745,38 @@ test('Spine Editor .spine project pairs with companion runtime export and ZIP me
     assert.equal(topUniqueExplicit.report.format, 'spine-project');
     assert.equal(topUniqueExplicit.report.achievedLevel, 'F4');
 
+    // Unrelated manifest/package JSON beside the single renamed export must not block pairing.
+    const manifestResources = {
+        'Character.json': b64(Buffer.from(rig)),
+        'manifest.json': b64(Buffer.from(JSON.stringify({ name: 'launcher', entry: 'index.html' }))),
+        'package.json': b64(Buffer.from(JSON.stringify({ name: 'asset-pack', version: '1.0.0' }))),
+        'Character.atlas': b64(Buffer.from(atlas)),
+        'page.png': b64(page),
+    };
+    const manifestDirect = Project.importAsset({ name: 'hero.spine', bytesBase64: b64(Buffer.from(spine)), resourcesBase64: manifestResources, strict: true });
+    assert.equal(manifestDirect.report.format, 'spine-project');
+    assert.equal(manifestDirect.report.achievedLevel, 'F4');
+    assert.ok(manifestDirect.report.dependencies.some(d => d.kind === 'spine-companion-export' && d.path === 'Character.json'));
+    assert.deepEqual(manifestDirect.project.renderPng(15), res.project.renderPng(15));
+    const manifestBundle = buildStoreZip([
+        ['hero.spine', spine],
+        ['Character.json', Buffer.from(rig)],
+        ['manifest.json', Buffer.from(JSON.stringify({ name: 'launcher', entry: 'index.html' }))],
+        ['package.json', Buffer.from(JSON.stringify({ name: 'asset-pack', version: '1.0.0' }))],
+        ['Character.atlas', Buffer.from(atlas)],
+        ['page.png', page],
+    ]);
+    assert.equal(probeAsset({ name: 'with-manifests.zip', bytesBase64: b64(manifestBundle) }).format, 'spine-project');
+    const manifestAuto = Project.importAsset({ name: 'with-manifests.zip', bytesBase64: b64(manifestBundle), strict: true });
+    assert.equal(manifestAuto.report.format, 'spine-project');
+    assert.equal(manifestAuto.report.achievedLevel, 'F4');
+    assert.deepEqual(manifestAuto.project.renderPng(15), res.project.renderPng(15));
+    const manifestExplicit = Project.importAsset({ name: 'with-manifests.zip', bytesBase64: b64(manifestBundle), entry: 'hero.spine', strict: true });
+    assert.equal(manifestExplicit.report.format, 'spine-project');
+    assert.equal(manifestExplicit.report.achievedLevel, 'F4');
+    const ambiguousManifestResources = { ...manifestResources, 'Other.json': b64(Buffer.from(rig)) };
+    assert.throws(() => Project.importAsset({ name: 'hero.spine', bytesBase64: b64(Buffer.from(spine)), resourcesBase64: ambiguousManifestResources, strict: true }), /no usable companion export/);
+
     const topAmbiguousExports = buildStoreZip([
         ['project/hero.spine', spine],
         ['exportA/a.json', Buffer.from(rig)],

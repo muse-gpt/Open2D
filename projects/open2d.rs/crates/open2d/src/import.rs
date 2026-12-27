@@ -3599,7 +3599,7 @@ fn spine_project_companion_stem(name: &str) -> String {
     }
 }
 
-fn ordered_spine_companion_candidates(siblings: &BTreeSet<String>, stem: &str, allow_fallback: bool) -> Vec<String> {
+fn ordered_spine_companion_candidates(siblings: &BTreeSet<String>, stem: &str) -> Vec<String> {
     let lookup: BTreeMap<String, String> = siblings
         .iter()
         .map(|sibling| (sibling.to_ascii_lowercase(), sibling.clone()))
@@ -3613,32 +3613,6 @@ fn ordered_spine_companion_candidates(siblings: &BTreeSet<String>, stem: &str, a
         {
             out.push(actual.clone());
         }
-    }
-    if !out.is_empty() || !allow_fallback {
-        return out;
-    }
-    // Same-stem export missing: only when the directory has exactly one Spine-export-looking stem
-    // do we consider a differently named companion (avoids attaching another character's rig).
-    let mut groups: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for sibling in siblings {
-        let lower = sibling.to_ascii_lowercase();
-        let Some(export_stem) = lower
-            .strip_suffix(".skel.bytes")
-            .or_else(|| lower.strip_suffix(".skel"))
-            .or_else(|| lower.strip_suffix(".json.txt"))
-            .or_else(|| lower.strip_suffix(".json"))
-        else {
-            continue;
-        };
-        groups.entry(export_stem.to_owned()).or_default().push(sibling.clone());
-    }
-    if groups.len() == 1 {
-        let (_, mut names) = groups.into_iter().next().expect("one companion group");
-        names.sort_by_key(|sibling| {
-            let lower = sibling.to_ascii_lowercase();
-            if lower.ends_with(".skel") { 0 } else if lower.ends_with(".skel.bytes") { 1 } else if lower.ends_with(".json") { 2 } else { 3 }
-        });
-        out = names.into_iter().filter(|sibling| seen.insert(sibling.clone())).collect();
     }
     out
 }
@@ -4025,12 +3999,13 @@ fn load_spine_project_companion(
     let mut tried = BTreeSet::new();
     let mut remaining_scopes: Vec<(SpineProjectCompanionScope, BTreeSet<String>)> = Vec::new();
     let mut any_same_stem_candidate = false;
+    let mut json_budget = 64usize;
     for scope in spine_project_companion_scopes(main_dir, loader) {
         let siblings = spine_project_scope_siblings(&scope, loader);
-        let same_stem = ordered_spine_companion_candidates(&siblings, &stem, false);
+        let same_stem = ordered_spine_companion_candidates(&siblings, &stem);
         let skeleton_same = skeleton_stem
             .as_deref()
-            .map(|skeleton| ordered_spine_companion_candidates(&siblings, skeleton, false))
+            .map(|skeleton| ordered_spine_companion_candidates(&siblings, skeleton))
             .unwrap_or_default();
         let mut ordered_same = same_stem.clone();
         for candidate in &skeleton_same {
@@ -4051,11 +4026,18 @@ fn load_spine_project_companion(
         }
         // Preserve the original contract for the project's own directory and immediate parent:
         // a single differently named export there may pair when no same-stem export exists.
+        // JSON candidates must parse as Spine JSON so unrelated manifest/package JSON files
+        // cannot split the export groups or block pairing.
         let legacy_fallback = scope.label_prefix.is_empty() || scope.label_prefix == "../";
         if legacy_fallback && ordered_same.is_empty() {
-            for candidate in ordered_spine_companion_candidates(&siblings, &stem, true) {
-                if let Some(companion) = try_spine_project_companion_candidate(&scope, &candidate, loader, &mut diagnostics, &mut tried) {
-                    return (Some(companion), diagnostics);
+            let mut groups = spine_export_groups_for_scope(&scope, &siblings, loader, &mut json_budget);
+            if groups.len() == 1
+                && let Some((_, candidates)) = groups.pop_first()
+            {
+                for candidate in candidates {
+                    if let Some(companion) = try_spine_project_companion_candidate(&scope, &candidate, loader, &mut diagnostics, &mut tried) {
+                        return (Some(companion), diagnostics);
+                    }
                 }
             }
         }
@@ -4067,7 +4049,6 @@ fn load_spine_project_companion(
     // only when every scanned folder together contains exactly one Spine export stem. If any
     // same-stem candidate existed (even malformed), never guess another rig.
     if !any_same_stem_candidate {
-        let mut json_budget = 64usize;
         let mut per_scope_groups = Vec::new();
         let mut export_stems: BTreeSet<String> = BTreeSet::new();
         for (scope, siblings) in remaining_scopes {
