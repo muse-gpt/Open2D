@@ -9,8 +9,8 @@ use crate::Open2dError;
 use crate::eval::{EvalOverrides, evaluate, evaluate_with, hit_test_with};
 use crate::model::{
     BitmapAsset, ComponentDef, Element, FrameLabel, HitRegion, Layer, LayerDeformer, Mask, MeshDef, PACKAGE_SCHEMA,
-    PROJECT_SCHEMA, Project, ProjectCreateOptions, RuntimePackage, TimelineEvent, Tween, WardrobeItem, WardrobeSlot,
-    WardrobeSlotDef, validate_stage,
+    PROJECT_SCHEMA, Project, ProjectCreateOptions, RuntimePackage, SecondaryTrack, TimelineEvent, Tween, WardrobeItem,
+    WardrobeSlot, WardrobeSlotDef, validate_stage,
 };
 use crate::publish::PublishOptions;
 use crate::runtime::{RuntimeState, validate_package};
@@ -391,6 +391,17 @@ pub fn execute(request_json: &str) -> Result<String, Open2dError> {
                     .find(|layer| layer.id == layer_id)
                     .ok_or_else(|| Open2dError::not_found(format!("layer `{layer_id}` does not exist in `{component}`")))?;
                 layer.deformers = mesh.into_iter().map(|mesh| LayerDeformer::Mesh { mesh }).collect();
+                Ok(())
+            })?
+        }
+        "project.setSecondaryTracks" => {
+            let project = project_field(&request)?;
+            let component = req_str(&request, "component")?.to_owned();
+            let tracks: Vec<SecondaryTrack> = parse_field(&request, "tracks")?;
+            let base = opt_u32(&request, "baseRevision")?;
+            apply_edit(project, base, |project| {
+                let target = project.component_mut(&component)?;
+                target.secondary = tracks;
                 Ok(())
             })?
         }

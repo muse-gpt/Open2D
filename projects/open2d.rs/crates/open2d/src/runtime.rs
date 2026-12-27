@@ -132,6 +132,7 @@ impl RuntimeState {
             parameters: BTreeMap::new(),
             instance_parameters: self.parameters.clone(),
             outfits: self.outfits.clone(),
+            ..Default::default()
         }
     }
 

@@ -10,8 +10,18 @@ use crate::eval::{EvalOverrides, evaluate_with};
 use crate::model::{Element, Project, RuntimePackage, Stage, validate_stage};
 
 /// Capabilities this engine can play from a published runtime package.
-pub const SUPPORTED_CAPABILITIES: &[&str] =
-    &["wardrobe", "skeleton", "parametric", "draw-order", "hand-fix", "masks", "events", "assets", "mesh"];
+pub const SUPPORTED_CAPABILITIES: &[&str] = &[
+    "wardrobe",
+    "skeleton",
+    "parametric",
+    "draw-order",
+    "hand-fix",
+    "masks",
+    "events",
+    "assets",
+    "mesh",
+    "secondary",
+];
 
 /// Declared half-open action range used for publish validation.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -99,6 +109,9 @@ pub fn derive_capabilities(package: &RuntimePackage) -> Vec<String> {
         }
         if component.layers.iter().any(|layer| !layer.deformers.is_empty()) {
             capabilities.insert("mesh");
+        }
+        if !component.secondary.is_empty() {
+            capabilities.insert("secondary");
         }
     }
     if package

@@ -238,6 +238,7 @@ fn rotated_parent_instance_places_child_mesh_once() {
     .expect("project");
     project.assets.push(red_asset());
     let child = ComponentDef {
+        secondary: Vec::new(),
         id: "rig".to_owned(),
         name: "Rig".to_owned(),
         fps: 24,

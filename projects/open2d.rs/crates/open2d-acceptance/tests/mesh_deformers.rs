@@ -247,6 +247,7 @@ fn uv_mesh_validation_rejects_invalid_topology_uv_and_element_kinds() {
 fn rig_component() -> ComponentDef {
     let arm_weight = vec![BoneWeight { bone: "arm".to_owned(), weight: 1.0 }];
     ComponentDef {
+        secondary: Vec::new(),
         id: "rig".to_owned(),
         name: "Rig".to_owned(),
         fps: 24,

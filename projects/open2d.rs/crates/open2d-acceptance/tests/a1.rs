@@ -36,6 +36,7 @@ fn layer(id: &str, order: i32, frames: Vec<Option<&str>>) -> Layer {
 
 fn component(id: &str, fps: u32, duration_frames: u32, loops: bool) -> ComponentDef {
     ComponentDef {
+        secondary: Vec::new(),
         id: id.to_owned(),
         name: id.to_owned(),
         fps,

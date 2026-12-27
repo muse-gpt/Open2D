@@ -29,6 +29,7 @@ import type {
     RuntimeInfo,
     RuntimePackageData,
     RuntimeStateData,
+    SecondaryTrack,
     SessionData,
     SessionInfo,
     TimelineEvent,
@@ -201,6 +202,11 @@ export class Project {
     /** Sets one bitmap UV mesh on a layer, clearing any deeper deformer stack. */
     setLayerMesh(component: string, layer: string, mesh: MeshDef | null): this {
         return this.edit('project.setLayerMesh', { component, layer, mesh });
+    }
+
+    /** Replaces the deterministic secondary-motion tracks of one component. */
+    setSecondaryTracks(component: string, tracks: SecondaryTrack[]): this {
+        return this.edit('project.setSecondaryTracks', { component, tracks });
     }
 
     /** Adds a frame label. */

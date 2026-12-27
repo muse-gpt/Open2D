@@ -11,6 +11,7 @@ use crate::draworder::validate_constraints;
 pub use crate::draworder::{DrawOrderConstraint, DrawSlotDef};
 use crate::deform::validate_layer_deformers;
 use crate::parametric::validate_parametric;
+use crate::secondary::validate_secondary;
 use crate::skeleton::{AttachPointDef, BoneWeight, SkeletonDef, validate_skeleton};
 use crate::wardrobe::{GarmentPiece, LocalBoneDef, validate_item_against_skeleton, validate_item_pieces};
 
@@ -470,6 +471,74 @@ fn default_fix_color() -> [u8; 4] {
     [0, 0, 0, 255]
 }
 
+fn default_half() -> f32 {
+    0.5
+}
+
+/// Driver signal measured on a parent bone for a secondary track.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum SecondaryDriver {
+    /// World rotation delta in degrees.
+    #[default]
+    ParentRotation,
+    /// World origin x delta in component pixels.
+    ParentX,
+    /// World origin y delta in component pixels.
+    ParentY,
+}
+
+/// Deterministic follow-through track driving one skeleton bone.
+///
+/// The driver signal is sampled per component-local frame relative to frame 0,
+/// delayed by `delay` frames (fractional frames interpolate linearly), scaled by
+/// `gain`, then followed through `x_t = damping * x_{t-1} + (1 - damping) * target_t`.
+/// Simulating from frame 0 is pure and side-effect free; a trusted checkpoint
+/// resumes from a stored frame and angle.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SecondaryTrack {
+    /// Stable track id.
+    pub id: String,
+    /// Bone whose local rotation receives the simulated angle.
+    pub bone: String,
+    /// Signal sampled from the driver bone.
+    #[serde(default)]
+    pub driver: SecondaryDriver,
+    /// Driver bone id; defaults to the controlled bone's parent.
+    #[serde(default)]
+    pub driver_bone: Option<String>,
+    /// Delay in component-local frames; fractional frames interpolate linearly.
+    #[serde(default)]
+    pub delay: f32,
+    /// Follower damping in `0..=1`; `0` snaps to the target and `1` never moves.
+    #[serde(default = "default_half")]
+    pub damping: f32,
+    /// Scale applied to the driver delta.
+    #[serde(default = "default_one")]
+    pub gain: f32,
+    /// Constant offset added to the target angle in degrees.
+    #[serde(default)]
+    pub offset: f32,
+    /// Optional inclusive angle limits `[min, max]` in degrees clamped every frame.
+    #[serde(default)]
+    pub limits: Option<[f32; 2]>,
+    /// Per-bone switch; disabled tracks contribute zero.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+/// Trusted checkpoint of secondary angles at one component-local frame.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SecondaryCheckpoint {
+    /// Component-local frame the angles were sampled at.
+    pub frame: u32,
+    /// Simulated angle per track id at `frame`.
+    #[serde(default)]
+    pub angles: BTreeMap<String, f32>,
+}
+
 /// Role component slot declaration: draw order and rigid attachment transform.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -916,6 +985,9 @@ pub struct Layer {
     /// Ordered deformer stack; when non-empty the layer must expose bitmap elements and start with a mesh.
     #[serde(default)]
     pub deformers: Vec<LayerDeformer>,
+    /// Whether this layer's bone binding and skinned mesh see simulated secondary angles.
+    #[serde(default = "default_true")]
+    pub secondary: bool,
 }
 
 impl Default for Layer {
@@ -932,6 +1004,7 @@ impl Default for Layer {
             binding: None,
             visible: true,
             deformers: Vec::new(),
+            secondary: true,
         }
     }
 }
@@ -1058,6 +1131,9 @@ pub struct ComponentDef {
     /// Hand-fix strokes bound to wardrobe items over frame intervals.
     #[serde(default)]
     pub hand_fixes: Vec<HandFix>,
+    /// Deterministic secondary motion tracks driving skeleton bones.
+    #[serde(default)]
+    pub secondary: Vec<SecondaryTrack>,
 }
 
 impl ComponentDef {
@@ -1092,6 +1168,7 @@ impl Default for ComponentDef {
             draw_order: Vec::new(),
             parametric: None,
             hand_fixes: Vec::new(),
+            secondary: Vec::new(),
         }
     }
 }
@@ -1294,6 +1371,7 @@ impl Project {
             draw_order: Vec::new(),
             parametric: None,
             hand_fixes: Vec::new(),
+            secondary: Vec::new(),
         };
         let project = Self {
             schema: PROJECT_SCHEMA.to_owned(),
@@ -1559,6 +1637,9 @@ pub fn validate_stage<S: Stage + ?Sized>(stage: &S) -> Result<(), Open2dError> {
                 Open2dError::invalid_scene(format!("component `{}` parametric: {}", component.id, error.message()))
             })?;
         }
+        validate_secondary(component).map_err(|error| {
+            Open2dError::invalid_scene(format!("component `{}` secondary: {}", component.id, error.message()))
+        })?;
         let mut fix_ids = BTreeSet::new();
         for fix in &component.hand_fixes {
             if fix.id.is_empty() {

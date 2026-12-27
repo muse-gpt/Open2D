@@ -35,6 +35,7 @@ fn pose(yaw: f32, blink: f32, rotation: f32, offset: [f32; 2], grid_top: [f32; 2
 
 fn head_component() -> ComponentDef {
     ComponentDef {
+        secondary: Vec::new(),
         id: "stage".to_owned(),
         name: "Correction Surface".to_owned(),
         fps: 24,
@@ -202,6 +203,7 @@ fn project() -> Project {
 
 fn evaluate(project: &Project, params: &[(&str, f32)]) -> FrameTable {
     let overrides = EvalOverrides {
+        secondary_checkpoints: Default::default(),
         parameters: params.iter().map(|(name, value)| ((*name).to_owned(), *value)).collect(),
         ..Default::default()
     };

@@ -66,6 +66,7 @@ fn project(views: Vec<ParametricViewDef>, side_key: bool) -> Project {
         });
     }
     let head = ComponentDef {
+        secondary: Vec::new(),
         id: "head".to_owned(),
         name: "Head".to_owned(),
         fps: 24,

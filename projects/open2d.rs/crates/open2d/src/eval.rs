@@ -11,10 +11,11 @@ use crate::deform::{MeshEvaluation, resolve_layer_mesh};
 use crate::draworder::{DrawNode, resolve_draw_order};
 use crate::fixes::effective_fix_target;
 use crate::model::{
-    ComponentDef, Element, HitAction, InstanceAttachment, InstanceOverride, Layer, LayerBinding, Mask, Rect2, Stage, Transform,
-    WardrobeSlot, WardrobeState, validate_stage,
+    ComponentDef, Element, HitAction, InstanceAttachment, InstanceOverride, Layer, LayerBinding, Mask, Rect2,
+    SecondaryCheckpoint, Stage, Transform, WardrobeSlot, WardrobeState, validate_stage,
 };
 use crate::parametric::resolve_parametric;
+use crate::secondary::{ResolvedSecondary, apply_secondary};
 use crate::skeleton::{
     AttachPointDef, EvaluatedSkeleton, WeightedVertex, evaluate_skeleton, evaluate_skeleton_at, skin_vertex_evaluated,
 };
@@ -35,6 +36,9 @@ pub struct EvalOverrides {
     /// Runtime outfit assignments per instance path, layered over authored assignments.
     #[serde(default)]
     pub outfits: BTreeMap<String, BTreeMap<WardrobeSlot, Option<String>>>,
+    /// Optional trusted secondary-motion checkpoints keyed by instance path.
+    #[serde(default)]
+    pub secondary_checkpoints: BTreeMap<String, SecondaryCheckpoint>,
 }
 
 /// One deform node resolved for a parametric layer, in layer-local coordinates.
@@ -323,6 +327,9 @@ pub struct FrameTable {
     /// Active parametric view id keyed by instance path.
     #[serde(default)]
     pub views: BTreeMap<String, String>,
+    /// Simulated secondary-motion track state at this frame.
+    #[serde(default)]
+    pub secondary: Vec<ResolvedSecondary>,
 }
 
 /// Resolved hit region returned by hit tests and clicks.
@@ -369,6 +376,7 @@ struct EvalContext<'a, S: Stage + ?Sized> {
     fixes: Vec<ResolvedFix>,
     events: Vec<FrameEvent>,
     views: BTreeMap<String, String>,
+    secondary: Vec<ResolvedSecondary>,
 }
 
 enum NodePayload {
@@ -624,9 +632,23 @@ fn collect_component<S: Stage + ?Sized>(
     }
 
     let mut pose_skeleton: Option<EvaluatedSkeleton> = None;
+    let mut base_skeleton: Option<EvaluatedSkeleton> = None;
     let mut rest_skeleton: Option<EvaluatedSkeleton> = None;
     if let Some(skeleton) = &component.skeleton {
-        let (_pose, evaluated, key) = evaluate_skeleton_at(skeleton, local_frame)?;
+        let (base_pose, base_evaluated, key) = evaluate_skeleton_at(skeleton, local_frame)?;
+        let checkpoint = ctx.overrides.secondary_checkpoints.get(path_prefix);
+        let (posed_pose, resolved_secondary) =
+            apply_secondary(component, skeleton, &base_pose, local_frame, checkpoint, path_prefix)?;
+        let evaluated = if resolved_secondary.iter().any(|entry| entry.enabled && entry.angle != 0.0) {
+            let mut posed = evaluate_skeleton(skeleton, Some(&posed_pose))?;
+            posed.pose = base_evaluated.pose.clone();
+            posed.pose_frame = base_evaluated.pose_frame;
+            posed
+        }
+        else {
+            base_evaluated.clone()
+        };
+        ctx.secondary.extend(resolved_secondary);
         ctx.poses.push(ResolvedPose {
             instance: path_prefix.to_owned(),
             component: component.id.clone(),
@@ -651,6 +673,7 @@ fn collect_component<S: Stage + ?Sized>(
                 matrix: matrix_parts(&matrix),
             });
         }
+        base_skeleton = Some(base_evaluated);
         pose_skeleton = Some(evaluated);
     }
 
@@ -693,8 +716,9 @@ fn collect_component<S: Stage + ?Sized>(
             )));
         };
         let transform = sampled_layer_transform(layer, local_frame);
+        let layer_posed_skeleton = if layer.secondary { pose_skeleton.as_ref() } else { base_skeleton.as_ref() };
         let bound_affine = if let Some(binding) = &layer.binding {
-            let skeleton = pose_skeleton.as_ref().ok_or_else(|| {
+            let skeleton = layer_posed_skeleton.ok_or_else(|| {
                 Open2dError::invalid_scene(format!(
                     "layer `{}` in `{}` binds to a skeleton but the component declares none",
                     layer.id, component.id
@@ -768,7 +792,7 @@ fn collect_component<S: Stage + ?Sized>(
                 layer_transform: transform,
                 parametric_layer,
                 rest_skeleton: rest_skeleton.as_ref(),
-                posed_skeleton: pose_skeleton.as_ref(),
+                posed_skeleton: layer_posed_skeleton,
                 rest_bound: rest_bound_affine,
                 posed_bound: bound_affine,
                 stage_affine: &stage_affine,
@@ -1226,6 +1250,7 @@ pub(crate) fn collect_frame<S: Stage + ?Sized>(
         fixes: Vec::new(),
         events: Vec::new(),
         views: BTreeMap::new(),
+        secondary: Vec::new(),
     };
     let mut root_parameters = overrides.parameters.clone();
     if let Some(extra) = overrides.instance_parameters.get(root_id) {
@@ -1268,6 +1293,7 @@ pub(crate) fn collect_frame<S: Stage + ?Sized>(
         fixes: ctx.fixes,
         events: ctx.events,
         views: ctx.views,
+        secondary: ctx.secondary,
     };
     Ok((table, draws))
 }
@@ -1323,6 +1349,7 @@ fn evaluate_hit<S: Stage + ?Sized>(
         fixes: Vec::new(),
         events: Vec::new(),
         views: BTreeMap::new(),
+        secondary: Vec::new(),
     };
     let mut root_parameters = overrides.parameters.clone();
     if let Some(extra) = overrides.instance_parameters.get(root_id) {

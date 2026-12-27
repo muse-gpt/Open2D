@@ -24,6 +24,7 @@ fn layer(id: &str, order: i32, frames: Vec<Option<&str>>) -> Layer {
 
 fn component(id: &str, layers: Vec<Layer>, elements: Vec<Element>, draw_slots: Vec<DrawSlotDef>) -> ComponentDef {
     ComponentDef {
+        secondary: Vec::new(),
         id: id.to_owned(),
         name: id.to_owned(),
         fps: 24,

@@ -484,6 +484,7 @@ fn performer_project() -> Project {
     let mut torso = layer("torso", 20, frames_with("torso-shape"));
     torso.binding = Some(LayerBinding::Bone { bone: "torso".to_owned() });
     let role = ComponentDef {
+        secondary: Vec::new(),
         id: "performer".to_owned(),
         name: "Performer".to_owned(),
         fps: 24,

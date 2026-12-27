@@ -43,6 +43,7 @@ fn project() -> Project {
     })
     .expect("project");
     let role = ComponentDef {
+        secondary: Vec::new(),
         id: "role".to_owned(),
         name: "Role".to_owned(),
         fps: 24,

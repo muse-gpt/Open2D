@@ -48,6 +48,7 @@ fn combined_project() -> Project {
     })
     .expect("project");
     let performer = ComponentDef {
+        secondary: Vec::new(),
         id: "performer".to_owned(),
         name: "Performer".to_owned(),
         fps: 24,
@@ -132,6 +133,7 @@ fn combined_project() -> Project {
         }],
     };
     let head = ComponentDef {
+        secondary: Vec::new(),
         id: "head".to_owned(),
         name: "Head".to_owned(),
         fps: 24,
@@ -323,6 +325,7 @@ fn runtime_project() -> Project {
     })
     .expect("project");
     project.components.push(ComponentDef {
+        secondary: Vec::new(),
         id: "role".to_owned(),
         name: "Role".to_owned(),
         fps: 24,
@@ -410,6 +413,7 @@ fn runtime_param_project() -> Project {
     .expect("project");
     let stage = project.component_mut("stage").expect("stage");
     *stage = ComponentDef {
+        secondary: Vec::new(),
         id: "stage".to_owned(),
         name: "Head".to_owned(),
         fps: 24,

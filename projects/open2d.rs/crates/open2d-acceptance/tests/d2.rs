@@ -143,6 +143,7 @@ fn head_component(id: &str, fps: u32, duration: u32, missing_three_quarter: bool
         ]
     };
     ComponentDef {
+        secondary: Vec::new(),
         id: id.to_owned(),
         name: "Parametric Head".to_owned(),
         fps,
@@ -275,6 +276,7 @@ fn standalone_head(missing_three_quarter: bool) -> Project {
 
 fn evaluate_params(project: &Project, params: &[(&str, f32)]) -> Result<FrameTable, open2d::Open2dError> {
     let overrides = EvalOverrides {
+        secondary_checkpoints: Default::default(),
         parameters: params.iter().map(|(name, value)| ((*name).to_owned(), *value)).collect(),
         ..Default::default()
     };
@@ -463,6 +465,7 @@ fn attachment_project(attachment: InstanceAttachment) -> Project {
     })
     .expect("project");
     let head = ComponentDef {
+        secondary: Vec::new(),
         id: "head".to_owned(),
         name: "Head".to_owned(),
         fps: 24,
@@ -493,6 +496,7 @@ fn attachment_project(attachment: InstanceAttachment) -> Project {
         hand_fixes: Vec::new(),
     };
     let body = ComponentDef {
+        secondary: Vec::new(),
         id: "body".to_owned(),
         name: "Body".to_owned(),
         fps: 24,

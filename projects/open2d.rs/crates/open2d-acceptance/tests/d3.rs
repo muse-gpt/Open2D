@@ -95,6 +95,7 @@ fn performer_component() -> ComponentDef {
     let mut wrist = layer("wrist", 25, solid_frames("wrist-shape"));
     wrist.binding = Some(LayerBinding::Bone { bone: "forearm".to_owned() });
     ComponentDef {
+        secondary: Vec::new(),
         id: "performer".to_owned(),
         name: "Performer".to_owned(),
         fps: 24,

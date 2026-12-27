@@ -122,6 +122,37 @@ export interface SkeletonDef {
     weights?: WeightTable | null;
 }
 
+export type SecondaryDriver = 'parent-rotation' | 'parent-x' | 'parent-y';
+
+export interface SecondaryTrack {
+    id: string;
+    bone: string;
+    driver?: SecondaryDriver;
+    driverBone?: string | null;
+    delay?: number;
+    damping?: number;
+    gain?: number;
+    offset?: number;
+    limits?: [number, number] | null;
+    enabled?: boolean;
+}
+
+export interface SecondaryCheckpoint {
+    frame: number;
+    angles?: Record<string, number>;
+}
+
+export interface ResolvedSecondary {
+    id: string;
+    instance: string;
+    bone: string;
+    driver: SecondaryDriver;
+    driverValue: number;
+    target: number;
+    angle: number;
+    enabled: boolean;
+}
+
 export interface ParameterDef {
     id: string;
     min: number;
@@ -384,6 +415,7 @@ export interface Layer {
     binding?: LayerBinding | null;
     visible?: boolean;
     deformers?: LayerDeformer[];
+    secondary?: boolean;
 }
 
 export interface FrameLabel {
@@ -432,6 +464,7 @@ export interface ComponentDef {
     drawOrder?: DrawOrderConstraint[];
     parametric?: ParametricDef | null;
     handFixes?: HandFix[];
+    secondary?: SecondaryTrack[];
 }
 
 export interface ProjectData {
@@ -639,6 +672,7 @@ export interface EvalOverrides {
     parameters?: Record<string, number>;
     instanceParameters?: Record<string, Record<string, number>>;
     outfits?: Record<string, Partial<Record<WardrobeSlot, string | null>>>;
+    secondaryCheckpoints?: Record<string, SecondaryCheckpoint>;
 }
 
 export interface FrameTable {
@@ -657,6 +691,7 @@ export interface FrameTable {
     fixes: ResolvedFix[];
     events: FrameEvent[];
     views: Record<string, string>;
+    secondary?: ResolvedSecondary[];
 }
 
 export interface HitResult {

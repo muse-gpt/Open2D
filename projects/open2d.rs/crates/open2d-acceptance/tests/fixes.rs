@@ -61,6 +61,7 @@ fn project(disposition: FixDisposition) -> Project {
     })
     .expect("project");
     let role = ComponentDef {
+        secondary: Vec::new(),
         id: "role".to_owned(),
         name: "Role".to_owned(),
         fps: 24,
@@ -119,7 +120,12 @@ fn overrides_with_top(item: &str) -> EvalOverrides {
     slots.insert(WardrobeSlot::Top, Some(item.to_owned()));
     let mut outfits = BTreeMap::new();
     outfits.insert("stage/inst-a".to_owned(), slots);
-    EvalOverrides { parameters: BTreeMap::new(), instance_parameters: BTreeMap::new(), outfits }
+    EvalOverrides {
+        secondary_checkpoints: Default::default(),
+        parameters: BTreeMap::new(),
+        instance_parameters: BTreeMap::new(),
+        outfits,
+    }
 }
 
 fn yellow_pixels(project: &Project, frame: u32, overrides: &EvalOverrides) -> usize {

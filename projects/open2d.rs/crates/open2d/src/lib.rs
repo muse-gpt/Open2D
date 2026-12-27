@@ -101,6 +101,7 @@ pub mod parametric;
 pub mod publish;
 pub mod render;
 pub mod runtime;
+pub mod secondary;
 pub mod session;
 pub mod skeleton;
 pub mod wardrobe;
@@ -122,9 +123,11 @@ pub use model::{
     ParametricCorrection, ParametricCorrectionPose, ParametricDef, ParametricElementKey, ParametricGridDef, ParametricGridKey,
     ParametricLayerDef,
     ParametricNodeCorrection, ParametricNodeKey, ParametricRotationNode, ParametricViewDef, Project, ProjectCreateOptions,
-    Rect2, RuntimePackage, Stage, TimelineEvent, Transform, Tween, TweenKey, VectorShape, ViewPiece, WardrobeCatalog,
+    Rect2, RuntimePackage, SecondaryCheckpoint, SecondaryDriver, SecondaryTrack, Stage, TimelineEvent, Transform, Tween,
+    TweenKey, VectorShape, ViewPiece, WardrobeCatalog,
     WardrobeItem, WardrobeSlot, WardrobeSlotDef, WardrobeState,
 };
+pub use secondary::{ResolvedSecondary, validate_secondary};
 pub use publish::{
     PublishLoss, PublishOptions, PublishReport, SUPPORTED_CAPABILITIES, derive_capabilities,
 };
