@@ -16,7 +16,7 @@ use std::collections::BTreeMap;
 
 use data_text_spine::curve::{sample_curve_frames, sample_deform_positions};
 use data_text_spine::model::{
-    BoneTimelineKind, BoneTransformMode, SpineAnimation, SpineMesh, SpineSkeleton,
+    BoneTimelineKind, BoneTransformMode, SpineAnimation, SpineAttachment, SpineMesh, SpineSkeleton,
 };
 use geometry::Affine2;
 
@@ -70,6 +70,7 @@ struct RuntimeBone {
 
 #[derive(Debug, Clone)]
 struct IkData {
+    order: usize,
     bones: Vec<usize>,
     target: usize,
     setup_mix: f64,
@@ -91,6 +92,7 @@ struct IkState {
 
 #[derive(Debug, Clone)]
 struct TransformData {
+    order: usize,
     bones: Vec<usize>,
     target: usize,
     local: bool,
@@ -114,11 +116,48 @@ struct Mixes {
     shear_y: f64,
 }
 
+#[derive(Debug, Clone)]
+struct PathGeometry {
+    closed: bool,
+    constant_speed: bool,
+    vertices: data_text_spine::model::SpineVertices,
+    lengths: Vec<f32>,
+}
+
+#[derive(Debug, Clone)]
+struct PathData {
+    order: usize,
+    bones: Vec<usize>,
+    target_bone: usize,
+    /// Bones whose world transforms feed path vertices (target slot bone + weighted bones).
+    vertex_bones: Vec<usize>,
+    position_mode: usize,
+    spacing_mode: usize,
+    rotate_mode: usize,
+    offset_rotation: f64,
+    setup_position: f64,
+    setup_spacing: f64,
+    setup_mix_rotate: f64,
+    setup_mix_x: f64,
+    setup_mix_y: f64,
+    geometry: Option<PathGeometry>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct PathState {
+    position: f64,
+    spacing: f64,
+    mix_rotate: f64,
+    mix_x: f64,
+    mix_y: f64,
+}
+
 #[derive(Debug, Clone, Copy)]
 enum CacheEntry {
     Bone(usize),
     Ik(usize),
     Transform(usize),
+    Path(usize),
 }
 
 /// Spine 运行时求值器：持有骨骼当前状态与约束求解顺序。
@@ -127,9 +166,11 @@ pub(crate) struct SpineRuntime {
     bones: Vec<RuntimeBone>,
     ik: Vec<IkData>,
     transform: Vec<TransformData>,
+    path: Vec<PathData>,
     cache: Vec<CacheEntry>,
     ik_states: Vec<IkState>,
     mix_states: Vec<Mixes>,
+    path_states: Vec<PathState>,
 }
 
 impl SpineRuntime {
@@ -171,6 +212,7 @@ impl SpineRuntime {
             .ik_constraints
             .iter()
             .map(|c| IkData {
+                order: c.order,
                 bones: c.bones.iter().copied().filter(|b| *b < bone_count).collect(),
                 target: c.target.min(bone_count.saturating_sub(1)),
                 setup_mix: f64::from(c.mix),
@@ -185,6 +227,7 @@ impl SpineRuntime {
             .transform_constraints
             .iter()
             .map(|c| TransformData {
+                order: c.order,
                 bones: c.bones.iter().copied().filter(|b| *b < bone_count).collect(),
                 target: c.target.min(bone_count.saturating_sub(1)),
                 local: c.local,
@@ -205,15 +248,60 @@ impl SpineRuntime {
                 },
             })
             .collect();
+        let path: Vec<PathData> = skel
+            .path_constraints
+            .iter()
+            .map(|c| {
+                let target_slot = c.target_slot.min(skel.slots.len().saturating_sub(1));
+                let target_bone = skel.slots.get(target_slot).map(|s| s.bone).unwrap_or(0).min(bone_count.saturating_sub(1));
+                let geometry = find_path_geometry(skel, target_slot);
+                let mut vertex_bones = vec![target_bone];
+                if let Some(geometry) = &geometry {
+                    if geometry.vertices.weighted {
+                        let mut cursor = 0usize;
+                        for _ in 0..geometry.vertices.vertex_count {
+                            let Some(&count) = geometry.vertices.bones.get(cursor) else { break };
+                            cursor += 1;
+                            for _ in 0..count {
+                                if let Some(&bone) = geometry.vertices.bones.get(cursor) {
+                                    if bone < bone_count && !vertex_bones.contains(&bone) {
+                                        vertex_bones.push(bone);
+                                    }
+                                }
+                                cursor += 1;
+                            }
+                        }
+                    }
+                }
+                PathData {
+                    order: c.order,
+                    bones: c.bones.iter().copied().filter(|b| *b < bone_count).collect(),
+                    target_bone,
+                    vertex_bones,
+                    position_mode: c.position_mode,
+                    spacing_mode: c.spacing_mode,
+                    rotate_mode: c.rotate_mode,
+                    offset_rotation: f64::from(c.offset_rotation),
+                    setup_position: f64::from(c.position),
+                    setup_spacing: f64::from(c.spacing),
+                    setup_mix_rotate: f64::from(c.mix_rotate),
+                    setup_mix_x: f64::from(c.mix_x),
+                    setup_mix_y: f64::from(c.mix_y),
+                    geometry,
+                }
+            })
+            .collect();
         let mut runtime = Self {
             bones,
             ik,
             transform,
+            path,
             cache: Vec::new(),
             ik_states: Vec::new(),
             mix_states: Vec::new(),
+            path_states: Vec::new(),
         };
-        runtime.cache = build_update_cache(&runtime.bones, &runtime.ik, &runtime.transform, skel);
+        runtime.cache = build_update_cache(&runtime.bones, &runtime.ik, &runtime.transform, &runtime.path);
         runtime.reset_states();
         runtime
     }
@@ -231,6 +319,17 @@ impl SpineRuntime {
             })
             .collect();
         self.mix_states = self.transform.iter().map(|c| c.setup_mixes).collect();
+        self.path_states = self
+            .path
+            .iter()
+            .map(|c| PathState {
+                position: c.setup_position,
+                spacing: c.setup_spacing,
+                mix_rotate: c.setup_mix_rotate,
+                mix_x: c.setup_mix_x,
+                mix_y: c.setup_mix_y,
+            })
+            .collect();
     }
 
     /// 重置到 setup pose（无任何时间线）并解算全部世界矩阵。
@@ -255,6 +354,7 @@ impl SpineRuntime {
         apply_bone_timelines(&mut self.bones, anim, time_f64);
         self.apply_ik_timelines(anim, time_f64);
         self.apply_transform_timelines(anim, time_f64);
+        self.apply_path_timelines(anim, time_f64);
         self.run_cache();
         self.bones.iter().map(|b| b.world).collect()
     }
@@ -323,6 +423,45 @@ impl SpineRuntime {
         }
     }
 
+    fn apply_path_timelines(&mut self, anim: &SpineAnimation, time: f64) {
+        for timeline in &anim.path_timelines {
+            if timeline.index >= self.path_states.len() || timeline.frames.is_empty() {
+                continue;
+            }
+            if time + TIME_EPS < f64::from(timeline.frames[0].time) {
+                continue;
+            }
+            let components = timeline.frames[0].values.len().max(1);
+            let values = sample_curve_frames(&timeline.frames, time as f32, components);
+            let state = &mut self.path_states[timeline.index];
+            match timeline.kind.as_str() {
+                "path-position" => {
+                    if let Some(value) = values.first() {
+                        state.position = f64::from(*value);
+                    }
+                }
+                "path-spacing" => {
+                    if let Some(value) = values.first() {
+                        state.spacing = f64::from(*value);
+                    }
+                }
+                "path-mix" => {
+                    if values.len() >= 3 {
+                        state.mix_rotate = f64::from(values[0]);
+                        state.mix_x = f64::from(values[1]);
+                        state.mix_y = f64::from(values[2]);
+                    } else if values.len() == 2 {
+                        // Spine 3.7 binary path-mix stores rotate mix + translate mix.
+                        state.mix_rotate = f64::from(values[0]);
+                        state.mix_x = f64::from(values[1]);
+                        state.mix_y = f64::from(values[1]);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
     fn run_cache(&mut self) {
         for bone in &mut self.bones {
             bone.applied = bone.local;
@@ -373,6 +512,11 @@ impl SpineRuntime {
                     let mixes = self.mix_states[index];
                     transform_apply(&mut self.bones, &data, &mixes);
                 }
+                CacheEntry::Path(index) => {
+                    let Some(data) = self.path.get(index).cloned() else { continue };
+                    let state = self.path_states[index];
+                    path_apply(&mut self.bones, &data, &state);
+                }
             }
         }
     }
@@ -418,57 +562,88 @@ fn sort_reset(bones: &[RuntimeBone], sorted: &mut [bool], children: &[usize], de
     }
 }
 
-fn build_update_cache(bones: &[RuntimeBone], ik: &[IkData], transform: &[TransformData], skel: &SpineSkeleton) -> Vec<CacheEntry> {
+fn build_update_cache(
+    bones: &[RuntimeBone],
+    ik: &[IkData],
+    transform: &[TransformData],
+    path: &[PathData],
+) -> Vec<CacheEntry> {
     let mut sorted = vec![false; bones.len()];
     let mut cache: Vec<CacheEntry> = Vec::new();
     let mut order: Vec<(usize, u8, usize)> = Vec::new();
-    for (index, c) in skel.ik_constraints.iter().enumerate() {
-        order.push((c.order, 0, index));
+    for (index, constraint) in ik.iter().enumerate() {
+        order.push((constraint.order, 0, index));
     }
-    for (index, c) in skel.transform_constraints.iter().enumerate() {
-        order.push((c.order, 1, index));
+    for (index, constraint) in transform.iter().enumerate() {
+        order.push((constraint.order, 1, index));
     }
-    // Path constraints are not solved; official order slots occupied by them are simply skipped.
+    for (index, constraint) in path.iter().enumerate() {
+        order.push((constraint.order, 2, index));
+    }
     order.sort_by_key(|(order, rank, index)| (*order, *rank, *index));
     for (_, rank, index) in order {
-        if rank == 0 {
-            let Some(constraint) = ik.get(index) else { continue };
-            if constraint.bones.is_empty() {
-                continue;
-            }
-            sort_bone(bones, &mut sorted, &mut cache, constraint.target, 0);
-            let first = constraint.bones[0];
-            sort_bone(bones, &mut sorted, &mut cache, first, 0);
-            cache.push(CacheEntry::Ik(index));
-            sort_reset(bones, &mut sorted, &bones[first].children, 0);
-            if constraint.bones.len() > 1 {
-                if let Some(last) = constraint.bones.last() {
-                    sorted[*last] = true;
+        match rank {
+            0 => {
+                let Some(constraint) = ik.get(index) else { continue };
+                if constraint.bones.is_empty() {
+                    continue;
                 }
-            }
-        } else {
-            let Some(constraint) = transform.get(index) else { continue };
-            if constraint.bones.is_empty() {
-                continue;
-            }
-            sort_bone(bones, &mut sorted, &mut cache, constraint.target, 0);
-            if constraint.local {
-                for &bone in &constraint.bones {
-                    if let Some(parent) = bones[bone].parent {
-                        sort_bone(bones, &mut sorted, &mut cache, parent, 0);
+                sort_bone(bones, &mut sorted, &mut cache, constraint.target, 0);
+                let first = constraint.bones[0];
+                sort_bone(bones, &mut sorted, &mut cache, first, 0);
+                cache.push(CacheEntry::Ik(index));
+                sort_reset(bones, &mut sorted, &bones[first].children, 0);
+                if constraint.bones.len() > 1 {
+                    if let Some(last) = constraint.bones.last() {
+                        sorted[*last] = true;
                     }
                 }
-            } else {
+            }
+            1 => {
+                let Some(constraint) = transform.get(index) else { continue };
+                if constraint.bones.is_empty() {
+                    continue;
+                }
+                sort_bone(bones, &mut sorted, &mut cache, constraint.target, 0);
+                if constraint.local {
+                    for &bone in &constraint.bones {
+                        if let Some(parent) = bones[bone].parent {
+                            sort_bone(bones, &mut sorted, &mut cache, parent, 0);
+                        }
+                    }
+                } else {
+                    for &bone in &constraint.bones {
+                        sort_bone(bones, &mut sorted, &mut cache, bone, 0);
+                    }
+                }
+                cache.push(CacheEntry::Transform(index));
+                for &bone in &constraint.bones {
+                    sort_reset(bones, &mut sorted, &bones[bone].children, 0);
+                }
+                for &bone in &constraint.bones {
+                    sorted[bone] = true;
+                }
+            }
+            _ => {
+                let Some(constraint) = path.get(index) else { continue };
+                if constraint.bones.is_empty() {
+                    continue;
+                }
+                for &bone in &constraint.vertex_bones {
+                    if bone < bones.len() {
+                        sort_bone(bones, &mut sorted, &mut cache, bone, 0);
+                    }
+                }
                 for &bone in &constraint.bones {
                     sort_bone(bones, &mut sorted, &mut cache, bone, 0);
                 }
-            }
-            cache.push(CacheEntry::Transform(index));
-            for &bone in &constraint.bones {
-                sort_reset(bones, &mut sorted, &bones[bone].children, 0);
-            }
-            for &bone in &constraint.bones {
-                sorted[bone] = true;
+                cache.push(CacheEntry::Path(index));
+                for &bone in &constraint.bones {
+                    sort_reset(bones, &mut sorted, &bones[bone].children, 0);
+                }
+                for &bone in &constraint.bones {
+                    sorted[bone] = true;
+                }
             }
         }
     }
@@ -476,6 +651,664 @@ fn build_update_cache(bones: &[RuntimeBone], ik: &[IkData], transform: &[Transfo
         sort_bone(bones, &mut sorted, &mut cache, index, 0);
     }
     cache
+}
+
+fn find_path_geometry(skel: &SpineSkeleton, slot_index: usize) -> Option<PathGeometry> {
+    let slot = skel.slots.get(slot_index)?;
+    let mut found: Option<&SpineAttachment> = None;
+    if let Some(key) = slot.attachment.as_deref() {
+        if let Some(skin) = skel.skins.iter().find(|skin| skin.name == "default") {
+            found = skin.find(slot_index, key);
+        }
+        if found.is_none() {
+            found = skel.skins.iter().find_map(|skin| skin.find(slot_index, key));
+        }
+    }
+    if found.is_none() {
+        found = skel.skins.iter().find_map(|skin| {
+            skin.slots
+                .get(&slot_index)
+                .and_then(|attachments| attachments.values().find(|att| matches!(att, SpineAttachment::Path { .. })))
+        });
+    }
+    match found? {
+        SpineAttachment::Path { closed, constant_speed, vertices, lengths, .. } => Some(PathGeometry {
+            closed: *closed,
+            constant_speed: *constant_speed,
+            vertices: vertices.clone(),
+            lengths: lengths.clone(),
+        }),
+        _ => None,
+    }
+}
+
+fn path_world_vertices(geometry: &PathGeometry, target_bone: usize, worlds: &[SpineWorld]) -> Vec<f64> {
+    let vertex_count = geometry.vertices.vertex_count;
+    if !geometry.vertices.weighted {
+        let xy = geometry.vertices.unweighted_xy();
+        let bone = worlds.get(target_bone).copied().unwrap_or_default();
+        let mut out = Vec::with_capacity(vertex_count * 2);
+        for item in xy.iter().take(vertex_count) {
+            let x = f64::from(item[0]);
+            let y = f64::from(item[1]);
+            out.push(bone.a * x + bone.b * y + bone.x);
+            out.push(bone.c * x + bone.d * y + bone.y);
+        }
+        return out;
+    }
+    let mut out = Vec::with_capacity(vertex_count * 2);
+    let mut b_cursor = 0usize;
+    let mut f_cursor = 0usize;
+    for _ in 0..vertex_count {
+        let Some(&count) = geometry.vertices.bones.get(b_cursor) else { break };
+        b_cursor += 1;
+        let mut wx = 0.0_f64;
+        let mut wy = 0.0_f64;
+        for _ in 0..count {
+            let Some(&bone_index) = geometry.vertices.bones.get(b_cursor) else { break };
+            b_cursor += 1;
+            let Some(&px) = geometry.vertices.vertices.get(f_cursor) else { break };
+            let Some(&py) = geometry.vertices.vertices.get(f_cursor + 1) else { break };
+            let Some(&weight) = geometry.vertices.vertices.get(f_cursor + 2) else { break };
+            f_cursor += 3;
+            if let Some(bone) = worlds.get(bone_index) {
+                let x = f64::from(px);
+                let y = f64::from(py);
+                let w = f64::from(weight);
+                wx += (bone.a * x + bone.b * y + bone.x) * w;
+                wy += (bone.c * x + bone.d * y + bone.y) * w;
+            }
+        }
+        out.push(wx);
+        out.push(wy);
+    }
+    out
+}
+
+fn path_copy_range(src: &[f64], start: usize, count: usize, dst: &mut [f64], dst_offset: usize) {
+    for i in 0..count {
+        let value = src.get(start + i).copied().unwrap_or(0.0);
+        if let Some(slot) = dst.get_mut(dst_offset + i) {
+            *slot = value;
+        }
+    }
+}
+
+fn path_add_before_position(p: f64, temp: &[f64], i: usize, out: &mut [f64], o: usize) {
+    let x1 = temp.get(i).copied().unwrap_or(0.0);
+    let y1 = temp.get(i + 1).copied().unwrap_or(0.0);
+    let x2 = temp.get(i + 2).copied().unwrap_or(x1);
+    let y2 = temp.get(i + 3).copied().unwrap_or(y1);
+    let dx = x2 - x1;
+    let dy = y2 - y1;
+    let r = dy.atan2(dx);
+    if o < out.len() {
+        out[o] = x1 + p * r.cos();
+    }
+    if o + 1 < out.len() {
+        out[o + 1] = y1 + p * r.sin();
+    }
+    if o + 2 < out.len() {
+        out[o + 2] = r;
+    }
+}
+
+fn path_add_after_position(p: f64, temp: &[f64], i: usize, out: &mut [f64], o: usize) {
+    let x1 = temp.get(i).copied().unwrap_or(0.0);
+    let y1 = temp.get(i + 1).copied().unwrap_or(0.0);
+    let x2 = temp.get(i + 2).copied().unwrap_or(x1);
+    let y2 = temp.get(i + 3).copied().unwrap_or(y1);
+    let dx = x2 - x1;
+    let dy = y2 - y1;
+    let r = dy.atan2(dx);
+    if o < out.len() {
+        out[o] = x2 + p * r.cos();
+    }
+    if o + 1 < out.len() {
+        out[o + 1] = y2 + p * r.sin();
+    }
+    if o + 2 < out.len() {
+        out[o + 2] = r;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn path_add_curve_position(
+    p: f64,
+    x1: f64,
+    y1: f64,
+    cx1: f64,
+    cy1: f64,
+    cx2: f64,
+    cy2: f64,
+    x2: f64,
+    y2: f64,
+    out: &mut [f64],
+    o: usize,
+    tangents: bool,
+) {
+    if p == 0.0 || p.is_nan() {
+        if o < out.len() {
+            out[o] = x1;
+        }
+        if o + 1 < out.len() {
+            out[o + 1] = y1;
+        }
+        if o + 2 < out.len() {
+            out[o + 2] = (cy1 - y1).atan2(cx1 - x1);
+        }
+        return;
+    }
+    let tt = p * p;
+    let ttt = tt * p;
+    let u = 1.0 - p;
+    let uu = u * u;
+    let uuu = uu * u;
+    let ut = u * p;
+    let ut3 = ut * 3.0;
+    let uut3 = u * ut3;
+    let utt3 = ut3 * p;
+    let x = x1 * uuu + cx1 * uut3 + cx2 * utt3 + x2 * ttt;
+    let y = y1 * uuu + cy1 * uut3 + cy2 * utt3 + y2 * ttt;
+    if o < out.len() {
+        out[o] = x;
+    }
+    if o + 1 < out.len() {
+        out[o + 1] = y;
+    }
+    if tangents && o + 2 < out.len() {
+        if p < 0.001 {
+            out[o + 2] = (cy1 - y1).atan2(cx1 - x1);
+        } else {
+            let tx = x - (x1 * uu + cx1 * ut * 2.0 + cx2 * tt);
+            let ty = y - (y1 * uu + cy1 * ut * 2.0 + cy2 * tt);
+            out[o + 2] = ty.atan2(tx);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn path_compute_world_positions(
+    data: &PathData,
+    geometry: &PathGeometry,
+    state: &PathState,
+    spaces: &[f64],
+    spaces_count: usize,
+    tangents: bool,
+    worlds: &[SpineWorld],
+) -> Vec<f64> {
+    let full = path_world_vertices(geometry, data.target_bone, worlds);
+    let mut out = vec![0.0_f64; spaces_count * 3 + 2];
+    if full.len() < 4 {
+        return out;
+    }
+    let full_len = full.len();
+    let closed = geometry.closed;
+    if !geometry.constant_speed {
+        let curve_count_base = full_len / 6;
+        let curve_count = if closed {
+            curve_count_base.saturating_sub(1)
+        } else {
+            curve_count_base.saturating_sub(2)
+        };
+        let path_length = geometry.lengths.get(curve_count).copied().unwrap_or(0.0) as f64;
+        let mut position = if data.position_mode == 1 {
+            state.position * path_length
+        } else {
+            state.position
+        };
+        let multiplier = match data.spacing_mode {
+            2 => path_length,
+            3 => path_length / spaces_count as f64,
+            _ => 1.0,
+        };
+        let mut world = vec![0.0_f64; 8];
+        let mut curve = 0usize;
+        let mut prev_curve = i32::MIN;
+        for i in 0..spaces_count {
+            let space = spaces.get(i).copied().unwrap_or(0.0) * multiplier;
+            position += space;
+            let mut p = position;
+            let o = i * 3;
+            if closed {
+                if path_length != 0.0 {
+                    p %= path_length;
+                    if p < 0.0 {
+                        p += path_length;
+                    }
+                }
+                curve = 0;
+            } else if p < 0.0 {
+                if prev_curve != -1 {
+                    prev_curve = -1;
+                    path_copy_range(&full, 2, 4, &mut world, 0);
+                }
+                path_add_before_position(p, &world, 0, &mut out, o);
+                continue;
+            } else if p > path_length {
+                if prev_curve != -2 {
+                    prev_curve = -2;
+                    path_copy_range(&full, full_len.saturating_sub(6), 4, &mut world, 0);
+                }
+                path_add_after_position(p - path_length, &world, 0, &mut out, o);
+                continue;
+            }
+            loop {
+                let Some(&length_raw) = geometry.lengths.get(curve) else { break };
+                let length = f64::from(length_raw);
+                if p > length {
+                    curve += 1;
+                    continue;
+                }
+                if curve == 0 {
+                    if length != 0.0 {
+                        p /= length;
+                    }
+                } else {
+                    let prev = geometry.lengths.get(curve - 1).copied().unwrap_or(0.0) as f64;
+                    let denom = length - prev;
+                    if denom != 0.0 {
+                        p = (p - prev) / denom;
+                    }
+                }
+                break;
+            }
+            if curve as i32 != prev_curve {
+                prev_curve = curve as i32;
+                if closed && curve == curve_count {
+                    path_copy_range(&full, full_len.saturating_sub(4), 4, &mut world, 0);
+                    path_copy_range(&full, 0, 4, &mut world, 4);
+                } else {
+                    path_copy_range(&full, curve * 6 + 2, 8, &mut world, 0);
+                }
+            }
+            path_add_curve_position(
+                p,
+                world[0],
+                world[1],
+                world[2],
+                world[3],
+                world[4],
+                world[5],
+                world[6],
+                world[7],
+                &mut out,
+                o,
+                tangents || (i > 0 && space == 0.0),
+            );
+        }
+        return out;
+    }
+    let mut vertices_length = full_len;
+    let mut curve_count = full_len / 6;
+    let mut world: Vec<f64>;
+    if closed {
+        vertices_length += 2;
+        world = vec![0.0_f64; vertices_length];
+        path_copy_range(&full, 2, full_len.saturating_sub(2), &mut world, 0);
+        path_copy_range(&full, 0, 2, &mut world, vertices_length - 4);
+        world[vertices_length - 2] = world[0];
+        world[vertices_length - 1] = world[1];
+    } else {
+        curve_count = curve_count.saturating_sub(1);
+        vertices_length = full_len.saturating_sub(4);
+        world = vec![0.0_f64; vertices_length];
+        path_copy_range(&full, 2, vertices_length, &mut world, 0);
+    }
+    let mut curves = vec![0.0_f64; curve_count];
+    let mut path_length = 0.0_f64;
+    if vertices_length >= 2 && curve_count > 0 {
+        let mut x1 = world[0];
+        let mut y1 = world[1];
+        for i in 0..curve_count {
+            let w = 2 + i * 6;
+            let cx1 = world.get(w).copied().unwrap_or(0.0);
+            let cy1 = world.get(w + 1).copied().unwrap_or(0.0);
+            let cx2 = world.get(w + 2).copied().unwrap_or(0.0);
+            let cy2 = world.get(w + 3).copied().unwrap_or(0.0);
+            let x2 = world.get(w + 4).copied().unwrap_or(0.0);
+            let y2 = world.get(w + 5).copied().unwrap_or(0.0);
+            let tmpx = (x1 - cx1 * 2.0 + cx2) * 0.1875;
+            let tmpy = (y1 - cy1 * 2.0 + cy2) * 0.1875;
+            let dddfx = ((cx1 - cx2) * 3.0 - x1 + x2) * 0.09375;
+            let dddfy = ((cy1 - cy2) * 3.0 - y1 + y2) * 0.09375;
+            let mut ddfx = tmpx * 2.0 + dddfx;
+            let mut ddfy = tmpy * 2.0 + dddfy;
+            let mut dfx = (cx1 - x1) * 0.75 + tmpx + dddfx * 0.16666667;
+            let mut dfy = (cy1 - y1) * 0.75 + tmpy + dddfy * 0.16666667;
+            path_length += (dfx * dfx + dfy * dfy).sqrt();
+            dfx += ddfx;
+            dfy += ddfy;
+            ddfx += dddfx;
+            ddfy += dddfy;
+            path_length += (dfx * dfx + dfy * dfy).sqrt();
+            dfx += ddfx;
+            dfy += ddfy;
+            path_length += (dfx * dfx + dfy * dfy).sqrt();
+            dfx += ddfx + dddfx;
+            dfy += ddfy + dddfy;
+            path_length += (dfx * dfx + dfy * dfy).sqrt();
+            curves[i] = path_length;
+            x1 = x2;
+            y1 = y2;
+        }
+    }
+    let mut position = if data.position_mode == 1 {
+        state.position * path_length
+    } else {
+        state.position
+    };
+    let multiplier = match data.spacing_mode {
+        2 => path_length,
+        3 => path_length / spaces_count as f64,
+        _ => 1.0,
+    };
+    let mut segments = [0.0_f64; 10];
+    let mut curve_length = 0.0_f64;
+    let mut curve = 0usize;
+    let mut segment = 0usize;
+    let mut prev_curve = i32::MIN;
+    let mut x1 = 0.0_f64;
+    let mut y1 = 0.0_f64;
+    let mut cx1 = 0.0_f64;
+    let mut cy1 = 0.0_f64;
+    let mut cx2 = 0.0_f64;
+    let mut cy2 = 0.0_f64;
+    let mut x2 = 0.0_f64;
+    let mut y2 = 0.0_f64;
+    for i in 0..spaces_count {
+        let space = spaces.get(i).copied().unwrap_or(0.0) * multiplier;
+        position += space;
+        let mut p = position;
+        let o = i * 3;
+        if closed {
+            if path_length != 0.0 {
+                p %= path_length;
+                if p < 0.0 {
+                    p += path_length;
+                }
+            }
+            curve = 0;
+        } else if p < 0.0 {
+            path_add_before_position(p, &world, 0, &mut out, o);
+            continue;
+        } else if p > path_length {
+            path_add_after_position(p - path_length, &world, vertices_length.saturating_sub(4), &mut out, o);
+            continue;
+        }
+        loop {
+            let Some(&length) = curves.get(curve) else { break };
+            if p > length {
+                curve += 1;
+                continue;
+            }
+            if curve == 0 {
+                if length != 0.0 {
+                    p /= length;
+                }
+            } else {
+                let prev = curves.get(curve - 1).copied().unwrap_or(0.0);
+                let denom = length - prev;
+                if denom != 0.0 {
+                    p = (p - prev) / denom;
+                }
+            }
+            break;
+        }
+        if curve as i32 != prev_curve {
+            prev_curve = curve as i32;
+            let ii = curve * 6;
+            x1 = world.get(ii).copied().unwrap_or(0.0);
+            y1 = world.get(ii + 1).copied().unwrap_or(0.0);
+            cx1 = world.get(ii + 2).copied().unwrap_or(0.0);
+            cy1 = world.get(ii + 3).copied().unwrap_or(0.0);
+            cx2 = world.get(ii + 4).copied().unwrap_or(0.0);
+            cy2 = world.get(ii + 5).copied().unwrap_or(0.0);
+            x2 = world.get(ii + 6).copied().unwrap_or(0.0);
+            y2 = world.get(ii + 7).copied().unwrap_or(0.0);
+            let tmpx = (x1 - cx1 * 2.0 + cx2) * 0.03;
+            let tmpy = (y1 - cy1 * 2.0 + cy2) * 0.03;
+            let dddfx = ((cx1 - cx2) * 3.0 - x1 + x2) * 0.006;
+            let dddfy = ((cy1 - cy2) * 3.0 - y1 + y2) * 0.006;
+            let mut ddfx = tmpx * 2.0 + dddfx;
+            let mut ddfy = tmpy * 2.0 + dddfy;
+            let mut dfx = (cx1 - x1) * 0.3 + tmpx + dddfx * 0.16666667;
+            let mut dfy = (cy1 - y1) * 0.3 + tmpy + dddfy * 0.16666667;
+            curve_length = (dfx * dfx + dfy * dfy).sqrt();
+            segments[0] = curve_length;
+            for seg in segments.iter_mut().skip(1).take(7) {
+                dfx += ddfx;
+                dfy += ddfy;
+                ddfx += dddfx;
+                ddfy += dddfy;
+                curve_length += (dfx * dfx + dfy * dfy).sqrt();
+                *seg = curve_length;
+            }
+            dfx += ddfx;
+            dfy += ddfy;
+            curve_length += (dfx * dfx + dfy * dfy).sqrt();
+            segments[8] = curve_length;
+            dfx += ddfx + dddfx;
+            dfy += ddfy + dddfy;
+            curve_length += (dfx * dfx + dfy * dfy).sqrt();
+            segments[9] = curve_length;
+            segment = 0;
+        }
+        let mut pp = p * curve_length;
+        loop {
+            let Some(&length) = segments.get(segment) else { break };
+            if pp > length {
+                segment += 1;
+                continue;
+            }
+            if segment == 0 {
+                if length != 0.0 {
+                    pp /= length;
+                }
+            } else {
+                let prev = segments[segment - 1];
+                let denom = length - prev;
+                if denom != 0.0 {
+                    pp = segment as f64 + (pp - prev) / denom;
+                }
+            }
+            break;
+        }
+        path_add_curve_position(
+            pp * 0.1,
+            x1,
+            y1,
+            cx1,
+            cy1,
+            cx2,
+            cy2,
+            x2,
+            y2,
+            &mut out,
+            o,
+            tangents || (i > 0 && space == 0.0),
+        );
+    }
+    out
+}
+
+fn path_apply(bones: &mut [RuntimeBone], data: &PathData, state: &PathState) {
+    let Some(geometry) = data.geometry.as_ref() else { return };
+    let mix_rotate = state.mix_rotate;
+    let mix_x = state.mix_x;
+    let mix_y = state.mix_y;
+    if mix_rotate == 0.0 && mix_x == 0.0 && mix_y == 0.0 {
+        return;
+    }
+    let bone_count = data.bones.len();
+    if bone_count == 0 || data.target_bone >= bones.len() {
+        return;
+    }
+    let tangents = data.rotate_mode == 0;
+    let scale = data.rotate_mode == 2;
+    let spaces_count = if tangents { bone_count } else { bone_count + 1 };
+    let mut spaces = vec![0.0_f64; spaces_count];
+    let mut lengths = vec![0.0_f64; bone_count];
+    let spacing = state.spacing;
+    match data.spacing_mode {
+        2 => {
+            if scale {
+                for i in 0..spaces_count.saturating_sub(1) {
+                    let bone = &bones[data.bones[i]];
+                    let setup_length = bone.length;
+                    let x = setup_length * bone.world.a;
+                    let y = setup_length * bone.world.c;
+                    lengths[i] = (x * x + y * y).sqrt();
+                }
+            }
+            for item in spaces.iter_mut().skip(1) {
+                *item = spacing;
+            }
+        }
+        3 => {
+            let mut sum = 0.0_f64;
+            let mut i = 0usize;
+            while i < spaces_count.saturating_sub(1) {
+                let bone = &bones[data.bones[i]];
+                let setup_length = bone.length;
+                if setup_length < 0.00001 {
+                    if scale {
+                        lengths[i] = 0.0;
+                    }
+                    i += 1;
+                    if let Some(slot) = spaces.get_mut(i) {
+                        *slot = spacing;
+                    }
+                } else {
+                    let x = setup_length * bone.world.a;
+                    let y = setup_length * bone.world.c;
+                    let length = (x * x + y * y).sqrt();
+                    if scale {
+                        lengths[i] = length;
+                    }
+                    i += 1;
+                    if let Some(slot) = spaces.get_mut(i) {
+                        *slot = length;
+                    }
+                    sum += length;
+                }
+            }
+            if sum > 0.0 {
+                let factor = spaces_count as f64 / sum * spacing;
+                for item in spaces.iter_mut().skip(1) {
+                    *item *= factor;
+                }
+            }
+        }
+        _ => {
+            let length_spacing = data.spacing_mode == 0;
+            let mut i = 0usize;
+            while i < spaces_count.saturating_sub(1) {
+                let bone = &bones[data.bones[i]];
+                let setup_length = bone.length;
+                if setup_length < 0.00001 {
+                    if scale {
+                        lengths[i] = 0.0;
+                    }
+                    i += 1;
+                    if let Some(slot) = spaces.get_mut(i) {
+                        *slot = spacing;
+                    }
+                } else {
+                    let x = setup_length * bone.world.a;
+                    let y = setup_length * bone.world.c;
+                    let length = (x * x + y * y).sqrt();
+                    if scale {
+                        lengths[i] = length;
+                    }
+                    i += 1;
+                    if let Some(slot) = spaces.get_mut(i) {
+                        let base = if length_spacing { setup_length + spacing } else { spacing };
+                        *slot = base * length / setup_length;
+                    }
+                }
+            }
+        }
+    }
+    let worlds: Vec<SpineWorld> = bones.iter().map(|bone| bone.world).collect();
+    let positions = path_compute_world_positions(data, geometry, state, &spaces, spaces_count, tangents, &worlds);
+    let mut bone_x = positions.first().copied().unwrap_or(0.0);
+    let mut bone_y = positions.get(1).copied().unwrap_or(0.0);
+    let mut offset_rotation = data.offset_rotation;
+    let tip = if offset_rotation == 0.0 {
+        data.rotate_mode == 1
+    } else {
+        let target = worlds[data.target_bone];
+        offset_rotation *= if target.a * target.d - target.b * target.c > 0.0 {
+            DEG_TO_RAD
+        } else {
+            -DEG_TO_RAD
+        };
+        false
+    };
+    for i in 0..bone_count {
+        let bone_index = data.bones[i];
+        let p = 3 + i * 3;
+        let x = positions.get(p).copied().unwrap_or(0.0);
+        let y = positions.get(p + 1).copied().unwrap_or(0.0);
+        let dx = x - bone_x;
+        let dy = y - bone_y;
+        {
+            let bone = &mut bones[bone_index];
+            bone.world.x += (bone_x - bone.world.x) * mix_x;
+            bone.world.y += (bone_y - bone.world.y) * mix_y;
+            if scale {
+                let length = lengths.get(i).copied().unwrap_or(0.0);
+                if length != 0.0 {
+                    let s = ((dx * dx + dy * dy).sqrt() / length - 1.0) * mix_rotate + 1.0;
+                    bone.world.a *= s;
+                    bone.world.c *= s;
+                }
+            }
+        }
+        bone_x = x;
+        bone_y = y;
+        if mix_rotate > 0.0 {
+            let bone = &mut bones[bone_index];
+            let a = bone.world.a;
+            let b = bone.world.b;
+            let c = bone.world.c;
+            let d = bone.world.d;
+            let mut r;
+            if tangents {
+                r = positions.get(p.saturating_sub(1)).copied().unwrap_or(0.0);
+            } else if spaces.get(i + 1).copied().unwrap_or(0.0) == 0.0 {
+                r = positions.get(p + 2).copied().unwrap_or(0.0);
+            } else {
+                r = dy.atan2(dx);
+            }
+            r -= c.atan2(a);
+            let mut cos;
+            let mut sin;
+            if tip {
+                cos = r.cos();
+                sin = r.sin();
+                let length = bone.length;
+                bone_x += (length * (cos * a - sin * c) - dx) * mix_rotate;
+                bone_y += (length * (sin * a + cos * c) - dy) * mix_rotate;
+            } else {
+                r += offset_rotation;
+            }
+            if r > std::f64::consts::PI {
+                r -= std::f64::consts::TAU;
+            } else if r < -std::f64::consts::PI {
+                r += std::f64::consts::TAU;
+            }
+            r *= mix_rotate;
+            cos = r.cos();
+            sin = r.sin();
+            bone.world.a = cos * a - sin * c;
+            bone.world.b = cos * b - sin * d;
+            bone.world.c = sin * a + cos * c;
+            bone.world.d = sin * b + cos * d;
+        }
+        update_applied_transform(bones, bone_index);
+    }
 }
 
 fn apply_bone_timelines(bones: &mut [RuntimeBone], anim: &SpineAnimation, time: f64) {
@@ -1638,6 +2471,59 @@ mod tests {
         let tip_y = tip.c * 10.0 + tip.y;
         assert!((tip_x - 10.0).abs() < 1e-4, "tip_x={tip_x}");
         assert!((tip_y - 10.0).abs() < 1e-4, "tip_y={tip_y}");
+    }
+
+    #[test]
+    fn path_constraint_follows_constant_speed_geometry() {
+        let make_bone = |parent, length, x| RuntimeBone {
+            parent,
+            mode: BoneTransformMode::Normal,
+            setup_mode: BoneTransformMode::Normal,
+            length,
+            setup: Local { x, y: 0.0, rotation: 0.0, scale_x: 1.0, scale_y: 1.0, shear_x: 0.0, shear_y: 0.0 },
+            local: Local { x, y: 0.0, rotation: 0.0, scale_x: 1.0, scale_y: 1.0, shear_x: 0.0, shear_y: 0.0 },
+            applied: Local { x, y: 0.0, rotation: 0.0, scale_x: 1.0, scale_y: 1.0, shear_x: 0.0, shear_y: 0.0 },
+            world: SpineWorld::default(),
+            children: vec![],
+        };
+        let mut bones = vec![make_bone(None, 0.0, 0.0), make_bone(Some(0), 10.0, 0.0)];
+        bones[0].world = SpineWorld { a: 1.0, b: 0.0, c: 0.0, d: 1.0, x: 0.0, y: 0.0 };
+        bones[1].world = SpineWorld { a: 1.0, b: 0.0, c: 0.0, d: 1.0, x: 0.0, y: 0.0 };
+        let geometry = PathGeometry {
+            closed: false,
+            constant_speed: true,
+            vertices: data_text_spine::model::SpineVertices {
+                vertex_count: 6,
+                weighted: false,
+                bones: vec![],
+                vertices: vec![0.0, 0.0, 100.0, 0.0, 100.0, 0.0, 200.0, 0.0, 200.0, 0.0, 300.0, 0.0],
+            },
+            lengths: vec![],
+        };
+        let data = PathData {
+            order: 0,
+            bones: vec![1],
+            target_bone: 0,
+            vertex_bones: vec![0],
+            position_mode: 0,
+            spacing_mode: 1,
+            rotate_mode: 1,
+            offset_rotation: 0.0,
+            setup_position: 0.0,
+            setup_spacing: 0.0,
+            setup_mix_rotate: 1.0,
+            setup_mix_x: 1.0,
+            setup_mix_y: 1.0,
+            geometry: Some(geometry),
+        };
+        let state = PathState { position: 0.6, spacing: 25.0, mix_rotate: 0.0, mix_x: 1.0, mix_y: 1.0 };
+        let worlds: Vec<SpineWorld> = bones.iter().map(|b| b.world).collect();
+        let pos = path_compute_world_positions(&data, data.geometry.as_ref().unwrap(), &state, &[0.0, 25.0], 2, false, &worlds);
+        // Values match official Spine 4.2 PathConstraint.computeWorldPositions on the same synthetic path.
+        assert!((pos[0] - 100.13578717296299).abs() < 1e-6, "pos0={}", pos[0]);
+        assert!((pos[3] - 125.40460010594174).abs() < 1e-6, "pos3={}", pos[3]);
+        path_apply(&mut bones, &data, &state);
+        assert!((bones[1].world.x - pos[0]).abs() < 1e-9, "x={}", bones[1].world.x);
     }
 
     #[test]

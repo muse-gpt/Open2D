@@ -200,6 +200,42 @@ test('Spine clipping attachment bakes a stage-space polygon mask track through T
     assert.deepEqual(Project.open(project.save()).renderPng(5), project.renderPng(5));
 });
 
+test('Spine path constraint follows an animated path through TS API', () => {
+    const rgba = new Uint8Array(32 * 32 * 4);
+    for (let i = 0; i < 32 * 32; i++) { rgba[i * 4] = 240; rgba[i * 4 + 1] = 90; rgba[i * 4 + 2] = 40; rgba[i * 4 + 3] = 255; }
+    const page = encodePng(32, 32, rgba);
+    const atlas = ['page.png', 'size: 32, 32', 'format: RGBA8888', 'pma: false', 'body', '  bounds: 0, 0, 16, 16', ''].join('\n');
+    const spine = JSON.stringify({
+        skeleton: { spine: '4.2.10', width: 256, height: 256 },
+        bones: [{ name: 'root' }, { name: 'follower', parent: 'root', length: 8, x: 0 }],
+        slots: [
+            { name: 'pathSlot', bone: 'root', attachment: 'path1' },
+            { name: 'body', bone: 'follower', attachment: 'body' },
+        ],
+        skins: [{
+            name: 'default',
+            attachments: {
+                pathSlot: { path1: { type: 'path', closed: false, constantSpeed: true, lengths: [], vertexCount: 6, vertices: [0, 0, 100, 0, 100, 0, 200, 0, 200, 0, 300, 0] } },
+                body: { body: { type: 'region', path: 'body', width: 16, height: 16 } },
+            },
+        }],
+        path: [{ name: 'follow', bones: ['follower'], target: 'pathSlot', positionMode: 'fixed', spacingMode: 'fixed', rotateMode: 'chain', position: 0, spacing: 0, mixRotate: 0, mixX: 1, mixY: 1 }],
+        animations: { idle: { path: { follow: { position: [{ time: 0, position: 0 }, { time: 1, position: 80 }] } } } },
+    });
+    const resourcesBase64 = { 'path.atlas': b64(Buffer.from(atlas)), 'page.png': b64(page) };
+    const { project, report } = Project.importAsset({
+        name: 'path.json', bytesBase64: b64(Buffer.from(spine)), resourcesBase64,
+        animation: 'idle', width: 256, height: 256, durationFrames: 24, strict: true,
+    });
+    assert.equal(report.format, 'spine-json');
+    assert.equal(report.achievedLevel, 'F4');
+    assert.ok(report.notes.some(n => n.includes('1 Path constraints solved')));
+    assert.ok(!report.losses.some(l => l.code === 'spine-path-constraints-not-solved' || l.code === 'constraint-timeline-unmapped'));
+    assert.ok(!report.losses.some(l => l.code === 'spine-non-renderable-attachment'));
+    assert.notDeepEqual(project.renderPng(0), project.renderPng(18));
+    assert.deepEqual(Project.open(project.save()).renderPng(9), project.renderPng(9));
+});
+
 test('Live2D motion3 parameter tracks and .moc3 F0-only honesty through TS API', () => {
     const motion = JSON.stringify({
         Version: 3, Meta: { Duration: 1, Fps: 30 },

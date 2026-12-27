@@ -3191,9 +3191,10 @@ fn import_spine(
         source_map.insert(format!("spine:bone:{}", bone.name), id);
     }
     let constraint_note = format!(
-        "Spine runtime baked per frame: {} IK + {} Transform constraints solved in official update-cache order; transformMode inheritance, per-axis/negative scale and shear are exact; {affine_bone_count} setup bone(s) use exact local affine overrides where uniform Transform cannot represent them",
+        "Spine runtime baked per frame: {} IK + {} Transform + {} Path constraints solved in official update-cache order; transformMode inheritance, per-axis/negative scale and shear are exact; {affine_bone_count} setup bone(s) use exact local affine overrides where uniform Transform cannot represent them",
         skel.ik_constraints.len(),
-        skel.transform_constraints.len()
+        skel.transform_constraints.len(),
+        skel.path_constraints.len()
     );
     notes.push(constraint_note);
     if skel.bones.iter().any(|b| b.skin_required)
@@ -3203,9 +3204,6 @@ fn import_spine(
         notes.push("Spine skinRequired bones/constraints are treated as active (Open2D skeleton evaluates a single skin)".to_owned());
     }
 
-    if !skel.path_constraints.is_empty() {
-        add_loss(&mut losses, "spine-path-constraints-not-solved", "Spine Path constraints", "skeleton", format!("{} Path constraints are not solved during pose evaluation", skel.path_constraints.len()));
-    }
     if !skel.physics_constraints.is_empty() {
         add_loss(&mut losses, "spine-physics-not-simulated", "Spine Physics constraints", "skeleton", format!("{} Physics constraints parsed in source model but not simulated (no secondary dynamics)", skel.physics_constraints.len()));
     }
@@ -3234,8 +3232,8 @@ fn import_spine(
     let mut deform_tracks: Vec<BakedDeformTrack> = Vec::new();
     let mut frame_worlds_open: Vec<Vec<Affine2>> = vec![rest_world.clone(); duration_frames as usize];
     if let Some(anim) = selected_anim {
-        if !anim.path_timelines.is_empty() || !anim.physics_timelines.is_empty() {
-            add_loss(&mut losses, "constraint-timeline-unmapped", "Spine constraint timelines", &anim.name, format!("path={} physics={} timeline(s) not evaluated on Open2D skeleton (IK/Transform timelines are baked)", anim.path_timelines.len(), anim.physics_timelines.len()));
+        if !anim.physics_timelines.is_empty() {
+            add_loss(&mut losses, "constraint-timeline-unmapped", "Spine constraint timelines", &anim.name, format!("physics={} timeline(s) not evaluated on Open2D skeleton (IK/Transform/Path timelines are baked)", anim.physics_timelines.len()));
         }
         if !anim.sequence_timelines.is_empty() {
             add_loss(&mut losses, "sequence-timeline-unmapped", "Spine sequence timelines", &anim.name, format!("{} sequence frame timelines not mapped in batch 1", anim.sequence_timelines.len()));
@@ -3392,6 +3390,9 @@ fn import_spine(
                 add_loss(&mut losses, "spine-missing-attachment", "Spine attachment key", &format!("{} / {key}", slot.name), "Attachment key not found in the active skin (animation-named keys may fall back to other skins)");
                 continue;
             };
+            if matches!(attachment, SpineAttachment::Path { .. }) && skel.path_constraints.iter().any(|pc| pc.target_slot == s_idx) {
+                continue;
+            }
             let layer_id = unique_name(&format!("spine-{}-{}", sanitize_id(&slot.name), sanitize_id(key)), &mut used_ids);
             let elem_id = format!("{layer_id}-elem");
 
@@ -3777,7 +3778,7 @@ fn import_spine(
     let placeholder_count = losses.iter().filter(|l| l.code == "placeholder-texture").count();
     if !project.components[root_index].layers.is_empty() && placeholder_count == 0 {
         achieved.push("F1");
-        let pose_approx = losses.iter().any(|l| matches!(l.code.as_str(), "spine-path-constraints-not-solved" | "spine-physics-not-simulated" | "constraint-timeline-unmapped" | "slot-dark-tint-ignored" | "deform-timeline-unmapped"));
+        let pose_approx = losses.iter().any(|l| matches!(l.code.as_str(), "spine-physics-not-simulated" | "constraint-timeline-unmapped" | "slot-dark-tint-ignored" | "deform-timeline-unmapped"));
         if pose_approx {
             notes.push("F1 scope: drawable layers have non-placeholder textures and render cleanly; IK/Transform constraints, transformMode inheritance, shear, per-axis/reflected scale, slot alpha, slot RGB tint (light multiply), draw order and FFD deform are baked per frame, while Path/Physics constraints, two-color dark tint and unresolved deform timelines are not represented (see those loss codes)".to_owned());
         }

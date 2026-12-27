@@ -20,23 +20,23 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # Cross-repo git dependencies must pin the full 40-character revision.
 wae = { git = "https://github.com/doki-land/wae-framework.git", rev = "f92f818fde7174154d77a87b55a5e44b367034c9", default-features = false }
-geometry = { git = "https://github.com/oovm/boost.rs.git", rev = "10727104132e9180525ef73fa9b9ad3ed877779a" }
-media-types = { git = "https://github.com/oovm/boost.rs.git", rev = "10727104132e9180525ef73fa9b9ad3ed877779a" }
-media-image = { git = "https://github.com/oovm/boost.rs.git", rev = "10727104132e9180525ef73fa9b9ad3ed877779a" }
-media-raster = { git = "https://github.com/oovm/boost.rs.git", rev = "10727104132e9180525ef73fa9b9ad3ed877779a" }
-media-canvas = { git = "https://github.com/oovm/boost.rs.git", rev = "10727104132e9180525ef73fa9b9ad3ed877779a" }
-data-binary-png = { git = "https://github.com/oovm/boost.rs.git", rev = "10727104132e9180525ef73fa9b9ad3ed877779a" }
-data-binary-psd = { git = "https://github.com/oovm/boost.rs.git", rev = "10727104132e9180525ef73fa9b9ad3ed877779a" }
-data-text-spine = { git = "https://github.com/oovm/boost.rs.git", rev = "10727104132e9180525ef73fa9b9ad3ed877779a" }
-data-binary-spine = { git = "https://github.com/oovm/boost.rs.git", rev = "10727104132e9180525ef73fa9b9ad3ed877779a" }
-data-text-live2d = { git = "https://github.com/oovm/boost.rs.git", rev = "10727104132e9180525ef73fa9b9ad3ed877779a" }
+geometry = { git = "https://github.com/oovm/boost.rs.git", rev = "0b6f3e512c6eb85a34824570f4dce28679bcf52e" }
+media-types = { git = "https://github.com/oovm/boost.rs.git", rev = "0b6f3e512c6eb85a34824570f4dce28679bcf52e" }
+media-image = { git = "https://github.com/oovm/boost.rs.git", rev = "0b6f3e512c6eb85a34824570f4dce28679bcf52e" }
+media-raster = { git = "https://github.com/oovm/boost.rs.git", rev = "0b6f3e512c6eb85a34824570f4dce28679bcf52e" }
+media-canvas = { git = "https://github.com/oovm/boost.rs.git", rev = "0b6f3e512c6eb85a34824570f4dce28679bcf52e" }
+data-binary-png = { git = "https://github.com/oovm/boost.rs.git", rev = "0b6f3e512c6eb85a34824570f4dce28679bcf52e" }
+data-binary-psd = { git = "https://github.com/oovm/boost.rs.git", rev = "0b6f3e512c6eb85a34824570f4dce28679bcf52e" }
+data-text-spine = { git = "https://github.com/oovm/boost.rs.git", rev = "0b6f3e512c6eb85a34824570f4dce28679bcf52e" }
+data-binary-spine = { git = "https://github.com/oovm/boost.rs.git", rev = "0b6f3e512c6eb85a34824570f4dce28679bcf52e" }
+data-text-live2d = { git = "https://github.com/oovm/boost.rs.git", rev = "0b6f3e512c6eb85a34824570f4dce28679bcf52e" }
 encoding_rs = "0.8.35"
-data-binary-zip = { git = "https://github.com/oovm/boost.rs.git", rev = "10727104132e9180525ef73fa9b9ad3ed877779a" }
-data-binary-core = { git = "https://github.com/oovm/boost.rs.git", rev = "10727104132e9180525ef73fa9b9ad3ed877779a" }
-boost-source = { git = "https://github.com/oovm/boost.rs.git", rev = "10727104132e9180525ef73fa9b9ad3ed877779a" }
-media-svg = { git = "https://github.com/oovm/boost.rs.git", rev = "10727104132e9180525ef73fa9b9ad3ed877779a" }
-data-compression = { git = "https://github.com/oovm/boost.rs.git", rev = "10727104132e9180525ef73fa9b9ad3ed877779a" }
-data-checksum = { git = "https://github.com/oovm/boost.rs.git", rev = "10727104132e9180525ef73fa9b9ad3ed877779a" }
+data-binary-zip = { git = "https://github.com/oovm/boost.rs.git", rev = "0b6f3e512c6eb85a34824570f4dce28679bcf52e" }
+data-binary-core = { git = "https://github.com/oovm/boost.rs.git", rev = "0b6f3e512c6eb85a34824570f4dce28679bcf52e" }
+boost-source = { git = "https://github.com/oovm/boost.rs.git", rev = "0b6f3e512c6eb85a34824570f4dce28679bcf52e" }
+media-svg = { git = "https://github.com/oovm/boost.rs.git", rev = "0b6f3e512c6eb85a34824570f4dce28679bcf52e" }
+data-compression = { git = "https://github.com/oovm/boost.rs.git", rev = "0b6f3e512c6eb85a34824570f4dce28679bcf52e" }
+data-checksum = { git = "https://github.com/oovm/boost.rs.git", rev = "0b6f3e512c6eb85a34824570f4dce28679bcf52e" }
 
 [profile.release]
 lto = true
