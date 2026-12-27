@@ -548,7 +548,7 @@ pub(super) fn import_dragonbones(
             let layer_id = format!("db-layer-{si}-{di}");
             push_mesh_layer(
                 &mut elements, &mut layers, &layer_id, &elem_id, &asset_id, &sname, &slot_keys[si],
-                &key, duration_frames, &mesh_def, &weights, 1.0, si, di as i32, Vec::new(), "normal".to_owned(), Vec::new(), [1.0, 1.0, 1.0], Vec::new(), None,
+                &key, duration_frames, &mesh_def, &weights, 1.0, si, di as i32, Vec::new(), "normal".to_owned(), Vec::new(), [1.0, 1.0, 1.0], Vec::new(), [0.0, 0.0, 0.0], Vec::new(), None,
             );
             source_map.entry(format!("dragonbones:slot:{sname}")).or_insert(layer_id.clone());
             source_map.insert(format!("dragonbones:display:{sname}:{di}"), layer_id);

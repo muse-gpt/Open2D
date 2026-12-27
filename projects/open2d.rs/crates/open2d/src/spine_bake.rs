@@ -2148,10 +2148,10 @@ pub(crate) fn slot_alpha_at(skel: &SpineSkeleton, anim: Option<&SpineAnimation>,
     alpha.clamp(0.0, 1.0)
 }
 
-/// 采样一个 slot 在 `time`（秒）的 RGB 乘色（setup slot color RGB + rgba/rgb/rgba2/rgb2 时间线）。
+/// 采样一个 slot 在 `time`（秒）的 RGB 乘色（setup slot color RGB + rgba/rgb/rgba2/rgb2 时间线的 light 部分）。
 ///
-/// `rgba2` / `rgb2` 是双色 tint：这里只取 light 颜色的 RGB，dark 颜色不可由单一 RGB
-/// 乘色表示，由导入层单独记 `slot-dark-tint-ignored` 损失。
+/// `rgba2` / `rgb2` 的双色 tint 同时带 dark 端点，由 [`slot_dark_at`] 单独采样并由渲染层按
+/// `tex * light + (1 - tex) * dark` 组合。
 pub(crate) fn slot_tint_at(skel: &SpineSkeleton, anim: Option<&SpineAnimation>, slot_index: usize, time: f32) -> [f32; 3] {
     let setup_slot = skel.slots.get(slot_index);
     let setup = setup_slot
@@ -2183,8 +2183,39 @@ pub(crate) fn slot_tint_at(skel: &SpineSkeleton, anim: Option<&SpineAnimation>, 
     [tint[0].clamp(0.0, 1.0), tint[1].clamp(0.0, 1.0), tint[2].clamp(0.0, 1.0)]
 }
 
-/// 该动画含双色（light + dark）tint 时间线的数量；dark 颜色不在 Open2D 单乘色表达范围内。
-pub(crate) fn has_dark_tint_timelines(anim: &SpineAnimation) -> usize {
+/// 采样一个 slot 在 `time`（秒）的双色 dark 端点（setup `dark` + rgba2/rgb2 时间线）。
+pub(crate) fn slot_dark_at(skel: &SpineSkeleton, anim: Option<&SpineAnimation>, slot_index: usize, time: f32) -> [f32; 3] {
+    let setup = skel
+        .slots
+        .get(slot_index)
+        .and_then(|slot| slot.dark_color)
+        .unwrap_or([0.0, 0.0, 0.0]);
+    let Some(anim) = anim else {
+        return [setup[0].clamp(0.0, 1.0), setup[1].clamp(0.0, 1.0), setup[2].clamp(0.0, 1.0)];
+    };
+    let mut dark = setup;
+    for timeline in &anim.slot_timelines {
+        if timeline.slot_index != slot_index || timeline.frames.is_empty() {
+            continue;
+        }
+        if (f64::from(time) + TIME_EPS) < f64::from(timeline.frames[0].time) {
+            continue;
+        }
+        let (components, dark_offset) = match timeline.kind.as_str() {
+            "rgba2" => (7, 4),
+            "rgb2" => (6, 3),
+            _ => continue,
+        };
+        let values = sample_curve_frames(&timeline.frames, time, components);
+        if values.len() >= dark_offset + 3 {
+            dark = [values[dark_offset], values[dark_offset + 1], values[dark_offset + 2]];
+        }
+    }
+    [dark[0].clamp(0.0, 1.0), dark[1].clamp(0.0, 1.0), dark[2].clamp(0.0, 1.0)]
+}
+
+/// 该动画含双色（light + dark）tint 时间线的数量。
+pub(crate) fn count_two_color_timelines(anim: &SpineAnimation) -> usize {
     anim.slot_timelines.iter().filter(|t| matches!(t.kind.as_str(), "rgba2" | "rgb2")).count()
 }
 

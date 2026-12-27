@@ -380,12 +380,86 @@ fn spine_slot_rgb_tint_is_baked_sampled_and_rendered() {
 }
 
 #[test]
-fn spine_dual_color_dark_tint_is_reported_as_loss() {
-    let mut val = rig_json();
-    val["slots"][1]["dark"] = json!("102030");
-    let res = import_rig(&val, 30, 20);
+fn spine_dual_color_dark_tint_baked_sampled_and_rendered() {
+    let val = json!({
+        "skeleton": { "spine": "4.2.43", "x": -32, "y": -32, "width": 64, "height": 64, "fps": 30 },
+        "bones": [{ "name": "root" }],
+        "slots": [{ "name": "s", "bone": "root", "attachment": "q", "color": "ffffffff", "dark": "ff0000" }],
+        "skins": [{
+            "name": "default",
+            "attachments": {
+                "s": { "q": { "type": "region", "path": "quad", "width": 16, "height": 16 } }
+            }
+        }],
+        "animations": {
+            "act": {
+                "slots": {
+                    "s": {
+                        "twoColor": [
+                            { "time": 0, "light": "ffffffff", "dark": "ff0000" },
+                            { "time": 0.5, "light": "808080ff", "dark": "0000ff" }
+                        ]
+                    }
+                }
+            }
+        }
+    });
+    let text = serde_json::to_string(&val).unwrap();
+    let mut resources = BTreeMap::new();
+    resources.insert("rig.atlas".to_owned(), encode_base64(atlas_text().as_bytes()));
+    resources.insert("page.png".to_owned(), encode_base64(&make_png_page(32, 32)));
+    let req = ImportAssetRequest {
+        name: Some("two-color.json".to_owned()),
+        bytes_base64: Some(encode_base64(text.as_bytes())),
+        resources_base64: resources,
+        animation: Some("act".to_owned()),
+        width: Some(64),
+        height: Some(64),
+        fps: Some(30),
+        duration_frames: Some(20),
+        strict: true,
+        ..ImportAssetRequest::default()
+    };
+    let res = import_asset(&req).expect("two-color spine import");
     let losses = loss_codes(&res);
-    assert!(losses.iter().any(|l| l == "slot-dark-tint-ignored"), "setup dark two-color tint must be explicit: {losses:?}");
+    assert!(!losses.iter().any(|l| l == "slot-dark-tint-ignored"), "two-color tint is represented, not lost: {losses:?}");
+    assert!(
+        res.report.notes.iter().any(|n| n.contains("Spine two-color tint") && n.contains("1 two-color timeline(s)")),
+        "two-color note: {:?}",
+        res.report.notes
+    );
+    let comp = &res.project.components[0];
+    let layer = comp.layers.iter().find(|l| l.id == "spine-s-q").expect("slot layer");
+    assert_eq!(layer.dark, [1.0, 0.0, 0.0], "setup dark endpoint baked statically");
+    assert!(layer.dark_keys.len() >= 2, "animated dark keys: {:?}", layer.dark_keys);
+    assert_eq!(layer.dark_keys.first().unwrap().dark, [1.0, 0.0, 0.0]);
+    let last_dark = layer.dark_keys.last().unwrap().dark;
+    assert_eq!(last_dark, [0.0, 0.0, 1.0]);
+    assert!((layer.tint_keys.last().unwrap().tint[0] - 0x80 as f32 / 255.0).abs() < 1e-3);
+
+    let table0 = open2d::evaluate(&res.project, 0).expect("evaluate frame 0");
+    let draw0 = table0.layers.iter().find(|d| d.layer == "spine-s-q").expect("draw 0");
+    assert_eq!(draw0.dark, [1.0, 0.0, 0.0]);
+    let table15 = open2d::evaluate(&res.project, 15).expect("evaluate frame 15");
+    let draw15 = table15.layers.iter().find(|d| d.layer == "spine-s-q").expect("draw 15");
+    assert_eq!(draw15.dark, [0.0, 0.0, 1.0]);
+
+    let f0 = render_frame(&res.project, 0).expect("render 0");
+    let f15 = render_frame(&res.project, 15).expect("render 15");
+    let idx = f0
+        .pixels
+        .chunks_exact(4)
+        .position(|p| p[3] == 255 && p[0] > 200)
+        .expect("opaque red pixel from the atlas left half");
+    let p0 = &f0.pixels[idx * 4..idx * 4 + 4];
+    let p15 = &f15.pixels[idx * 4..idx * 4 + 4];
+    assert_eq!(p0, &[255, 30, 30, 255], "frame 0 light=white dark=red lifts red to full");
+    assert!((i32::from(p15[0]) - 115).abs() <= 1, "two-color red channel {p15:?}");
+    assert!((i32::from(p15[1]) - 15).abs() <= 1, "two-color green channel {p15:?}");
+    assert!((i32::from(p15[2]) - 240).abs() <= 1, "two-color blue channel {p15:?}");
+
+    let reopened = open2d::Project::open(&res.project.save().unwrap()).expect("reopen two-color project");
+    assert_eq!(render_frame(&reopened, 15).unwrap().pixels, f15.pixels);
 }
 
 #[test]

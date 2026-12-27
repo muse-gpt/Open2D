@@ -28,6 +28,10 @@ fn default_tint() -> [f32; 3] {
     [1.0, 1.0, 1.0]
 }
 
+fn default_dark() -> [f32; 3] {
+    [0.0, 0.0, 0.0]
+}
+
 fn default_blend() -> String {
     "normal".to_owned()
 }
@@ -1018,6 +1022,16 @@ pub struct TintKey {
     pub tint: [f32; 3],
 }
 
+/// One sampled two-color dark tint key; holds until the next key.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DarkKey {
+    /// Component-local start frame; holds until the next key.
+    pub frame: u32,
+    /// Dark endpoint RGB channels (`0.0` leaves the light multiply unchanged).
+    pub dark: [f32; 3],
+}
+
 /// One sampled stage-space polygon mask key; holds until the next key.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1064,6 +1078,12 @@ pub struct Layer {
     /// Sampled RGB tint overrides; the last key with `frame <= local frame` wins, otherwise `tint` applies.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tint_keys: Vec<TintKey>,
+    /// Static two-color dark endpoint RGB (`0.0` leaves the light multiply unchanged).
+    #[serde(default = "default_dark")]
+    pub dark: [f32; 3],
+    /// Sampled dark tint overrides; the last key with `frame <= local frame` wins, otherwise `dark` applies.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dark_keys: Vec<DarkKey>,
     /// Optional keyed transform tween.
     #[serde(default)]
     pub tween: Option<Tween>,
@@ -1104,6 +1124,8 @@ impl Default for Layer {
             order_keys: Vec::new(),
             tint: default_tint(),
             tint_keys: Vec::new(),
+            dark: default_dark(),
+            dark_keys: Vec::new(),
             tween: None,
             mask: None,
             mask_space: default_mask_space(),
@@ -1916,6 +1938,34 @@ pub fn validate_stage<S: Stage + ?Sized>(stage: &S) -> Result<(), Open2dError> {
                 if key.tint.iter().any(|channel| !channel.is_finite() || *channel < 0.0 || *channel > 1.0) {
                     return Err(Open2dError::invalid_scene(format!(
                         "layer `{}` in `{}` tint at frame {} must be within 0..=1",
+                        layer.id, component.id, key.frame
+                    )));
+                }
+            }
+            if layer.dark.iter().any(|channel| !channel.is_finite() || *channel < 0.0 || *channel > 1.0) {
+                return Err(Open2dError::invalid_scene(format!(
+                    "layer `{}` in `{}` dark tint must be within 0..=1",
+                    layer.id, component.id
+                )));
+            }
+            for window in layer.dark_keys.windows(2) {
+                if window[0].frame >= window[1].frame {
+                    return Err(Open2dError::invalid_scene(format!(
+                        "layer `{}` in `{}` dark keys must be ordered by strictly increasing frame",
+                        layer.id, component.id
+                    )));
+                }
+            }
+            for key in &layer.dark_keys {
+                if key.frame >= component.duration_frames {
+                    return Err(Open2dError::invalid_scene(format!(
+                        "layer `{}` in `{}` dark key frame {} is outside duration {}",
+                        layer.id, component.id, key.frame, component.duration_frames
+                    )));
+                }
+                if key.dark.iter().any(|channel| !channel.is_finite() || *channel < 0.0 || *channel > 1.0) {
+                    return Err(Open2dError::invalid_scene(format!(
+                        "layer `{}` in `{}` dark tint at frame {} must be within 0..=1",
                         layer.id, component.id, key.frame
                     )));
                 }

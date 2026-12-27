@@ -1569,7 +1569,7 @@ pub(super) fn import_lottie_value(
             blend: "normal".to_owned(),
             order_keys: Vec::new(),
             tint: [1.0, 1.0, 1.0],
-            tint_keys: Vec::new(),
+            tint_keys: Vec::new(), dark: [0.0, 0.0, 0.0], dark_keys: Vec::new(),
             tween: None,
             mask: None,
             mask_space: "layer".to_owned(),

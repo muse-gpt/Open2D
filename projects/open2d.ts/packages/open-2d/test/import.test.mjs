@@ -162,6 +162,47 @@ test('Spine JSON + atlas + PNG page imports editable rig with F4 and strict fail
     assert.throws(() => Project.importAsset({ name: 'hero.json', bytesBase64: b64(Buffer.from(spine)), resourcesBase64: incomplete, strict: true }));
 });
 
+test('Spine twoColor timeline bakes light and dark endpoints through TS API', () => {
+    const rgba = new Uint8Array(32 * 32 * 4);
+    for (let i = 0; i < 32 * 32; i++) { rgba[i * 4] = 230; rgba[i * 4 + 1] = 30; rgba[i * 4 + 2] = 30; rgba[i * 4 + 3] = 255; }
+    const page = encodePng(32, 32, rgba);
+    const atlas = ['page.png', 'size: 32, 32', 'format: RGBA8888', 'pma: false', 'body', '  bounds: 0, 0, 16, 16', ''].join('\n');
+    const spine = JSON.stringify({
+        skeleton: { spine: '4.2.43', width: 64, height: 64 },
+        bones: [{ name: 'root' }],
+        slots: [{ name: 's0', bone: 'root', attachment: 'body', color: 'ffffffff', dark: 'ff0000' }],
+        skins: [{ name: 'default', attachments: { s0: { body: { type: 'region', path: 'body', width: 16, height: 16 } } } }],
+        animations: {
+            idle: {
+                slots: {
+                    s0: {
+                        twoColor: [
+                            { time: 0, light: 'ffffffff', dark: 'ff0000' },
+                            { time: 0.5, light: '808080ff', dark: '0000ff' },
+                        ],
+                    },
+                },
+            },
+        },
+    });
+    const resourcesBase64 = { 'two-color.atlas': b64(Buffer.from(atlas)), 'page.png': b64(page) };
+    const { project, report } = Project.importAsset({
+        name: 'two-color.json', bytesBase64: b64(Buffer.from(spine)), resourcesBase64,
+        animation: 'idle', width: 128, height: 128, durationFrames: 24, strict: true,
+    });
+    assert.equal(report.format, 'spine-json');
+    assert.equal(report.achievedLevel, 'F4');
+    assert.deepEqual(report.losses, []);
+    assert.ok(report.notes.some(n => n.includes('Spine two-color tint') && n.includes('1 two-color timeline(s)')));
+    const layer = project.data.components[0].layers[0];
+    assert.deepEqual(layer.dark, [1, 0, 0]);
+    assert.ok(layer.darkKeys.length >= 2, 'animated dark keys baked');
+    assert.deepEqual(layer.darkKeys[0].dark, [1, 0, 0]);
+    assert.deepEqual(layer.darkKeys[layer.darkKeys.length - 1].dark, [0, 0, 1]);
+    assert.notDeepEqual(project.renderPng(0), project.renderPng(12));
+    assert.deepEqual(Project.open(project.save()).renderPng(12), project.renderPng(12));
+});
+
 test('Spine clipping attachment bakes a stage-space polygon mask track through TS API', () => {
     const rgba = new Uint8Array(32 * 32 * 4);
     for (let i = 0; i < 32 * 32; i++) { rgba[i * 4] = 30; rgba[i * 4 + 1] = 180; rgba[i * 4 + 2] = 240; rgba[i * 4 + 3] = 255; }

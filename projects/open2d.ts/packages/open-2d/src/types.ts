@@ -78,6 +78,12 @@ export interface TintKey {
     tint: [number, number, number];
 }
 
+/** Per-frame two-color dark endpoint (`0` leaves the light multiply unchanged), holds until the next key. */
+export interface DarkKey {
+    frame: number;
+    dark: [number, number, number];
+}
+
 export type WardrobeSlot =
     | 'back-hair'
     | 'front-hair'
@@ -463,6 +469,10 @@ export interface Layer {
     tint?: [number, number, number];
     /** Per-frame RGB tint track; when present the sampled value replaces `tint`. */
     tintKeys?: TintKey[];
+    /** Static two-color dark endpoint; combined as `tex * light + (1 - tex) * dark`. */
+    dark?: [number, number, number];
+    /** Per-frame dark endpoint track; when present the sampled value replaces `dark`. */
+    darkKeys?: DarkKey[];
     tween?: Tween | null;
     mask?: Mask | null;
     /** Mask coordinate space; defaults to layer. */

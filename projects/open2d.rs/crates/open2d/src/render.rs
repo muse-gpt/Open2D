@@ -507,21 +507,29 @@ fn draw_mesh_mask(frame: &mut Frame, mask: &Mask, mapping: &MeshMapping) {
     }
 }
 
-/// Multiplies the layer's RGB channels in place by its authored tint.
-fn apply_layer_tint(frame: &mut Frame, tint: [f32; 3]) {
-    if (tint[0] - 1.0).abs() <= 1e-6 && (tint[1] - 1.0).abs() <= 1e-6 && (tint[2] - 1.0).abs() <= 1e-6 {
+/// Applies the layer's straight-alpha tint: `tex * light + (1 - tex) * dark` per RGB channel.
+fn apply_layer_tint(frame: &mut Frame, tint: [f32; 3], dark: [f32; 3]) {
+    let light_identity = (tint[0] - 1.0).abs() <= 1e-6 && (tint[1] - 1.0).abs() <= 1e-6 && (tint[2] - 1.0).abs() <= 1e-6;
+    let dark_identity = dark[0].abs() <= 1e-6 && dark[1].abs() <= 1e-6 && dark[2].abs() <= 1e-6;
+    if light_identity && dark_identity {
         return;
     }
-    let r = tint[0].clamp(0.0, 1.0);
-    let g = tint[1].clamp(0.0, 1.0);
-    let b = tint[2].clamp(0.0, 1.0);
+    let lr = tint[0].clamp(0.0, 1.0);
+    let lg = tint[1].clamp(0.0, 1.0);
+    let lb = tint[2].clamp(0.0, 1.0);
+    let dr = dark[0].clamp(0.0, 1.0);
+    let dg = dark[1].clamp(0.0, 1.0);
+    let db = dark[2].clamp(0.0, 1.0);
     for px in frame.pixels.chunks_exact_mut(4) {
         if px[3] == 0 {
             continue;
         }
-        px[0] = (f32::from(px[0]) * r).round().clamp(0.0, 255.0) as u8;
-        px[1] = (f32::from(px[1]) * g).round().clamp(0.0, 255.0) as u8;
-        px[2] = (f32::from(px[2]) * b).round().clamp(0.0, 255.0) as u8;
+        let r = f32::from(px[0]) / 255.0;
+        let g = f32::from(px[1]) / 255.0;
+        let b = f32::from(px[2]) / 255.0;
+        px[0] = ((r * lr + (1.0 - r) * dr).clamp(0.0, 1.0) * 255.0).round() as u8;
+        px[1] = ((g * lg + (1.0 - g) * dg).clamp(0.0, 1.0) * 255.0).round() as u8;
+        px[2] = ((b * lb + (1.0 - b) * db).clamp(0.0, 1.0) * 255.0).round() as u8;
     }
 }
 
@@ -585,7 +593,7 @@ pub fn render_frame_with<S: Stage + ?Sized>(
                 draw_fix(layer_frame, fix);
             }
         }
-        apply_layer_tint(layer_frame, draw.info.tint);
+        apply_layer_tint(layer_frame, draw.info.tint, draw.info.dark);
         if let Some(entry) = stack.layer_entry(index) {
             entry.opacity = draw.info.opacity.clamp(0.0, 1.0);
             entry.blend = match draw.info.blend.as_str() {

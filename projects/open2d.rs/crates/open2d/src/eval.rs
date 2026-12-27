@@ -109,6 +109,9 @@ pub struct DrawLayer {
     /// Multiplicative RGB tint (`1.0` leaves colors unchanged).
     #[serde(default = "default_tint")]
     pub tint: [f32; 3],
+    /// Two-color dark endpoint RGB (`0.0` leaves the light multiply unchanged).
+    #[serde(default = "default_dark")]
+    pub dark: [f32; 3],
     /// Effective layer or piece mask, if any.
     pub mask: Option<Mask>,
     /// Coordinate space of `mask`: `layer` or `stage`.
@@ -454,6 +457,10 @@ fn default_tint() -> [f32; 3] {
     [1.0, 1.0, 1.0]
 }
 
+fn default_dark() -> [f32; 3] {
+    [0.0, 0.0, 0.0]
+}
+
 fn default_blend() -> String {
     "normal".to_owned()
 }
@@ -470,6 +477,16 @@ fn sampled_layer_tint(layer: &Layer, local_frame: u32) -> [f32; 3] {
         .find(|key| key.frame <= local_frame)
         .map(|key| key.tint)
         .unwrap_or(layer.tint)
+}
+
+fn sampled_layer_dark(layer: &Layer, local_frame: u32) -> [f32; 3] {
+    layer
+        .dark_keys
+        .iter()
+        .rev()
+        .find(|key| key.frame <= local_frame)
+        .map(|key| key.dark)
+        .unwrap_or(layer.dark)
 }
 
 fn sampled_layer_mask(layer: &Layer, local_frame: u32) -> Option<Mask> {
@@ -583,6 +600,7 @@ fn direct_draw_info(
     entry_affine: &Affine2,
     opacity: f32,
     tint: [f32; 3],
+    dark: [f32; 3],
     mask: Option<Mask>,
 ) -> DrawLayer {
     let (x, y, rotation, scale) = decompose(entry_affine);
@@ -603,6 +621,7 @@ fn direct_draw_info(
         opacity,
         blend: layer.blend.clone(),
         tint,
+        dark,
         mask,
         mask_space: layer.mask_space.clone(),
         slot: None,
@@ -824,6 +843,7 @@ fn collect_component<S: Stage + ?Sized>(
             .and_then(|entry| entry.opacity)
             .unwrap_or_else(|| sampled_layer_opacity(layer, local_frame));
         let tint = sampled_layer_tint(layer, local_frame);
+        let dark = sampled_layer_dark(layer, local_frame);
         let base_order = sampled_layer_order(component, layer, local_frame);
         let resolved_nodes: Vec<ResolvedNode> = parametric_layer
             .map(|entry| {
@@ -883,6 +903,7 @@ fn collect_component<S: Stage + ?Sized>(
                     &entry_affine,
                     opacity,
                     tint,
+                    dark,
                     sampled_layer_mask(layer, local_frame),
                 );
                 info.nodes = resolved_nodes;
@@ -902,6 +923,7 @@ fn collect_component<S: Stage + ?Sized>(
                     &entry_affine,
                     opacity,
                     tint,
+                    dark,
                     sampled_layer_mask(layer, local_frame),
                 );
                 info.nodes = resolved_nodes;
@@ -1104,6 +1126,7 @@ fn collect_component<S: Stage + ?Sized>(
                         opacity: 1.0,
                         blend: "normal".to_owned(),
                         tint: [1.0, 1.0, 1.0],
+                        dark: [0.0, 0.0, 0.0],
                         mask: piece.mask.clone(),
                         mask_space: "layer".to_owned(),
                         slot: Some(def.slot),
@@ -1157,6 +1180,7 @@ fn collect_component<S: Stage + ?Sized>(
                 opacity: 1.0,
                 blend: "normal".to_owned(),
                 tint: [1.0, 1.0, 1.0],
+                dark: [0.0, 0.0, 0.0],
                 mask: None,
                 mask_space: "layer".to_owned(),
                 slot: Some(def.slot),
