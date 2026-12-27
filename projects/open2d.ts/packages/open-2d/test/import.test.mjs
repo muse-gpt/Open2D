@@ -515,6 +515,44 @@ test('Spine Editor .spine project pairs with companion runtime export and ZIP me
     assert.ok(childZip.report.dependencies.some(d => d.kind === 'spine-companion-export' && d.path === 'export/hero.json'));
     assert.deepEqual(childZip.project.renderPng(15), res.project.renderPng(15));
 
+    const siblingResources = {
+        'characters/exports/hero.json': b64(Buffer.from(rig)),
+        'characters/exports/rig_sheet.atlas': b64(Buffer.from(atlas)),
+        'characters/exports/page.png': b64(page),
+    };
+    const resSibling = Project.importAsset({ name: 'characters/hero/hero.spine', bytesBase64: b64(Buffer.from(spine)), resourcesBase64: siblingResources, strict: true });
+    assert.equal(resSibling.report.format, 'spine-project');
+    assert.equal(resSibling.report.achievedLevel, 'F4');
+    assert.ok(resSibling.report.dependencies.some(d => d.kind === 'spine-companion-export' && d.path === '../exports/hero.json'));
+    assert.ok(resSibling.report.dependencies.some(d => d.kind === 'spine-atlas' && d.path === 'rig_sheet.atlas'));
+    assert.ok(resSibling.report.notes.some(n => n.includes('sibling export folder (`../exports/hero.json`)')));
+    assert.deepEqual(resSibling.project.renderPng(15), res.project.renderPng(15));
+
+    const siblingBundle = buildStoreZip([
+        ['pack/characters/hero/hero.spine', spine],
+        ['pack/characters/exports/hero.json', Buffer.from(rig)],
+        ['pack/characters/exports/hero.atlas', Buffer.from(atlas)],
+        ['pack/characters/exports/page.png', page],
+    ]);
+    const siblingZip = Project.importAsset({ name: 'sibling.zip', bytesBase64: b64(siblingBundle), entry: 'pack/characters/hero/hero.spine', strict: true });
+    assert.equal(siblingZip.report.format, 'spine-project');
+    assert.equal(siblingZip.report.achievedLevel, 'F4');
+    assert.ok(siblingZip.report.dependencies.some(d => d.kind === 'spine-companion-export' && d.path === '../exports/hero.json'));
+    assert.deepEqual(siblingZip.project.renderPng(15), res.project.renderPng(15));
+
+    const renamedResources = {
+        'export/Character.json': b64(Buffer.from(rig)),
+        'export/notes.json': b64(Buffer.from('{"note":"not a spine export"}')),
+        'export/sheet.atlas': b64(Buffer.from(atlas)),
+        'export/page.png': b64(page),
+    };
+    const resRenamed = Project.importAsset({ name: 'hero.spine', bytesBase64: b64(Buffer.from(spine)), resourcesBase64: renamedResources, strict: true });
+    assert.equal(resRenamed.report.format, 'spine-project');
+    assert.equal(resRenamed.report.achievedLevel, 'F4');
+    assert.ok(resRenamed.report.dependencies.some(d => d.kind === 'spine-companion-export' && d.path === 'export/Character.json'));
+    assert.ok(resRenamed.report.notes.some(n => n.includes('child export folder (`export/Character.json`)')));
+    assert.deepEqual(resRenamed.project.renderPng(15), res.project.renderPng(15));
+
     const bundle = buildStoreZip([
         ['pack/hero.spine', spine],
         ['pack/hero.json', Buffer.from(rig)],
