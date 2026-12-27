@@ -830,3 +830,200 @@ fn command_surface_and_traversal_guard_and_open2d_json_guard() {
     assert!(import_asset(&traversal2).is_err(), "escaping above root with ../.. must be rejected");
     std::fs::remove_dir_all(&dir).ok();
 }
+
+// ---------------------------------------------------------------------------
+// Regressions exposed by real-world reference packages (.references)
+// ---------------------------------------------------------------------------
+
+fn base_spine_req(val: &Value, atlas: &str, resources: BTreeMap<String, String>) -> ImportAssetRequest {
+    let mut res = resources;
+    res.insert("hero.atlas".to_owned(), encode_base64(atlas.as_bytes()));
+    ImportAssetRequest {
+        name: Some("hero.json".to_owned()),
+        bytes_base64: Some(encode_base64(serde_json::to_string(val).unwrap().as_bytes())),
+        resources_base64: res,
+        width: Some(200),
+        height: Some(200),
+        fps: Some(20),
+        ..ImportAssetRequest::default()
+    }
+}
+
+#[test]
+fn spine_uniform_unit_scale_keeps_deep_bone_chains_uncollapsed() {
+    let mut bones = vec![json!({ "name": "root", "x": 0, "y": 0 })];
+    for i in 1..8 {
+        bones.push(json!({ "name": format!("b{i}"), "parent": if i == 1 { "root".to_owned() } else { format!("b{}", i - 1) }, "x": 20, "y": 0 }));
+    }
+    let val = json!({
+        "skeleton": { "spine": "4.2.43", "fps": 30 },
+        "bones": bones,
+        "slots": [{ "name": "tip", "bone": "b7", "attachment": "quad" }],
+        "skins": [{ "name": "default", "attachments": { "tip": { "quad": { "type": "region", "path": "quad", "width": 16, "height": 16 } } } }]
+    });
+    let mut res = BTreeMap::new();
+    res.insert("page.png".to_owned(), encode_base64(&make_png_page(32, 32)));
+    let mut req = base_spine_req(&val, spine_atlas_text(), res);
+    req.width = Some(400);
+    let imported = import_asset(&req).expect("deep chain imports");
+    let skel = imported.project.components[0].skeleton.as_ref().unwrap();
+    for b in &skel.bones {
+        assert!((b.rest.scale - 1.0).abs() < 1e-6, "bone {} rest scale must be 1.0, got {}", b.id, b.rest.scale);
+    }
+    // Render frame 0 and confirm tip quad pixels land near x = originX + 7*20 (not collapsed near origin).
+    let f0 = render_frame(&imported.project, 0).unwrap();
+    let w = imported.project.width as usize;
+    let mut xs = Vec::new();
+    for y in 0..imported.project.height as usize {
+        for x in 0..w {
+            if f0.pixels[(y * w + x) * 4 + 3] > 10 {
+                xs.push(x as i32);
+            }
+        }
+    }
+    assert!(!xs.is_empty());
+    let cx = xs.iter().sum::<i32>() as f32 / xs.len() as f32;
+    assert!((cx - (200.0 + 140.0)).abs() < 20.0, "expected tip artwork near x=340 (origin 200 + 7*20), got centroid {cx}");
+}
+
+#[test]
+fn spine_empty_and_degenerate_mesh_triangles_are_pruned_without_failing_file() {
+    let mut val = spine_json_value();
+    // Add an empty-triangle hull mesh and a partially-degenerate mesh on root slotQuad.
+    val["slots"] = json!([
+        { "name": "slotQuad", "bone": "root", "attachment": "q1" },
+        { "name": "slotEmpty", "bone": "root", "attachment": "emptyM" },
+        { "name": "slotPart", "bone": "root", "attachment": "partM" }
+    ]);
+    val["skins"] = json!([{
+        "name": "default",
+        "attachments": {
+            "slotQuad": { "q1": { "type": "region", "path": "quad", "width": 16, "height": 16 } },
+            "slotEmpty": {
+                "emptyM": { "type": "mesh", "path": "meshTex", "vertexCount": 4, "hull": 4,
+                    "uvs": [0,0,1,0,1,1,0,1], "triangles": [], "vertices": [-8,-8,8,-8,8,8,-8,8] }
+            },
+            "slotPart": {
+                "partM": { "type": "mesh", "path": "meshTex", "vertexCount": 4, "hull": 4,
+                    "uvs": [0,0,1,0,1,1,0,1], "triangles": [0,0,1, 0,5,1, 0,1,2, 1,2,3], "vertices": [-8,-8,8,-8,8,8,-8,8] }
+            }
+        }
+    }]);
+    let mut res = BTreeMap::new();
+    res.insert("page.png".to_owned(), encode_base64(&make_png_page(32, 32)));
+    let req = base_spine_req(&val, spine_atlas_text(), res);
+    let imported = import_asset(&req).expect("empty hull mesh must not fail the whole skeleton");
+    assert_eq!(imported.report.layers_created, 2);
+    assert!(imported.report.losses.iter().any(|l| l.code == "spine-mesh-empty-triangles"));
+    assert!(imported.report.losses.iter().any(|l| l.code == "spine-mesh-degenerate-triangles"));
+    assert!(!imported.report.losses.iter().any(|l| l.code == "placeholder-texture"));
+    assert!(imported.report.levels.iter().any(|l| l.level == "F1" && l.status == "achieved"));
+}
+
+#[test]
+fn spine_events_past_shortened_duration_are_omitted() {
+    let mut val = spine_json_value();
+    val["animations"]["walk"]["events"] = json!([{ "time": 0.25, "name": "step" }, { "time": 1.5, "name": "step" }]);
+    let mut res = BTreeMap::new();
+    res.insert("page.png".to_owned(), encode_base64(&make_png_page(32, 32)));
+    let mut req = base_spine_req(&val, spine_atlas_text(), res);
+    req.animation = Some("walk".to_owned());
+    req.duration_frames = Some(10);
+    let imported = import_asset(&req).expect("shortened duration must not fail stage validation");
+    assert!(imported.project.components[0].events.iter().all(|e| e.frame < 10));
+    assert!(imported.report.notes.iter().any(|n| n.contains("Skipped") && n.contains("Spine event")));
+}
+
+#[test]
+fn spine_missing_page_uses_matching_loose_region_png_and_reports_f1() {
+    let val = json!({
+        "skeleton": { "spine": "4.2.43", "fps": 30 },
+        "bones": [{ "name": "root" }],
+        "slots": [{ "name": "head", "bone": "root", "attachment": "head" }],
+        "skins": [{ "name": "default", "attachments": { "head": { "head": { "type": "region", "path": "head", "width": 16, "height": 16 } } } }]
+    });
+    let atlas = "page.png\n  size: 32, 32\n  format: RGBA8888\nhead\n  bounds: 0, 0, 16, 16\n";
+    let mut res = BTreeMap::new();
+    // No page.png; loose head.png (16x16) supplied in a subdirectory (root-scoped basename lookup).
+    res.insert("images/head.png".to_owned(), encode_base64(&make_png_page(16, 16)));
+    let req = base_spine_req(&val, atlas, res);
+    let imported = import_asset(&req).expect("loose PNG replaces placeholder");
+    assert!(!imported.report.losses.iter().any(|l| l.code == "placeholder-texture"));
+    assert!(imported.report.losses.iter().any(|l| l.code == "spine-texture-from-loose-region"));
+    assert!(imported.report.levels.iter().any(|l| l.level == "F1" && l.status == "achieved"));
+}
+
+#[test]
+fn spine_37_skel_is_recognized_and_imported_natively() {
+    struct B(Vec<u8>);
+    impl B {
+        fn u8(&mut self, v: u8) { self.0.push(v); }
+        fn f32(&mut self, v: f32) { self.0.extend_from_slice(&v.to_be_bytes()); }
+        fn i32(&mut self, v: i32) { self.0.extend_from_slice(&v.to_be_bytes()); }
+        fn varint(&mut self, mut v: u32) {
+            loop {
+                if v & !0x7f == 0 { self.0.push(v as u8); break; }
+                self.0.push(((v & 0x7f) | 0x80) as u8); v >>= 7;
+            }
+        }
+        fn string(&mut self, s: Option<&str>) {
+            match s { None => self.varint(0), Some("") => self.varint(1), Some(s) => { self.varint((s.len()+1) as u32); self.0.extend_from_slice(s.as_bytes()); } }
+        }
+    }
+    let mut w = B(Vec::new());
+    w.string(Some("hash")); w.string(Some("3.7.93"));
+    w.f32(100.0); w.f32(100.0); w.u8(0); // width, height, nonessential=false
+    w.varint(1); // 1 bone
+    w.string(Some("root")); w.f32(0.0); w.f32(0.0); w.f32(10.0); w.f32(1.0); w.f32(1.0); w.f32(0.0); w.f32(0.0); w.f32(50.0); w.varint(0);
+    w.varint(1); // 1 slot
+    w.string(Some("s1")); w.varint(0); w.i32(0x7f_ff_ff_ff); w.i32(-1); w.string(Some("quad")); w.varint(0);
+    w.varint(0); w.varint(0); w.varint(0); // 0 ik, transform, path constraints
+    w.varint(1); w.varint(0); w.varint(1); // default skin, 1 slot entry, 1 attachment
+    w.string(Some("quad")); w.string(None); w.u8(0); w.string(None);
+    w.f32(0.0); w.f32(0.0); w.f32(0.0); w.f32(1.0); w.f32(1.0); w.f32(16.0); w.f32(16.0); w.i32(-1);
+    w.varint(0); // 0 named skins
+    w.varint(0); // 0 events
+    w.varint(0); // 0 animations
+
+    let probe = probe_asset(&ImportAssetRequest { name: Some("x.skel".to_owned()), bytes_base64: Some(encode_base64(&w.0)), ..ImportAssetRequest::default() }).unwrap();
+    assert_eq!(probe.format, "spine-skel");
+    assert!(probe.detail.contains("supported group 3.7"), "detail: {}", probe.detail);
+    let mut res = BTreeMap::new();
+    res.insert("x.atlas".to_owned(), encode_base64(spine_atlas_text().as_bytes()));
+    res.insert("page.png".to_owned(), encode_base64(&make_png_page(32, 32)));
+    let imported = import_asset(&ImportAssetRequest {
+        name: Some("x.skel".to_owned()), bytes_base64: Some(encode_base64(&w.0)),
+        resources_base64: res, width: Some(100), height: Some(100), ..ImportAssetRequest::default()
+    }).expect("3.7 skel imports natively");
+    assert_eq!(imported.report.format_version, "3.7.93");
+    assert_eq!(imported.report.layers_created, 1);
+    assert!(imported.report.levels.iter().any(|l| l.level == "F1" && l.status == "achieved"));
+}
+#[test]
+fn spine_page_size_mismatch_is_reported_and_bbox_origin_fits_height() {
+    // 1) Header bbox y=-20, height=420 on default 1024x1024 canvas -> origin_y = 512 - 20 + 210 = 702 (top at 42).
+    // 2) Page PNG 16x16 while atlas declares 32x32 -> explicit atlas-page-size-mismatch loss and F1 not achieved
+    //    (region 32x32 exceeds 16x16 page -> extract fails -> magenta placeholder).
+    let mut val = spine_json_value();
+    val["skeleton"]["x"] = json!(-50);
+    val["skeleton"]["y"] = json!(-20);
+    val["skeleton"]["width"] = json!(120);
+    val["skeleton"]["height"] = json!(420);
+    let mut res = BTreeMap::new();
+    res.insert("size_mismatch.atlas".to_owned(), encode_base64(spine_atlas_text().as_bytes()));
+    res.insert("page.png".to_owned(), encode_base64(&make_png_page(16, 16)));
+    let req = ImportAssetRequest {
+        name: Some("size_mismatch.json".to_owned()),
+        bytes_base64: Some(encode_base64(serde_json::to_string(&val).unwrap().as_bytes())),
+        resources_base64: res,
+        width: Some(1024),
+        height: Some(1024),
+        ..ImportAssetRequest::default()
+    };
+    let out = import_asset(&req).expect("non-strict import succeeds with mismatched page");
+    assert!(out.report.losses.iter().any(|l| l.code == "atlas-page-size-mismatch"), "mismatch loss reported");
+    assert_eq!(out.report.levels.iter().find(|l| l.level == "F1").unwrap().status, "not-achieved");
+    let root = &out.project.components[0].skeleton.as_ref().unwrap().bones[0];
+    assert!((root.rest.y - 702.0).abs() < 0.5, "expected bbox-centered origin_y ~702, got {}", root.rest.y);
+    assert!((root.rest.x - 512.0).abs() < 0.5, "expected centerline origin_x 512, got {}", root.rest.x);
+}

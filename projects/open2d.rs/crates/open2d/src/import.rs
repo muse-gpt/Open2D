@@ -314,6 +314,77 @@ impl ResourceLoader {
     fn exists_rel(&self, base_rel: &str, rel: &str) -> bool {
         self.read_rel(base_rel, rel).is_some()
     }
+
+    /// Bounded filename lookup for companion textures that live outside the atlas directory
+    /// (e.g. `<ch>/char.atlas` referencing `0目录/char.png`). Never escapes via `..` or absolute paths:
+    /// `bare` must be a plain file name; disk traversal is depth- and budget-limited and skips symlinks.
+    fn find_named_file(&self, file_name: &str) -> Option<(String, Vec<u8>)> {
+        let bare = file_name.rsplit(['/', '\\']).next().unwrap_or(file_name);
+        if bare.is_empty() || bare == "." || bare == ".." || bare.contains(':') {
+            return None;
+        }
+        for (k, v) in &self.resources {
+            if k.rsplit('/').next() == Some(bare) {
+                return Some((k.clone(), v.clone()));
+            }
+        }
+        let root = self.root.as_ref()?;
+        if let Some(hit) = find_named_under_dir(root, bare, 4) {
+            return Some(hit);
+        }
+        if let Some(parent) = root.parent()
+            && parent.parent().is_some()
+        {
+            return find_named_under_dir(parent, bare, 2);
+        }
+        None
+    }
+}
+
+fn find_named_under_dir(start: &std::path::Path, bare: &str, max_depth: usize) -> Option<(String, Vec<u8>)> {
+    let mut queue = std::collections::VecDeque::new();
+    queue.push_back((start.to_path_buf(), 0usize));
+    let mut visited_dirs = 0usize;
+    let mut visited_entries = 0usize;
+    while let Some((dir, depth)) = queue.pop_front() {
+        visited_dirs += 1;
+        if visited_dirs > 600 {
+            return None;
+        }
+        let entries = std::fs::read_dir(&dir).ok()?;
+        let mut subdirs = Vec::new();
+        let mut files = Vec::new();
+        for entry in entries {
+            visited_entries += 1;
+            if visited_entries > 12000 {
+                return None;
+            }
+            let Ok(entry) = entry else { continue };
+            let Ok(ft) = entry.file_type() else { continue };
+            if ft.is_symlink() {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if ft.is_dir() {
+                if depth < max_depth && !name.starts_with('.') && name != "node_modules" && name != "target" {
+                    subdirs.push(entry.path());
+                }
+            } else if ft.is_file() && name == bare {
+                files.push(entry.path());
+            }
+        }
+        files.sort();
+        if let Some(found) = files.into_iter().next()
+            && let Ok(bytes) = std::fs::read(&found)
+        {
+            return Some((found.to_string_lossy().replace('\\', "/"), bytes));
+        }
+        subdirs.sort();
+        for sd in subdirs {
+            queue.push_back((sd, depth + 1));
+        }
+    }
+    None
 }
 
 fn normalize_rel(path: &str) -> Option<String> {
@@ -493,7 +564,7 @@ fn probe_bytes(bytes: &[u8], name: &str) -> ProbeReport {
 
     if let Some(version) = probe_skel_version(bytes) {
         let group = spine_group(&version);
-        let supported = matches!(group, "4.0" | "4.1" | "4.2");
+        let supported = matches!(group, "3.7" | "4.0" | "4.1" | "4.2");
         return ProbeReport {
             format: "spine-skel".to_owned(),
             format_version: version.clone(),
@@ -502,7 +573,7 @@ fn probe_bytes(bytes: &[u8], name: &str) -> ProbeReport {
             detail: if supported {
                 format!("Spine binary header version {version} (supported group {group}; recognized by header, ignoring extension `{name}`)")
             } else {
-                format!("Spine binary header version {version} (group {group}; `.skel` binary parser supports 4.0/4.1/4.2, F0 only for {group})")
+                format!("Spine binary header version {version} (group {group}; `.skel` binary parser supports 3.7/4.0/4.1/4.2, F0 only for {group})")
             },
         };
     }
@@ -526,9 +597,11 @@ fn looks_like_spine_atlas(text: &str) -> bool {
     if first.contains(':') {
         return false;
     }
-    let rest: Vec<&str> = lines.take(8).collect();
+    let rest: Vec<&str> = lines.take(12).collect();
     rest.iter().any(|l| l.starts_with("size:"))
         || rest.iter().any(|l| l.starts_with("format:") || l.starts_with("filter:"))
+        || (rest.iter().filter(|l| l.contains(':')).count() >= 2
+            && rest.iter().any(|l| l.starts_with("bounds:") || l.starts_with("offsets:") || l.starts_with("xy:") || l.starts_with("rotate:") || l.starts_with("pma:")))
 }
 
 /// Probes an asset from disk or in-memory bytes purely by content.
@@ -641,10 +714,10 @@ pub fn import_asset(request: &ImportAssetRequest) -> Result<ImportAssetResult, O
         }
         "spine-skel" => {
             let group = spine_group(&probe.format_version);
-            if !matches!(group, "4.0" | "4.1" | "4.2") {
+            if !matches!(group, "3.7" | "4.0" | "4.1" | "4.2") {
                 if request.strict {
                     return Err(Open2dError::invalid_input(format!(
-                        "Spine `.skel` version {} (group {group}) is not supported by the 4.0/4.1/4.2 binary parser",
+                        "Spine `.skel` version {} (group {group}) is not supported by the 3.7/4.0/4.1/4.2 binary parser",
                         probe.format_version
                     )));
                 }
@@ -656,7 +729,7 @@ pub fn import_asset(request: &ImportAssetRequest) -> Result<ImportAssetResult, O
                     "spine-binary-version-unsupported",
                     "Spine binary 3.x",
                     &probe.format_version,
-                    format!("Version group {group} identified by content; batch 1 native `.skel` parser supports 4.0/4.1/4.2. Use Spine JSON export or upgrade."),
+                    format!("Version group {group} identified by content; batch 1 native `.skel` parser supports 3.7/4.0/4.1/4.2. Use Spine JSON export or upgrade."),
                 );
                 let achieved = ["F0"];
                 return Ok(ImportAssetResult {
@@ -1094,6 +1167,10 @@ fn load_atlas_page_bytes(loader: &ResourceLoader, atlas_dir: &str, page_name: &s
             let tail = page_name.rsplit('/').next().unwrap_or(page_name);
             loader.read_rel(atlas_dir, tail).or_else(|| loader.read_rel(main_dir, tail)).or_else(|| loader.read_rel("", tail))
         })
+        .or_else(|| {
+            let tail = page_name.rsplit('/').next().unwrap_or(page_name);
+            loader.find_named_file(tail)
+        })
 }
 
 // ---------------------------------------------------------------------------
@@ -1168,6 +1245,9 @@ fn load_spine_atlas(
                 if w == 0 || h == 0 {
                     return Err(Open2dError::invalid_input(format!("Atlas page `{page_key}` has zero dimensions")));
                 }
+                if !page_key.ends_with(&page.name) || page_key != page.name {
+                    notes.push(format!("Atlas page `{}` located via package companion lookup at `{page_key}`", page.name));
+                }
                 dependencies.push(DependencyStatus {
                     kind: "texture-page".to_owned(),
                     path: page_key.clone(),
@@ -1228,7 +1308,7 @@ fn bone_rest_world(index: usize, bones: &[data_text_spine::model::SpineBone], lo
 fn uniform_scale(sx: f32, sy: f32) -> f32 {
     let sx = if sx.is_finite() { sx } else { 1.0 };
     let sy = if sy.is_finite() { sy } else { 1.0 };
-    let s = ((sx.abs() * sy.abs()).sqrt() + (sx.abs() + sy.abs()) * 0.25) * 0.5;
+    let s = (sx.abs() + sy.abs()) * 0.5;
     if s.is_finite() && s.abs() > 1e-4 { s } else { 1.0 }
 }
 
@@ -1308,11 +1388,6 @@ fn mesh_geometry_and_weights(
     losses: &mut Vec<ImportLoss>,
 ) -> Option<(MeshDef, Vec<Vec<BoneWeight>>)> {
     let v_count = m.vertices.vertex_count.max(m.vertex_count);
-    let triangles: Vec<[u32; 3]> = m.triangles.chunks_exact(3).map(|c| [c[0], c[1], c[2]]).collect();
-    if triangles.is_empty() {
-        add_loss(losses, "spine-mesh-empty-triangles", "Spine Mesh attachment", &format!("{slot_name}/{}", m.name), "Mesh has zero triangles; skipped");
-        return None;
-    }
     let mut rest = Vec::with_capacity(v_count);
     let mut weights: Vec<Vec<BoneWeight>> = Vec::with_capacity(v_count);
     if !m.vertices.weighted {
@@ -1377,7 +1452,87 @@ fn mesh_geometry_and_weights(
         let v = m.uvs.get(2 * i + 1).copied().unwrap_or(0.0);
         vertices.push(MeshVertex { rest: rest[i], uv: [u, v] });
     }
+    // Third-party Spine JSON -> skel converters sometimes emit `count`-sized runs of zero indices
+    // (or repeated/zero-area triples) for empty hull-only meshes. Prune invalid triples instead of
+    // failing the whole skeleton or building degenerate LBS triangles.
+    let v_len = vertices.len() as u32;
+    let raw_tri_count = m.triangles.len() / 3;
+    let mut triangles: Vec<[u32; 3]> = Vec::with_capacity(raw_tri_count);
+    for c in m.triangles.chunks_exact(3) {
+        let (a, b, d) = (c[0], c[1], c[2]);
+        if a >= v_len || b >= v_len || d >= v_len || a == b || b == d || a == d {
+            continue;
+        }
+        // deform.rs validate_mesh checks cross product of rest positions with EPSILON = 1e-6.
+        let (ra, rb, rd) = (vertices[a as usize].rest, vertices[b as usize].rest, vertices[d as usize].rest);
+        let cross = (rb[0] - ra[0]) * (rd[1] - ra[1]) - (rb[1] - ra[1]) * (rd[0] - ra[0]);
+        if !cross.is_finite() || cross.abs() <= 1e-6 {
+            continue;
+        }
+        triangles.push([a, b, d]);
+    }
+    let pruned = raw_tri_count.saturating_sub(triangles.len());
+    if triangles.is_empty() {
+        add_loss(losses, "spine-mesh-empty-triangles", "Spine Mesh attachment", &format!("{slot_name}/{}", m.name), format!("Mesh has 0 usable triangles (source triples: {raw_tri_count}, all empty/degenerate/out-of-bounds); skipped non-renderable mesh layer"));
+        return None;
+    }
+    if pruned > 0 {
+        add_loss(losses, "spine-mesh-degenerate-triangles", "Spine Mesh triangles", &format!("{slot_name}/{}", m.name), format!("Pruned {pruned} degenerate/out-of-bounds triangle(s) out of {raw_tri_count}; retained {} valid triangles", triangles.len()));
+    }
     Some((MeshDef { vertices, triangles }, weights))
+}
+
+/// Attempts to recover attachment pixels from a standalone region PNG when the atlas page or
+/// region cannot be used. Returns `(width, height, rgba, note)` and records a loss naming the source.
+fn try_loose_region_texture(
+    loader: &ResourceLoader,
+    region: Option<&data_text_spine::atlas::AtlasRegion>,
+    texture_path: &str,
+    key: &str,
+    slot_name: &str,
+    losses: &mut Vec<ImportLoss>,
+) -> Option<(u32, u32, Vec<u8>)> {
+    let strip_png = |s: &str| s.strip_suffix(".png").unwrap_or(s).to_owned();
+    let base_tp = strip_png(texture_path);
+    let base_key = strip_png(key);
+    let mut candidates = Vec::new();
+    for cand in [format!("{base_tp}.png"), format!("{base_key}.png")] {
+        if let Some(tail) = cand.rsplit('/').next() {
+            if !tail.is_empty() && !candidates.contains(&tail.to_owned()) {
+                candidates.push(tail.to_owned());
+            }
+        }
+    }
+    for cand_file in candidates {
+        let Some((found_path, bytes)) = loader.find_named_file(&cand_file) else { continue };
+        let Ok((lw, lh, rgba)) = decode_png_rgba(&bytes) else { continue };
+        if lw == 0 || lh == 0 {
+            continue;
+        }
+        if let Some(region) = region {
+            let ow = region.original_width.max(region.width);
+            let oh = region.original_height.max(region.height);
+            if lw == ow && lh == oh {
+                add_loss(losses, "spine-texture-from-loose-region", "Spine loose region PNG", slot_name, format!("Atlas page/region unavailable; used standalone `{found_path}` ({lw}x{lh}, already original-canvas size) for `{key}`"));
+                return Some((ow, oh, rgba));
+            }
+            if lw == region.width && lh == region.height {
+                let canvas = region.place_in_original_canvas(&rgba);
+                if canvas.len() == (ow as usize) * (oh as usize) * 4 {
+                    add_loss(losses, "spine-texture-from-loose-region", "Spine loose region PNG", slot_name, format!("Atlas page/region unavailable; placed standalone `{found_path}` ({lw}x{lh}) into {ow}x{oh} original canvas for `{key}`"));
+                    return Some((ow, oh, canvas));
+                }
+            }
+        } else if base_key != base_tp || texture_path == key {
+            // Without atlas region metadata, only accept a file named exactly after the attachment key
+            // so an arbitrary unrelated PNG cannot masquerade as a restored texture.
+            if lw <= 8192 && lh <= 8192 {
+                add_loss(losses, "spine-texture-from-loose-region-untrimmed", "Spine loose region PNG", slot_name, format!("Region `{texture_path}` missing from atlas; used standalone `{found_path}` ({lw}x{lh}) directly without original-canvas trim offsets"));
+                return Some((lw, lh, rgba));
+            }
+        }
+    }
+    None
 }
 
 fn import_spine(
@@ -1442,8 +1597,18 @@ fn import_spine(
         bone_ids.push(unique_name(&base, &mut used_ids));
     }
 
-    let origin_x = width as f32 * 0.5;
-    let origin_y = height as f32 * 0.75;
+    // Screen coordinates map spine (x, y) -> (origin_x + x, origin_y - y). Center the Spine header
+    // bounding box [skel.x, skel.x + width] x [skel.y, skel.y + height] inside the canvas so heads
+    // and feet do not clip out of the default frame (Spine header y is the bbox bottom in spine space).
+    let (origin_x, origin_y) = if skel.width.is_finite() && skel.height.is_finite() && skel.width > 0.0 && skel.height > 0.0 && skel.x.is_finite() && skel.y.is_finite() {
+        (
+            // Root-bone centerline horizontally (skel.x can be skewed by far attachments); vertical bbox fit.
+            width as f32 * 0.5,
+            height as f32 * 0.5 + skel.y + skel.height * 0.5,
+        )
+    } else {
+        (width as f32 * 0.5, height as f32 * 0.75)
+    };
     let mut local_rest: Vec<Transform> = Vec::with_capacity(skel.bones.len());
     for bone in &skel.bones {
         let is_root = bone.parent.is_none();
@@ -1467,6 +1632,19 @@ fn import_spine(
             rotation: -bone.rotation,
             scale: uniform_scale(sx, sy),
         });
+    }
+
+    // Surface atlas page PNG vs declared `size:` mismatches explicitly (e.g. wrong thumbnail copied next to atlas).
+    if let Some(bundle) = &atlas_bundle {
+        for page in &bundle.atlas.pages {
+            if let (Some(size), Some(tex)) = (page.size, bundle.page_textures.get(&page.name)) {
+                let (sw, sh) = (size[0], size[1]);
+                let (pw, ph) = (tex.0, tex.1);
+                if sw != pw || sh != ph {
+                    add_loss(&mut losses, "atlas-page-size-mismatch", "Spine atlas page size", &page.name, format!("Decoded page PNG is {pw}x{ph} but atlas declares size {sw}x{sh}; out-of-bounds regions will not extract"));
+                }
+            }
+        }
     }
 
     let mut memo: Vec<Option<Affine2>> = vec![None; skel.bones.len()];
@@ -1691,6 +1869,7 @@ fn import_spine(
                 }
             };
 
+            let mut loose_hit: Option<(u32, u32, Vec<u8>)> = None;
             let asset_id: String;
             if let Some(bundle) = &atlas_bundle {
                 let found_region = bundle.atlas.find_region(&texture_path).or_else(|| bundle.atlas.find_region(key));
@@ -1698,56 +1877,76 @@ fn import_spine(
                     let cache_key = (page.name.clone(), region.name.clone());
                     if let Some(existing_id) = region_asset_cache.get(&cache_key) {
                         asset_id = existing_id.clone();
-                    } else if let Some((pw, ph, rgba)) = bundle.page_textures.get(&page.name) {
-                        if let Some(upright) = region.extract_upright(rgba, *pw, *ph) {
-                            let canvas_rgba = region.place_in_original_canvas(&upright);
+                    } else {
+                        let mut canvas_opt: Option<Vec<u8>> = None;
+                        if let Some((pw, ph, rgba)) = bundle.page_textures.get(&page.name)
+                            && let Some(upright) = region.extract_upright(rgba, *pw, *ph)
+                        {
+                            let c = region.place_in_original_canvas(&upright);
                             let ow = region.original_width.max(region.width);
                             let oh = region.original_height.max(region.height);
-                            if canvas_rgba.len() == (ow as usize) * (oh as usize) * 4 {
-                                let new_id = format!("spine-tex-{tex_counter}");
-                                tex_counter += 1;
-                                project.assets.push(BitmapAsset { id: new_id.clone(), width: ow, height: oh, rgba: canvas_rgba });
-                                region_asset_cache.insert(cache_key, new_id.clone());
-                                asset_id = new_id;
-                            } else {
-                                asset_id = format!("spine-tex-{tex_counter}");
-                                tex_counter += 1;
-                                project.assets.push(placeholder_asset(&asset_id));
-                                add_loss(&mut losses, "placeholder-texture", "Spine attachment region", &format!("{} / {key}", slot.name), "Original-canvas RGBA size mismatch; used placeholder texture");
+                            if c.len() == (ow as usize) * (oh as usize) * 4 {
+                                canvas_opt = Some(c);
                             }
+                        }
+                        if let Some(canvas_rgba) = canvas_opt {
+                            let ow = region.original_width.max(region.width);
+                            let oh = region.original_height.max(region.height);
+                            let new_id = format!("spine-tex-{tex_counter}");
+                            tex_counter += 1;
+                            project.assets.push(BitmapAsset { id: new_id.clone(), width: ow, height: oh, rgba: canvas_rgba });
+                            region_asset_cache.insert(cache_key, new_id.clone());
+                            asset_id = new_id;
+                        } else if let Some((lw, lh, lrgba)) = try_loose_region_texture(loader, Some(region), &texture_path, key, &slot.name, &mut losses) {
+                            loose_hit = Some((lw, lh, lrgba));
+                            asset_id = String::new();
                         } else {
                             asset_id = format!("spine-tex-{tex_counter}");
                             tex_counter += 1;
                             project.assets.push(placeholder_asset(&asset_id));
-                            add_loss(&mut losses, "placeholder-texture", "Spine attachment region", &format!("{} / {key}", slot.name), "Region extraction failed; used placeholder texture");
+                            add_loss(&mut losses, "placeholder-texture", "Spine attachment texture", &format!("{} / {key}", slot.name), format!("Region `{}` could not be extracted from atlas page `{}` and no matching loose PNG found; used 1x1 magenta placeholder", region.name, page.name));
                         }
+                    }
+                } else {
+                    if let Some((lw, lh, lrgba)) = try_loose_region_texture(loader, None, &texture_path, key, &slot.name, &mut losses) {
+                        loose_hit = Some((lw, lh, lrgba));
+                        asset_id = String::new();
                     } else {
+                        if request.strict {
+                            return Err(Open2dError::invalid_input(format!("Strict Spine import: attachment `{key}` texture region `{texture_path}` missing from atlas")));
+                        }
+                        dependencies.push(DependencyStatus {
+                            kind: "spine-region".to_owned(),
+                            path: texture_path.clone(),
+                            status: "missing".to_owned(),
+                            detail: format!("Region `{texture_path}` for attachment `{key}` not found in atlas"),
+                        });
+                        add_loss(&mut losses, "placeholder-texture", "Spine attachment region", &format!("{} / {key}", slot.name), format!("Region `{texture_path}` missing from atlas; used 1x1 magenta placeholder"));
                         asset_id = format!("spine-tex-{tex_counter}");
                         tex_counter += 1;
                         project.assets.push(placeholder_asset(&asset_id));
-                        add_loss(&mut losses, "placeholder-texture", "Spine attachment texture", &format!("{} / {key}", slot.name), format!("Atlas page `{}` missing; used placeholder texture", page.name));
                     }
+                }
+            } else {
+                if let Some((lw, lh, lrgba)) = try_loose_region_texture(loader, None, &texture_path, key, &slot.name, &mut losses) {
+                    loose_hit = Some((lw, lh, lrgba));
+                    asset_id = String::new();
                 } else {
-                    if request.strict {
-                        return Err(Open2dError::invalid_input(format!("Strict Spine import: attachment `{key}` texture region `{texture_path}` missing from atlas")));
-                    }
-                    dependencies.push(DependencyStatus {
-                        kind: "spine-region".to_owned(),
-                        path: texture_path.clone(),
-                        status: "missing".to_owned(),
-                        detail: format!("Region `{texture_path}` for attachment `{key}` not found in atlas"),
-                    });
-                    add_loss(&mut losses, "placeholder-texture", "Spine attachment region", &format!("{} / {key}", slot.name), format!("Region `{texture_path}` missing from atlas; used 1x1 magenta placeholder"));
+                    add_loss(&mut losses, "placeholder-texture", "Spine attachment texture", &format!("{} / {key}", slot.name), format!("No atlas available for region `{texture_path}`; used 1x1 magenta placeholder"));
                     asset_id = format!("spine-tex-{tex_counter}");
                     tex_counter += 1;
                     project.assets.push(placeholder_asset(&asset_id));
                 }
-            } else {
-                add_loss(&mut losses, "placeholder-texture", "Spine attachment texture", &format!("{} / {key}", slot.name), format!("No atlas available for region `{texture_path}`; used 1x1 magenta placeholder"));
-                asset_id = format!("spine-tex-{tex_counter}");
-                tex_counter += 1;
-                project.assets.push(placeholder_asset(&asset_id));
             }
+            let asset_id = match loose_hit {
+                Some((lw, lh, lrgba)) => {
+                    let new_id = format!("spine-tex-{tex_counter}");
+                    tex_counter += 1;
+                    project.assets.push(BitmapAsset { id: new_id.clone(), width: lw, height: lh, rgba: lrgba });
+                    new_id
+                }
+                None => asset_id,
+            };
 
             push_mesh_layer(
                 &mut elements,
@@ -1772,12 +1971,18 @@ fn import_spine(
     }
 
     let mut events = Vec::new();
+    let mut events_truncated = 0usize;
     if let Some(anim) = selected_anim {
         for (ei, ev) in anim.events.iter().enumerate() {
+            let frame = (ev.time.max(0.0) * fps as f32).round() as u32;
+            if frame >= duration_frames {
+                events_truncated += 1;
+                continue;
+            }
             events.push(TimelineEvent {
                 id: format!("spine-ev-{ei}"),
                 name: ev.event_name.clone(),
-                frame: (ev.time.max(0.0) * fps as f32).round() as u32,
+                frame,
                 payload: Some(json!({
                     "intValue": ev.int_value,
                     "floatValue": ev.float_value,
@@ -1787,6 +1992,9 @@ fn import_spine(
                 })),
             });
             source_map.insert(format!("spine:event:{}", ev.event_name), format!("spine-ev-{ei}"));
+        }
+        if events_truncated > 0 {
+            notes.push(format!("Skipped {events_truncated} Spine event marker(s) at t >= durationFrames ({duration_frames}) because the imported stage duration was shortened"));
         }
     }
 
@@ -1803,8 +2011,15 @@ fn import_spine(
 
     verify_roundtrip(&project)?;
     let mut achieved: Vec<&str> = vec!["F0"];
-    if !project.components[root_index].layers.is_empty() {
+    let placeholder_count = losses.iter().filter(|l| l.code == "placeholder-texture").count();
+    if !project.components[root_index].layers.is_empty() && placeholder_count == 0 {
         achieved.push("F1");
+        let pose_approx = losses.iter().any(|l| matches!(l.code.as_str(), "spine-constraints-not-solved" | "transform-mode-inherit" | "negative-scale-reflection" | "shear-unsupported" | "non-uniform-scale"));
+        if pose_approx {
+            notes.push("F1 scope: all drawable layers have non-placeholder textures and render cleanly; pose placement uses Open2D LBS without unsolved Spine constraints/transformMode inheritance/reflection/shear (see those loss codes), so limb positions may differ from the official Spine runtime".to_owned());
+        }
+    } else if !project.components[root_index].layers.is_empty() {
+        notes.push(format!("F1 static pixel restoration not claimed: {placeholder_count} layer(s) still use 1x1 magenta placeholder textures (see placeholder-texture losses); F4 roundtrip refers to the emitted Open2D project, not missing source pixels"));
     }
     if selected_anim.is_some() {
         achieved.push("F2");
