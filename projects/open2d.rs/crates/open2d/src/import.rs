@@ -47,6 +47,12 @@ pub(crate) mod import_scml;
 pub(crate) mod import_plist;
 #[path = "import_svg.rs"]
 pub(crate) mod import_svg;
+#[path = "import_krita.rs"]
+pub(crate) mod import_krita;
+#[path = "import_aseprite_json.rs"]
+pub(crate) mod import_aseprite_json;
+#[path = "import_lottie.rs"]
+pub(crate) mod import_lottie;
 
 use import_json_atlas::{
     import_texture_atlas_data, parse_json_atlas_value, parse_starling_xml,
@@ -819,6 +825,25 @@ fn probe_zip_bytes(bytes: &[u8]) -> ProbeReport {
             detail: "OpenRaster layered document detected inside ZIP archive (`stack.xml` present)".to_owned(),
         };
     }
+    if import_krita::is_krita_zip(&zip) {
+        let ver = import_krita::krita_version(&zip);
+        return ProbeReport {
+            format: "krita".to_owned(),
+            format_version: ver.clone(),
+            family: "krita".to_owned(),
+            confident: true,
+            detail: format!("Krita `.kra` layered document detected (`mimetype`=application/x-krita, maindoc version {ver}); native tile/LZF paint-layer importer"),
+        };
+    }
+    if let Some(ver) = import_lottie::is_dotlottie_zip(&zip) {
+        return ProbeReport {
+            format: "dotlottie".to_owned(),
+            format_version: ver,
+            family: "lottie".to_owned(),
+            confident: true,
+            detail: "dotLottie bundle detected (`manifest.json` + `animations/*.json` in ZIP)".to_owned(),
+        };
+    }
     if let Some(key) = pick_zip_main_entry(&zip)
         && let Some(mbytes) = zip.read_by_norm(&key)
     {
@@ -989,6 +1014,31 @@ fn probe_bytes_inner(bytes: &[u8], name: &str, depth: u32) -> ProbeReport {
                     detail: "DragonBones JSON armature detected (`armature` array); native armature/mesh/timeline importer enabled".to_owned(),
                 };
             }
+            if import_aseprite_json::is_aseprite_json(&value) {
+                let version = value
+                    .get("meta")
+                    .and_then(|m| m.get("version"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("1")
+                    .to_owned();
+                return ProbeReport {
+                    format: "aseprite-json".to_owned(),
+                    format_version: version.clone(),
+                    family: "aseprite".to_owned(),
+                    confident: true,
+                    detail: format!("Aseprite exported sheet JSON detected (`frames` + `meta`, version {version}); native frame/tag timeline importer"),
+                };
+            }
+            if import_lottie::looks_like_lottie(&value) {
+                let version = import_lottie::lottie_version(&value);
+                return ProbeReport {
+                    format: "lottie".to_owned(),
+                    format_version: version.clone(),
+                    family: "lottie".to_owned(),
+                    confident: true,
+                    detail: format!("Lottie animation JSON detected (`layers` + `fr` + `w`/`h`/`ip`/`op`, v{version}); native evaluator + Boost media-svg rasterization"),
+                };
+            }
             if import_json_atlas::is_json_atlas(&value) {
                 return ProbeReport {
                     format: "texture-atlas-json".to_owned(),
@@ -1062,6 +1112,19 @@ fn probe_bytes_inner(bytes: &[u8], name: &str, depth: u32) -> ProbeReport {
         };
     }
 
+    if bytes.len() >= 2 && bytes[0] == 0x1f && bytes[1] == 0x8b
+        && let Some(value) = import_lottie::gunzip_lottie(bytes)
+    {
+        let version = import_lottie::lottie_version(&value);
+        return ProbeReport {
+            format: "tgs".to_owned(),
+            format_version: version.clone(),
+            family: "lottie".to_owned(),
+            confident: true,
+            detail: format!("gzip-compressed Lottie JSON (Telegram animated sticker `.tgs`), Lottie v{version}; decompressed natively with Boost data-compression"),
+        };
+    }
+
     if let Some(version) = probe_skel_version(bytes) {
         let group = spine_group(&version);
         let supported = matches!(group, "3.7" | "4.0" | "4.1" | "4.2");
@@ -1108,6 +1171,27 @@ fn looks_like_spine_atlas(text: &str) -> bool {
 pub fn probe_asset(request: &ImportAssetRequest) -> Result<ProbeReport, Open2dError> {
     let loader = ResourceLoader::new(request)?;
     if let Some(zip) = &loader.zip {
+        if request.entry.is_none() && import_krita::is_krita_zip(zip) {
+            let ver = import_krita::krita_version(zip);
+            return Ok(ProbeReport {
+                format: "krita".to_owned(),
+                format_version: ver.clone(),
+                family: "krita".to_owned(),
+                confident: true,
+                detail: format!("Krita `.kra` inside `{}` (mimetype=application/x-krita, maindoc version {ver})", loader.zip_label.as_deref().unwrap_or("bundle")),
+            });
+        }
+        if request.entry.is_none()
+            && let Some(ver) = import_lottie::is_dotlottie_zip(zip)
+        {
+            return Ok(ProbeReport {
+                format: "dotlottie".to_owned(),
+                format_version: ver,
+                family: "lottie".to_owned(),
+                confident: true,
+                detail: format!("dotLottie bundle inside `{}` (`manifest.json` + `animations/*.json`)", loader.zip_label.as_deref().unwrap_or("bundle")),
+            });
+        }
         if request.entry.is_none() && zip.find_ora_stack_xml().is_some() {
             return Ok(ProbeReport {
                 format: "ora".to_owned(),
@@ -1215,6 +1299,26 @@ fn unpremultiply_rgba(rgba: &mut [u8]) {
 pub fn import_asset(request: &ImportAssetRequest) -> Result<ImportAssetResult, Open2dError> {
     let loader = ResourceLoader::new(request)?;
     if let Some(zip) = &loader.zip {
+        if request.entry.is_none() && import_krita::is_krita_zip(zip) {
+            let mut res = import_krita::import_krita(&loader, loader.zip_label.as_deref().unwrap_or("image.kra"), request)?;
+            res.report.notes.push(format!(
+                "Krita document read directly from ZIP `{}` via central-directory indexing (layers/tile streams decoded on demand)",
+                loader.zip_label.as_deref().unwrap_or("bundle")
+            ));
+            return Ok(res);
+        }
+        if request.entry.is_none()
+            && let Some(_ver) = import_lottie::is_dotlottie_zip(zip)
+        {
+            let mut res = import_lottie::import_dotlottie(&loader, request)?;
+            res.report.dependencies.push(DependencyStatus {
+                kind: "source-archive".to_owned(),
+                path: loader.zip_label.clone().unwrap_or_else(|| "animation.lottie".to_owned()),
+                status: "embedded-member-imported".to_owned(),
+                detail: "dotLottie bundle read directly from ZIP central directory without extraction".to_owned(),
+            });
+            return Ok(res);
+        }
         if request.entry.is_none() && zip.find_ora_stack_xml().is_some() {
             let mut ora_res = import_zip::import_ora(&loader, loader.zip_label.as_deref().unwrap_or("openraster.ora"), request)?;
             ora_res.report.notes.push(format!("OpenRaster document read directly from ZIP `{}` without disk extraction", loader.zip_label.as_deref().unwrap_or("bundle")));
@@ -1335,6 +1439,39 @@ pub fn import_asset(request: &ImportAssetRequest) -> Result<ImportAssetResult, O
         "spriter-scml" => import_scml::import_scml(&bytes, &name, &main_dir, &loader, request),
         "plist-atlas" => import_plist::import_plist_atlas(&bytes, &name, &main_dir, &loader, request),
         "svg" => import_svg::import_svg(&bytes, &name, &main_dir, &loader, request),
+        "krita" => import_krita::import_krita(&loader, &name, request),
+        "dotlottie" => import_lottie::import_dotlottie(&loader, request),
+        "aseprite-json" => {
+            let text = std::str::from_utf8(&bytes)
+                .map_err(|error| Open2dError::invalid_input(format!("Aseprite JSON is not UTF-8: {error}")))?;
+            let val: Value = serde_json::from_str(text.trim_start_matches('\u{feff}').trim())
+                .map_err(|error| Open2dError::invalid_input(format!("Aseprite JSON parse failed: {error}")))?;
+            import_aseprite_json::import_aseprite_json(&val, &name, &main_dir, &loader, request)
+        }
+        "lottie" => {
+            let text = std::str::from_utf8(&bytes)
+                .map_err(|error| Open2dError::invalid_input(format!("Lottie JSON is not UTF-8: {error}")))?;
+            let val: Value = serde_json::from_str(text.trim_start_matches('\u{feff}').trim())
+                .map_err(|error| Open2dError::invalid_input(format!("Lottie JSON parse failed: {error}")))?;
+            import_lottie::import_lottie_value(&val, "lottie", &probe.format_version, &name, &main_dir, &loader, request, Vec::new(), Vec::new())
+        }
+        "tgs" => {
+            let val = import_lottie::gunzip_lottie(&bytes).ok_or_else(|| {
+                Open2dError::invalid_input("gzip content is not a Lottie animation JSON (`.tgs`)")
+            })?;
+            let version = import_lottie::lottie_version(&val);
+            import_lottie::import_lottie_value(
+                &val,
+                "tgs",
+                &version,
+                &name,
+                &main_dir,
+                &loader,
+                request,
+                vec!["Telegram animated sticker (`.tgs`): gzip payload decompressed natively with Boost `data-compression` and parsed as Lottie JSON".to_owned()],
+                Vec::new(),
+            )
+        }
         "starling-atlas" => {
             let text = std::str::from_utf8(&bytes)
                 .map_err(|error| Open2dError::invalid_input(format!("Starling XML is not UTF-8: {error}")))?;
@@ -1358,7 +1495,7 @@ pub fn import_asset(request: &ImportAssetRequest) -> Result<ImportAssetResult, O
             "Input is already a native Open2D project JSON; use Project.open() instead of importAsset()",
         )),
         other => Err(Open2dError::invalid_input(format!(
-            "Unsupported or unrecognized content for `{name}` (detected `{other}`). Supported: PSD/PSB, PNG/JPEG/BMP stills, PNG sequences, GIF/APNG animations, Aseprite `.aseprite`/`.ase`, Spine JSON/`.skel` (3.5/3.6/3.7/4.0/4.1/4.2) & `.atlas`, DragonBones JSON armatures, Spriter `.scml`, ORA OpenRaster, Starling/Sparrow XML & TexturePacker JSON/plist texture atlases, SVG (layered native media-svg), Live2D JSON family, and `.zip` asset bundles containing them. Extension is ignored."
+            "Unsupported or unrecognized content for `{name}` (detected `{other}`). Supported: PSD/PSB, PNG/JPEG/BMP stills, PNG sequences, GIF/APNG animations, Aseprite `.aseprite`/`.ase` and Aseprite JSON sheets, Krita `.kra`, Lottie JSON / dotLottie `.lottie` / Telegram `.tgs`, Spine JSON/`.skel` (3.5/3.6/3.7/4.0/4.1/4.2) & `.atlas`, DragonBones JSON armatures, Spriter `.scml`, ORA OpenRaster, Starling/Sparrow XML & TexturePacker JSON/plist texture atlases, SVG (layered native media-svg), Live2D JSON family, and `.zip` asset bundles containing them. Extension is ignored."
         ))),
     };
     let mut result = result?;
