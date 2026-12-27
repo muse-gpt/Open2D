@@ -602,6 +602,34 @@ test('Spine Editor .spine project pairs with companion runtime export and ZIP me
     assert.ok(resDeepSibling.report.dependencies.some(d => d.kind === 'spine-companion-export' && d.path === '../exports/mobile/hero/hero.json'));
     assert.deepEqual(resDeepSibling.project.renderPng(15), res.project.renderPng(15));
 
+    // Renamed project file pairs through the `.spine` envelope skeleton name even with a decoy export.
+    const c072Header = Buffer.concat([
+        Buffer.from([0x0f, 0xb0, 0x20, 0xb0, 0x20]),
+        Buffer.from('3.8.7'),
+        Buffer.from([0x02, 0x01, 0x01]),
+        Buffer.from('c072_0'),
+        Buffer.from([0x30 | 0x80]),
+    ]);
+    const renamedSpine = new Uint8Array(5 + c072Header.length);
+    renamedSpine[0] = 0x01;
+    renamedSpine[1] = c072Header.length & 0xff;
+    renamedSpine[2] = (c072Header.length >> 8) & 0xff;
+    renamedSpine[3] = (~c072Header.length) & 0xff;
+    renamedSpine[4] = ((~c072Header.length) >> 8) & 0xff;
+    renamedSpine.set(c072Header, 5);
+    const renamedHeaderResources = {
+        'c072_00.json': b64(Buffer.from(rig)),
+        'c072_00.atlas': b64(Buffer.from(atlas)),
+        'page.png': b64(page),
+        'decoy.json': b64(Buffer.from(rig)),
+    };
+    const resRenamedHeader = Project.importAsset({ name: 'hero.spine', bytesBase64: b64(Buffer.from(renamedSpine)), resourcesBase64: renamedHeaderResources, strict: true });
+    assert.equal(resRenamedHeader.report.format, 'spine-project');
+    assert.equal(resRenamedHeader.report.achievedLevel, 'F4');
+    assert.ok(resRenamedHeader.report.dependencies.some(d => d.kind === 'spine-companion-export' && d.path === 'c072_00.json'));
+    assert.ok(resRenamedHeader.report.notes.some(n => n.includes('header skeleton name `c072_00`') && n.includes('project file stem `hero` differs')));
+    assert.deepEqual(resRenamedHeader.project.renderPng(15), res.project.renderPng(15));
+
     const renamedResources = {
         'export/Character.json': b64(Buffer.from(rig)),
         'export/notes.json': b64(Buffer.from('{"note":"not a spine export"}')),

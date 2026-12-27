@@ -3579,6 +3579,8 @@ struct SpineProjectCompanion {
     kind: &'static str,
     version: String,
     skeleton: SpineSkeleton,
+    /// True when the export was paired by the `.spine` header skeleton name instead of the file stem.
+    matched_by_skeleton_name: bool,
 }
 
 fn spine_project_scope_siblings(scope: &SpineProjectCompanionScope, loader: &ResourceLoader) -> BTreeSet<String> {
@@ -3632,6 +3634,7 @@ fn try_spine_project_companion_candidate(
                     kind: "spine-skel",
                     version,
                     skeleton,
+                    matched_by_skeleton_name: false,
                 });
             }
             Err(error) => {
@@ -3659,6 +3662,7 @@ fn try_spine_project_companion_candidate(
                     kind: "spine-json",
                     version,
                     skeleton,
+                    matched_by_skeleton_name: false,
                 });
             }
             Err(error) => diagnostics.push(format!("`{label}` Spine JSON parse failed: {error}")),
@@ -3708,10 +3712,28 @@ fn spine_export_groups_for_scope(
 
 fn load_spine_project_companion(
     name: &str,
+    skeleton_name: &str,
     main_dir: &str,
     loader: &ResourceLoader,
 ) -> (Option<SpineProjectCompanion>, Vec<String>) {
     let stem = spine_project_companion_stem(name);
+    // Renamed `.spine` author project files still carry the true skeleton name inside their
+    // raw-DEFLATE envelope header. When no export matches the filename stem, that header name is
+    // the authoritative second stem to match inside the same bounded scopes. Reject separators so
+    // a malformed header can never escape the candidate list.
+    let skeleton_stem = {
+        let trimmed = skeleton_name.trim();
+        if trimmed.is_empty()
+            || trimmed == "."
+            || trimmed == ".."
+            || trimmed.contains(['/', '\\', ':', '\0'])
+            || trimmed.eq_ignore_ascii_case(&stem)
+        {
+            None
+        } else {
+            Some(trimmed.to_owned())
+        }
+    };
     let mut diagnostics = Vec::new();
     let mut tried = BTreeSet::new();
     let mut remaining_scopes: Vec<(SpineProjectCompanionScope, BTreeSet<String>)> = Vec::new();
@@ -3719,18 +3741,31 @@ fn load_spine_project_companion(
     for scope in spine_project_companion_scopes(main_dir, loader) {
         let siblings = spine_project_scope_siblings(&scope, loader);
         let same_stem = ordered_spine_companion_candidates(&siblings, &stem, false);
-        if !same_stem.is_empty() {
+        let skeleton_same = skeleton_stem
+            .as_deref()
+            .map(|skeleton| ordered_spine_companion_candidates(&siblings, skeleton, false))
+            .unwrap_or_default();
+        let mut ordered_same = same_stem.clone();
+        for candidate in &skeleton_same {
+            if !ordered_same.contains(candidate) {
+                ordered_same.push(candidate.clone());
+            }
+        }
+        if !ordered_same.is_empty() {
             any_same_stem_candidate = true;
         }
-        for candidate in &same_stem {
-            if let Some(companion) = try_spine_project_companion_candidate(&scope, candidate, loader, &mut diagnostics, &mut tried) {
+        for candidate in &ordered_same {
+            if let Some(mut companion) = try_spine_project_companion_candidate(&scope, candidate, loader, &mut diagnostics, &mut tried) {
+                if !same_stem.contains(candidate) {
+                    companion.matched_by_skeleton_name = true;
+                }
                 return (Some(companion), diagnostics);
             }
         }
         // Preserve the original contract for the project's own directory and immediate parent:
         // a single differently named export there may pair when no same-stem export exists.
         let legacy_fallback = scope.label_prefix.is_empty() || scope.label_prefix == "../";
-        if legacy_fallback && same_stem.is_empty() {
+        if legacy_fallback && ordered_same.is_empty() {
             for candidate in ordered_spine_companion_candidates(&siblings, &stem, true) {
                 if let Some(companion) = try_spine_project_companion_candidate(&scope, &candidate, loader, &mut diagnostics, &mut tried) {
                     return (Some(companion), diagnostics);
@@ -3806,7 +3841,7 @@ fn import_spine_project(
             "`{name}` did not match the Spine Editor `.spine` raw-DEFLATE project envelope"
         )));
     };
-    let (companion, diagnostics) = load_spine_project_companion(name, main_dir, loader);
+    let (companion, diagnostics) = load_spine_project_companion(name, &meta.skeleton_name, main_dir, loader);
     if let Some(companion) = companion {
         let (companion_loader, companion_base, project_atlas_dir) = if let Some(dir) = companion.disk_root.as_ref() {
             match spine_project_disk_view(loader, dir) {
@@ -3866,6 +3901,14 @@ fn import_spine_project(
             result.report.notes.insert(2, format!(
                 "Companion runtime export is located in a child export folder (`{}`) below the `.spine` project; its `.atlas` and texture pages resolve relative to that export folder (atlas falls back beside the `.spine` project when absent there)",
                 companion.label
+            ));
+        }
+        if companion.matched_by_skeleton_name {
+            result.report.notes.push(format!(
+                "Companion runtime export `{}` was matched through the `.spine` header skeleton name `{}` because the project file stem `{}` differs",
+                companion.label,
+                meta.skeleton_name,
+                spine_project_companion_stem(name)
             ));
         }
         return Ok(result);

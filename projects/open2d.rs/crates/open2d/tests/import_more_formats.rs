@@ -1010,6 +1010,88 @@ fn spine_project_searches_deeper_bounded_export_subfolders() {
 }
 
 #[test]
+fn spine_project_pairs_renamed_file_via_spine_header_skeleton_name() {
+    let page = make_rgba_png(32, 32, |_, _| [30, 90, 230, 255]);
+    let atlas_text = "page.png\nsize: 32,32\nformat: RGBA8888\nfilter: Linear,Linear\nrepeat: none\npartA\n  xy: 4, 4\n  size: 24, 24\n  orig: 24, 24\n  offset: 0, 0\n  index: -1\n";
+    // `.spine` header skeleton name is `c072_00`, but the project file itself is renamed to `hero.spine`.
+    let spine = spine_project_fixture("3.8.7", "c072_00");
+    let rig = spine_fixture_json();
+    let resources: BTreeMap<String, String> = BTreeMap::from([
+        ("c072_00.json".to_owned(), encode_base64(rig.as_bytes())),
+        ("c072_00.atlas".to_owned(), encode_base64(atlas_text.as_bytes())),
+        ("page.png".to_owned(), encode_base64(&page)),
+        // Second valid export stem in the same directory: uniqueness guessing cannot decide.
+        ("decoy.json".to_owned(), encode_base64(rig.as_bytes())),
+    ]);
+    let by_resources = import_asset(&ImportAssetRequest {
+        name: Some("hero.spine".to_owned()),
+        bytes_base64: Some(encode_base64(&spine)),
+        resources_base64: resources,
+        strict: true,
+        ..ImportAssetRequest::default()
+    })
+    .expect("renamed .spine pairs by envelope skeleton name even with a decoy export");
+    assert_eq!(by_resources.report.format, "spine-project");
+    assert_eq!(by_resources.report.format_version, "3.8.7");
+    assert_eq!(by_resources.report.achieved_level, "F4");
+    assert!(
+        by_resources.report.dependencies.iter().any(|d| d.kind == "spine-companion-export" && d.path == "c072_00.json"),
+        "{:?}",
+        by_resources.report.dependencies
+    );
+    assert!(
+        by_resources.report.dependencies.iter().any(|d| d.kind == "spine-atlas" && d.path == "c072_00.atlas"),
+        "{:?}",
+        by_resources.report.dependencies
+    );
+    assert!(
+        by_resources.report.notes.iter().any(|n| n.contains("header skeleton name `c072_00`") && n.contains("project file stem `hero` differs")),
+        "{:?}",
+        by_resources.report.notes
+    );
+    let f15 = render_frame(&by_resources.project, 15).unwrap();
+    assert!(f15.pixels.chunks_exact(4).any(|p| p[2] > 180 && p[0] < 80 && p[3] > 0), "blue atlas page painted from header-matched companion");
+    assert_ne!(render_frame(&by_resources.project, 0).unwrap().pixels, f15.pixels);
+
+    let zip_bytes = make_zip(vec![
+        ZipEntry::deflated("pack/hero.spine", spine.clone()),
+        ZipEntry::deflated("pack/c072_00.json", rig.as_bytes().to_vec()),
+        ZipEntry::deflated("pack/c072_00.atlas", atlas_text.as_bytes().to_vec()),
+        ZipEntry::deflated("pack/page.png", page.clone()),
+        ZipEntry::deflated("pack/decoy.json", rig.as_bytes().to_vec()),
+    ]);
+    let by_zip = import_asset(&ImportAssetRequest {
+        name: Some("pack.zip".to_owned()),
+        bytes_base64: Some(encode_base64(&zip_bytes)),
+        entry: Some("pack/hero.spine".to_owned()),
+        strict: true,
+        ..ImportAssetRequest::default()
+    })
+    .expect("ZIP renamed .spine pairs by envelope skeleton name");
+    assert_eq!(by_zip.report.achieved_level, "F4");
+    assert!(by_zip.report.dependencies.iter().any(|d| d.kind == "spine-companion-export" && d.path == "c072_00.json"));
+    assert_eq!(render_frame(&by_zip.project, 15).unwrap().pixels, f15.pixels);
+
+    let dir = temp_dir("spine-project-renamed-header");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("hero.spine"), &spine).unwrap();
+    std::fs::write(dir.join("c072_00.json"), rig.as_bytes()).unwrap();
+    std::fs::write(dir.join("c072_00.atlas"), atlas_text.as_bytes()).unwrap();
+    std::fs::write(dir.join("page.png"), &page).unwrap();
+    std::fs::write(dir.join("decoy.json"), rig.as_bytes()).unwrap();
+    let by_path = import_asset(&ImportAssetRequest {
+        path: Some(dir.join("hero.spine").to_string_lossy().into_owned()),
+        strict: true,
+        ..ImportAssetRequest::default()
+    })
+    .expect("disk renamed .spine pairs by envelope skeleton name");
+    assert_eq!(by_path.report.achieved_level, "F4");
+    assert!(by_path.report.dependencies.iter().any(|d| d.kind == "spine-companion-export" && d.path == "c072_00.json"));
+    assert_eq!(render_frame(&by_path.project, 15).unwrap().pixels, f15.pixels);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn spine_project_unique_export_fallback_covers_renamed_child_export_and_rejects_ambiguity() {
     let page = make_rgba_png(32, 32, |_, _| [30, 90, 230, 255]);
     let atlas_text = "page.png\nsize: 32,32\nformat: RGBA8888\nfilter: Linear,Linear\nrepeat: none\npartA\n  xy: 4, 4\n  size: 24, 24\n  orig: 24, 24\n  offset: 0, 0\n  index: -1\n";
