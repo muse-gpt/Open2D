@@ -103,6 +103,9 @@ pub struct DrawLayer {
     pub scale: f32,
     /// Layer opacity in `0..=1`.
     pub opacity: f32,
+    /// Multiplicative RGB tint (`1.0` leaves colors unchanged).
+    #[serde(default = "default_tint")]
+    pub tint: [f32; 3],
     /// Effective layer or piece mask, if any.
     pub mask: Option<Mask>,
     /// Wardrobe slot when the drawable comes from an outfit item.
@@ -441,6 +444,20 @@ fn sampled_layer_opacity(layer: &Layer, local_frame: u32) -> f32 {
         .unwrap_or(layer.opacity)
 }
 
+fn default_tint() -> [f32; 3] {
+    [1.0, 1.0, 1.0]
+}
+
+fn sampled_layer_tint(layer: &Layer, local_frame: u32) -> [f32; 3] {
+    layer
+        .tint_keys
+        .iter()
+        .rev()
+        .find(|key| key.frame <= local_frame)
+        .map(|key| key.tint)
+        .unwrap_or(layer.tint)
+}
+
 fn sampled_layer_order(component: &ComponentDef, layer: &Layer, local_frame: u32) -> i32 {
     layer
         .order_keys
@@ -544,6 +561,7 @@ fn direct_draw_info(
     local_frame: u32,
     entry_affine: &Affine2,
     opacity: f32,
+    tint: [f32; 3],
     mask: Option<Mask>,
 ) -> DrawLayer {
     let (x, y, rotation, scale) = decompose(entry_affine);
@@ -562,6 +580,7 @@ fn direct_draw_info(
         rotation,
         scale,
         opacity,
+        tint,
         mask,
         slot: None,
         item: None,
@@ -781,6 +800,7 @@ fn collect_component<S: Stage + ?Sized>(
         let opacity = override_entry
             .and_then(|entry| entry.opacity)
             .unwrap_or_else(|| sampled_layer_opacity(layer, local_frame));
+        let tint = sampled_layer_tint(layer, local_frame);
         let base_order = sampled_layer_order(component, layer, local_frame);
         let resolved_nodes: Vec<ResolvedNode> = parametric_layer
             .map(|entry| {
@@ -839,6 +859,7 @@ fn collect_component<S: Stage + ?Sized>(
                     local_frame,
                     &entry_affine,
                     opacity,
+                    tint,
                     layer.mask.clone(),
                 );
                 info.nodes = resolved_nodes;
@@ -857,6 +878,7 @@ fn collect_component<S: Stage + ?Sized>(
                     local_frame,
                     &entry_affine,
                     opacity,
+                    tint,
                     layer.mask.clone(),
                 );
                 info.nodes = resolved_nodes;
@@ -1057,6 +1079,7 @@ fn collect_component<S: Stage + ?Sized>(
                         rotation,
                         scale,
                         opacity: 1.0,
+                        tint: [1.0, 1.0, 1.0],
                         mask: piece.mask.clone(),
                         slot: Some(def.slot),
                         item: Some(item_id.clone()),
@@ -1107,6 +1130,7 @@ fn collect_component<S: Stage + ?Sized>(
                 rotation,
                 scale,
                 opacity: 1.0,
+                tint: [1.0, 1.0, 1.0],
                 mask: None,
                 slot: Some(def.slot),
                 item: Some(item_id.clone()),

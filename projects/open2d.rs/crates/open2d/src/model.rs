@@ -24,6 +24,10 @@ fn default_one() -> f32 {
     1.0
 }
 
+fn default_tint() -> [f32; 3] {
+    [1.0, 1.0, 1.0]
+}
+
 fn default_true() -> bool {
     true
 }
@@ -986,6 +990,16 @@ pub struct OrderKey {
     pub order: i32,
 }
 
+/// One sampled layer RGB multiply-tint key.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TintKey {
+    /// Component-local start frame; holds until the next key.
+    pub frame: u32,
+    /// Multiplicative RGB channels (`1.0` leaves the layer unchanged).
+    pub tint: [f32; 3],
+}
+
 /// One layer of a component timeline.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1013,6 +1027,12 @@ pub struct Layer {
     /// Sampled draw-order overrides; the last key with `frame <= local frame` wins, otherwise `order`/draw slots apply.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub order_keys: Vec<OrderKey>,
+    /// Static RGB multiply tint (`1.0` leaves colors unchanged).
+    #[serde(default = "default_tint")]
+    pub tint: [f32; 3],
+    /// Sampled RGB tint overrides; the last key with `frame <= local frame` wins, otherwise `tint` applies.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tint_keys: Vec<TintKey>,
     /// Optional keyed transform tween.
     #[serde(default)]
     pub tween: Option<Tween>,
@@ -1044,6 +1064,8 @@ impl Default for Layer {
             opacity: 1.0,
             opacity_keys: Vec::new(),
             order_keys: Vec::new(),
+            tint: default_tint(),
+            tint_keys: Vec::new(),
             tween: None,
             mask: None,
             binding: None,
@@ -1821,6 +1843,34 @@ pub fn validate_stage<S: Stage + ?Sized>(stage: &S) -> Result<(), Open2dError> {
                     return Err(Open2dError::invalid_scene(format!(
                         "layer `{}` in `{}` order key frame {} is outside duration {}",
                         layer.id, component.id, key.frame, component.duration_frames
+                    )));
+                }
+            }
+            if layer.tint.iter().any(|channel| !channel.is_finite() || *channel < 0.0 || *channel > 1.0) {
+                return Err(Open2dError::invalid_scene(format!(
+                    "layer `{}` in `{}` tint must be within 0..=1",
+                    layer.id, component.id
+                )));
+            }
+            for window in layer.tint_keys.windows(2) {
+                if window[0].frame >= window[1].frame {
+                    return Err(Open2dError::invalid_scene(format!(
+                        "layer `{}` in `{}` tint keys must be ordered by strictly increasing frame",
+                        layer.id, component.id
+                    )));
+                }
+            }
+            for key in &layer.tint_keys {
+                if key.frame >= component.duration_frames {
+                    return Err(Open2dError::invalid_scene(format!(
+                        "layer `{}` in `{}` tint key frame {} is outside duration {}",
+                        layer.id, component.id, key.frame, component.duration_frames
+                    )));
+                }
+                if key.tint.iter().any(|channel| !channel.is_finite() || *channel < 0.0 || *channel > 1.0) {
+                    return Err(Open2dError::invalid_scene(format!(
+                        "layer `{}` in `{}` tint at frame {} must be within 0..=1",
+                        layer.id, component.id, key.frame
                     )));
                 }
             }

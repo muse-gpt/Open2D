@@ -740,7 +740,7 @@ pub(super) fn import_scml(
             let alpha = if alpha_n > 0 { alpha_sum / alpha_n as f32 } else { 1.0 };
             let layer_id = format!("scml-layer-{}-{}", ti, sub);
             let elem_id = format!("scml-elem-{}-{}", ti, sub);
-            push_mesh_layer(&mut elements, &mut layers, &layer_id, &elem_id, &aid, &slot_name, &slot_keys, &key, duration_frames, &mesh_def, &weights, alpha, ti, sub as i32, Vec::new(), Vec::new(), None);
+            push_mesh_layer(&mut elements, &mut layers, &layer_id, &elem_id, &aid, &slot_name, &slot_keys, &key, duration_frames, &mesh_def, &weights, alpha, ti, sub as i32, Vec::new(), Vec::new(), [1.0, 1.0, 1.0], Vec::new(), None);
         }
     }
 

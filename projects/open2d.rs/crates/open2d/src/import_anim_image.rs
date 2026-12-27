@@ -696,7 +696,7 @@ fn frames_to_project(
     let frames: Vec<Option<String>> = elem_ids.into_iter().map(Some).collect();
     let layer_id = format!("{format_id}-layer-0");
     let layer_name = std::path::Path::new(name).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| name.to_owned());
-    project.components[root_index].layers.push(Layer { opacity_keys: Vec::new(), order_keys: Vec::new(),
+    project.components[root_index].layers.push(Layer { opacity_keys: Vec::new(), order_keys: Vec::new(), tint: [1.0, 1.0, 1.0], tint_keys: Vec::new(),
         id: layer_id,
         name: if layer_name.is_empty() { format_id.to_owned() } else { layer_name },
         order: 0,

@@ -296,6 +296,99 @@ fn spine_constraints_deform_alpha_and_draw_order_are_baked() {
 }
 
 #[test]
+fn spine_slot_rgb_tint_is_baked_sampled_and_rendered() {
+    let val = json!({
+        "skeleton": { "spine": "4.1.24", "x": -32, "y": -32, "width": 64, "height": 64, "fps": 30 },
+        "bones": [{ "name": "root" }],
+        "slots": [{ "name": "s", "bone": "root", "attachment": "q", "color": "808080ff" }],
+        "skins": [{
+            "name": "default",
+            "attachments": {
+                "s": { "q": { "type": "region", "path": "quad", "width": 16, "height": 16 } }
+            }
+        }],
+        "animations": {
+            "act": {
+                "slots": {
+                    "s": {
+                        "color": [
+                            { "time": 0, "color": "ffffffff" },
+                            { "time": 0.5, "color": "804020ff" }
+                        ]
+                    }
+                }
+            }
+        }
+    });
+    let text = serde_json::to_string(&val).unwrap();
+    let mut resources = BTreeMap::new();
+    resources.insert("rig.atlas".to_owned(), encode_base64(atlas_text().as_bytes()));
+    resources.insert("page.png".to_owned(), encode_base64(&make_png_page(32, 32)));
+    let req = ImportAssetRequest {
+        name: Some("tint.json".to_owned()),
+        bytes_base64: Some(encode_base64(text.as_bytes())),
+        resources_base64: resources,
+        animation: Some("act".to_owned()),
+        width: Some(64),
+        height: Some(64),
+        fps: Some(30),
+        duration_frames: Some(20),
+        strict: true,
+        ..ImportAssetRequest::default()
+    };
+    let res = import_asset(&req).expect("tint spine import");
+    let losses = loss_codes(&res);
+    assert!(!losses.iter().any(|l| l == "slot-rgb-tint-ignored"), "slot RGB tint is now represented: {losses:?}");
+    assert!(!losses.iter().any(|l| l == "slot-dark-tint-ignored"), "single-color slot has no dark tint loss: {losses:?}");
+    let comp = &res.project.components[0];
+    let layer = comp.layers.iter().find(|l| l.id == "spine-s-q").expect("slot layer");
+    assert!((layer.tint[0] - 128.0 / 255.0).abs() < 1e-3, "setup RGB tint baked statically: {:?}", layer.tint);
+    assert!((layer.tint[1] - 128.0 / 255.0).abs() < 1e-3);
+    assert!((layer.tint[2] - 128.0 / 255.0).abs() < 1e-3);
+    assert!(layer.tint_keys.len() >= 2, "animated tint keys: {:?}", layer.tint_keys);
+    assert_eq!(layer.tint_keys.first().unwrap().tint, [1.0, 1.0, 1.0]);
+    let last_tint = layer.tint_keys.last().unwrap().tint;
+    assert!((last_tint[0] - 0x80 as f32 / 255.0).abs() < 1e-3, "last tint {last_tint:?}");
+    assert!((last_tint[1] - 0x40 as f32 / 255.0).abs() < 1e-3);
+    assert!((last_tint[2] - 0x20 as f32 / 255.0).abs() < 1e-3);
+
+    let table0 = open2d::evaluate(&res.project, 0).expect("evaluate frame 0");
+    let draw0 = table0.layers.iter().find(|d| d.layer == "spine-s-q").expect("draw 0");
+    assert_eq!(draw0.tint, [1.0, 1.0, 1.0]);
+    let table15 = open2d::evaluate(&res.project, 15).expect("evaluate frame 15");
+    let draw15 = table15.layers.iter().find(|d| d.layer == "spine-s-q").expect("draw 15");
+    assert!((draw15.tint[0] - last_tint[0]).abs() < 1e-4);
+    assert!((draw15.tint[1] - last_tint[1]).abs() < 1e-4);
+    assert!((draw15.tint[2] - last_tint[2]).abs() < 1e-4);
+
+    let f0 = render_frame(&res.project, 0).expect("render 0");
+    let f15 = render_frame(&res.project, 15).expect("render 15");
+    let idx = f0
+        .pixels
+        .chunks_exact(4)
+        .position(|p| p[3] == 255 && p[0] > 200)
+        .expect("opaque red pixel from the atlas left half");
+    let p0 = &f0.pixels[idx * 4..idx * 4 + 4];
+    let p15 = &f15.pixels[idx * 4..idx * 4 + 4];
+    assert_eq!(p0, &[230, 30, 30, 255]);
+    assert!((i32::from(p15[0]) - 115).abs() <= 1, "tinted red channel {p15:?}");
+    assert!((i32::from(p15[1]) - 8).abs() <= 1, "tinted green channel {p15:?}");
+    assert!((i32::from(p15[2]) - 4).abs() <= 1, "tinted blue channel {p15:?}");
+
+    let reopened = open2d::Project::open(&res.project.save().unwrap()).expect("reopen tint project");
+    assert_eq!(render_frame(&reopened, 15).unwrap().pixels, f15.pixels);
+}
+
+#[test]
+fn spine_dual_color_dark_tint_is_reported_as_loss() {
+    let mut val = rig_json();
+    val["slots"][1]["dark"] = json!("102030");
+    let res = import_rig(&val, 30, 20);
+    let losses = loss_codes(&res);
+    assert!(losses.iter().any(|l| l == "slot-dark-tint-ignored"), "setup dark two-color tint must be explicit: {losses:?}");
+}
+
+#[test]
 fn spine_transient_deform_is_reported_as_note_not_loss() {
     let mut val = rig_json();
     // Displacement only exists between sampled frames 18 (0.6s) and 19 (0.6333s).

@@ -431,6 +431,8 @@ pub(super) fn import_aseprite_json(
         Layer {
             opacity_keys: Vec::new(),
             order_keys: Vec::new(),
+            tint: [1.0, 1.0, 1.0],
+            tint_keys: Vec::new(),
             id: "ase-json-layer-0".to_owned(),
             name: "sprites".to_owned(),
             order: 0,

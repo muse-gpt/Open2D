@@ -121,9 +121,14 @@ test('Spine JSON + atlas + PNG page imports editable rig with F4 and strict fail
     const spine = JSON.stringify({
         skeleton: { spine: '4.2.10', width: 64, height: 64 },
         bones: [{ name: 'root' }],
-        slots: [{ name: 's0', bone: 'root', attachment: 'body' }],
+        slots: [{ name: 's0', bone: 'root', attachment: 'body', color: '808080ff' }],
         skins: [{ name: 'default', attachments: { s0: { body: { type: 'region', path: 'body', width: 16, height: 16 } } } }],
-        animations: { idle: { bones: { root: { rotate: [{ time: 0, value: 0 }, { time: 1, value: 30 }] } } } },
+        animations: {
+            idle: {
+                bones: { root: { rotate: [{ time: 0, value: 0 }, { time: 1, value: 30 }] } },
+                slots: { s0: { color: [{ time: 0, color: 'ffffffff' }, { time: 0.5, color: 'ff8000ff' }] } },
+            },
+        },
     });
     const resourcesBase64 = { 'hero.atlas': b64(Buffer.from(atlas)), 'page.png': b64(page) };
     const { project, report } = Project.importAsset({
@@ -142,7 +147,14 @@ test('Spine JSON + atlas + PNG page imports editable rig with F4 and strict fail
     assert.equal(report.layersCreated, 1);
     const skel = project.data.components[0].skeleton;
     assert.equal(skel.bones.length, 1);
+    const tintLayer = project.data.components[0].layers[0];
+    assert.ok(Math.abs(tintLayer.tint[0] - 128 / 255) < 1e-3, `setup tint ${tintLayer.tint}`);
+    assert.ok(tintLayer.tintKeys.length >= 2, 'slot RGB tint timeline baked');
+    assert.deepEqual(tintLayer.tintKeys[0].tint, [1, 1, 1]);
+    const lastTint = tintLayer.tintKeys[tintLayer.tintKeys.length - 1].tint;
+    assert.ok(Math.abs(lastTint[0] - 1) < 1e-3 && Math.abs(lastTint[1] - 128 / 255) < 1e-3 && lastTint[2] < 1e-3, `last tint ${lastTint}`);
     assert.ok(project.renderPng(0).length > 60);
+    assert.notDeepEqual(project.renderPng(0), project.renderPng(12));
     assert.deepEqual(Project.open(project.save()).renderPng(5), project.renderPng(5));
 
     const incomplete = { ...resourcesBase64 };

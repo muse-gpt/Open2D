@@ -483,7 +483,7 @@ pub(super) fn import_svg(
                     width: canvas_w as f32,
                     height: canvas_h as f32,
                 });
-                layers.push(Layer { opacity_keys: Vec::new(), order_keys: Vec::new(),
+                layers.push(Layer { opacity_keys: Vec::new(), order_keys: Vec::new(), tint: [1.0, 1.0, 1.0], tint_keys: Vec::new(),
                     id: layer_id,
                     name: item.label.clone(),
                     order: layers.len() as i32,

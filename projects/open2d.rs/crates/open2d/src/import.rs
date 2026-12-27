@@ -24,7 +24,7 @@ use serde_json::{Value, json};
 
 use crate::model::{
     BitmapAsset, Element, Layer, LayerDeformer, MeshDef, MeshDeformKey, MeshVertex, OpacityKey, OrderKey, ParametricDef,
-    ParameterDef, ParameterTrack, ParameterTrackKey, Project, ProjectCreateOptions, TimelineEvent,
+    ParameterDef, ParameterTrack, ParameterTrackKey, Project, ProjectCreateOptions, TintKey, TimelineEvent,
     TrackInterpolation, Transform,
 };
 use crate::skeleton::{BoneDef, BoneWeight, SkeletonDef, SkeletonPoseKey};
@@ -2032,7 +2032,7 @@ fn import_psd(bytes: &[u8], name: &str, probe: &ProbeReport, request: &ImportAss
             width: layer.width as f32,
             height: layer.height as f32,
         });
-        project.components[root_index].layers.push(Layer { opacity_keys: Vec::new(), order_keys: Vec::new(),
+        project.components[root_index].layers.push(Layer { opacity_keys: Vec::new(), order_keys: Vec::new(), tint: [1.0, 1.0, 1.0], tint_keys: Vec::new(),
             id: layer_id,
             name: layer.name.clone(),
             order: order_counter,
@@ -2099,7 +2099,7 @@ fn import_still_image(bytes: &[u8], name: &str, probe: &ProbeReport, request: &I
         width: w as f32,
         height: h as f32,
     });
-    project.components[root_index].layers.push(Layer { opacity_keys: Vec::new(), order_keys: Vec::new(),
+    project.components[root_index].layers.push(Layer { opacity_keys: Vec::new(), order_keys: Vec::new(), tint: [1.0, 1.0, 1.0], tint_keys: Vec::new(),
         id: "img-layer-0".to_owned(),
         name: name.to_owned(),
         order: 0,
@@ -2240,7 +2240,7 @@ fn try_import_png_sequence(
     let frames: Vec<Option<String>> = (0..duration_frames)
         .map(|f| Some(elem_ids[(f as usize) % n_frames].clone()))
         .collect();
-    let layer = Layer { opacity_keys: Vec::new(), order_keys: Vec::new(),
+    let layer = Layer { opacity_keys: Vec::new(), order_keys: Vec::new(), tint: [1.0, 1.0, 1.0], tint_keys: Vec::new(),
         id: "seq-layer-0".to_owned(),
         name: format!("{prefix}sequence ({} frames)", n_frames),
         order: 0,
@@ -2379,7 +2379,7 @@ fn import_standalone_atlas(
                 width: region.width as f32,
                 height: region.height as f32,
             });
-            project.components[root_index].layers.push(Layer { opacity_keys: Vec::new(), order_keys: Vec::new(),
+            project.components[root_index].layers.push(Layer { opacity_keys: Vec::new(), order_keys: Vec::new(), tint: [1.0, 1.0, 1.0], tint_keys: Vec::new(),
                 id: layer_id.clone(),
                 name: region.name.clone(),
                 order: idx as i32,
@@ -2791,6 +2791,8 @@ fn push_mesh_layer(
     sub_index: i32,
     opacity_keys: Vec<OpacityKey>,
     order_keys: Vec<OrderKey>,
+    tint: [f32; 3],
+    tint_keys: Vec<TintKey>,
     deform_keys: Option<Vec<MeshDeformKey>>,
 ) {
     let frames: Vec<Option<String>> = (0..duration_frames as usize)
@@ -2831,6 +2833,8 @@ fn push_mesh_layer(
         opacity: alpha,
         opacity_keys,
         order_keys,
+        tint,
+        tint_keys,
         tween: None,
         mask: None,
         binding: None,
@@ -3134,11 +3138,23 @@ fn import_spine(
     if !skel.physics_constraints.is_empty() {
         add_loss(&mut losses, "spine-physics-not-simulated", "Spine Physics constraints", "skeleton", format!("{} Physics constraints parsed in source model but not simulated (no secondary dynamics)", skel.physics_constraints.len()));
     }
+    let setup_dark_slots = skel.slots.iter().filter(|slot| slot.dark_color.is_some()).count();
+    if setup_dark_slots > 0 {
+        add_loss(&mut losses, "slot-dark-tint-ignored", "Spine slot dark tint", "skeleton", format!("{setup_dark_slots} slot(s) define a setup dark two-color RGB; Open2D layers apply the light RGB multiply only"));
+    }
 
     let slot_count = skel.slots.len();
     let slot_origin_opacity: Vec<f32> = skel.slots.iter().map(|slot| slot.color[3]).collect();
+    let slot_origin_tint: Vec<[f32; 3]> = skel
+        .slots
+        .iter()
+        .map(|slot| [slot.color[0].clamp(0.0, 1.0), slot.color[1].clamp(0.0, 1.0), slot.color[2].clamp(0.0, 1.0)])
+        .collect();
     let mut slot_alpha_table: Vec<Vec<f32>> = (0..slot_count)
         .map(|s| vec![slot_origin_opacity[s]; duration_frames as usize])
+        .collect();
+    let mut slot_tint_table: Vec<Vec<[f32; 3]>> = (0..slot_count)
+        .map(|s| vec![slot_origin_tint[s]; duration_frames as usize])
         .collect();
     let mut slot_rank_table: Vec<Vec<usize>> = (0..slot_count)
         .map(|s| vec![s; duration_frames as usize])
@@ -3152,9 +3168,9 @@ fn import_spine(
         if !anim.sequence_timelines.is_empty() {
             add_loss(&mut losses, "sequence-timeline-unmapped", "Spine sequence timelines", &anim.name, format!("{} sequence frame timelines not mapped in batch 1", anim.sequence_timelines.len()));
         }
-        let tint_count = spine_bake::has_rgb_tint_timelines(anim);
-        if tint_count > 0 {
-            add_loss(&mut losses, "slot-rgb-tint-ignored", "Spine slot RGB timelines", &anim.name, format!("{tint_count} slot color timeline(s) animate RGB tint; Open2D layers drive the animated alpha only (RGB multiply not represented)"));
+        let dark_tint_count = spine_bake::has_dark_tint_timelines(anim);
+        if dark_tint_count > 0 {
+            add_loss(&mut losses, "slot-dark-tint-ignored", "Spine slot dark tint timelines", &anim.name, format!("{dark_tint_count} two-color slot tint timeline(s) animate a dark RGB channel; Open2D layers apply the light RGB multiply only"));
         }
         for frame in 0..duration_frames {
             let time = frame as f32 / fps as f32;
@@ -3169,6 +3185,7 @@ fn import_spine(
             let ranks = spine_bake::slot_ranks_at(&skel, Some(anim), time);
             for s in 0..slot_count {
                 slot_alpha_table[s][frame as usize] = spine_bake::slot_alpha_at(&skel, Some(anim), s, time);
+                slot_tint_table[s][frame as usize] = spine_bake::slot_tint_at(&skel, Some(anim), s, time);
                 slot_rank_table[s][frame as usize] = ranks.get(s).copied().unwrap_or(s);
             }
         }
@@ -3341,9 +3358,20 @@ fn import_spine(
                 SpineAttachment::Mesh(m) => m.color[3],
                 _ => 1.0,
             };
+            let att_tint = match attachment {
+                SpineAttachment::Region { color, .. } => [color[0], color[1], color[2]],
+                SpineAttachment::Mesh(m) => [m.color[0], m.color[1], m.color[2]],
+                _ => [1.0, 1.0, 1.0],
+            };
+            let display_tint = [
+                (att_tint[0] * slot_origin_tint[s_idx][0]).clamp(0.0, 1.0),
+                (att_tint[1] * slot_origin_tint[s_idx][1]).clamp(0.0, 1.0),
+                (att_tint[2] * slot_origin_tint[s_idx][2]).clamp(0.0, 1.0),
+            ];
             // Per-frame slot alpha (attachment alpha x animated slot alpha) -> layer opacity keys.
             let mut opacity_keys: Vec<OpacityKey> = Vec::new();
             let mut order_keys: Vec<OrderKey> = Vec::new();
+            let mut tint_keys: Vec<TintKey> = Vec::new();
             if selected_anim.is_some() {
                 let static_opacity = display_alpha.clamp(0.0, 1.0);
                 let effective: Vec<f32> = (0..duration_frames as usize)
@@ -3354,6 +3382,28 @@ fn import_spine(
                     for (f, &value) in effective.iter().enumerate() {
                         if prev.is_none_or(|last| (value - last).abs() > 1e-4) {
                             opacity_keys.push(OpacityKey { frame: f as u32, opacity: value });
+                            prev = Some(value);
+                        }
+                    }
+                }
+                let effective_tint: Vec<[f32; 3]> = (0..duration_frames as usize)
+                    .map(|f| {
+                        let slot_tint = slot_tint_table[s_idx][f];
+                        [
+                            (att_tint[0] * slot_tint[0]).clamp(0.0, 1.0),
+                            (att_tint[1] * slot_tint[1]).clamp(0.0, 1.0),
+                            (att_tint[2] * slot_tint[2]).clamp(0.0, 1.0),
+                        ]
+                    })
+                    .collect();
+                let tint_differs = |a: [f32; 3], b: [f32; 3]| {
+                    (a[0] - b[0]).abs() > 1e-4 || (a[1] - b[1]).abs() > 1e-4 || (a[2] - b[2]).abs() > 1e-4
+                };
+                if effective_tint.iter().any(|v| tint_differs(*v, display_tint)) {
+                    let mut prev: Option<[f32; 3]> = None;
+                    for (f, &value) in effective_tint.iter().enumerate() {
+                        if prev.is_none_or(|last| tint_differs(value, last)) {
+                            tint_keys.push(TintKey { frame: f as u32, tint: value });
                             prev = Some(value);
                         }
                     }
@@ -3484,6 +3534,8 @@ fn import_spine(
                 sub_index,
                 opacity_keys,
                 order_keys,
+                display_tint,
+                tint_keys,
                 deform_keys,
             );
             source_map.insert(format!("spine:attachment:{}:{}", slot.name, key), layer_id.clone());
@@ -3536,9 +3588,9 @@ fn import_spine(
     let placeholder_count = losses.iter().filter(|l| l.code == "placeholder-texture").count();
     if !project.components[root_index].layers.is_empty() && placeholder_count == 0 {
         achieved.push("F1");
-        let pose_approx = losses.iter().any(|l| matches!(l.code.as_str(), "spine-path-constraints-not-solved" | "spine-physics-not-simulated" | "constraint-timeline-unmapped" | "slot-rgb-tint-ignored" | "deform-timeline-unmapped"));
+        let pose_approx = losses.iter().any(|l| matches!(l.code.as_str(), "spine-path-constraints-not-solved" | "spine-physics-not-simulated" | "constraint-timeline-unmapped" | "slot-dark-tint-ignored" | "deform-timeline-unmapped"));
         if pose_approx {
-            notes.push("F1 scope: drawable layers have non-placeholder textures and render cleanly; IK/Transform constraints, transformMode inheritance, shear, per-axis/reflected scale, slot alpha, draw order and FFD deform are baked per frame, while Path/Physics constraints, RGB tint and unresolved deform timelines are not represented (see those loss codes)".to_owned());
+            notes.push("F1 scope: drawable layers have non-placeholder textures and render cleanly; IK/Transform constraints, transformMode inheritance, shear, per-axis/reflected scale, slot alpha, slot RGB tint (light multiply), draw order and FFD deform are baked per frame, while Path/Physics constraints, two-color dark tint and unresolved deform timelines are not represented (see those loss codes)".to_owned());
         }
     } else if !project.components[root_index].layers.is_empty() {
         notes.push(format!("F1 static pixel restoration not claimed: {placeholder_count} layer(s) still use 1x1 magenta placeholder textures (see placeholder-texture losses); F4 roundtrip refers to the emitted Open2D project, not missing source pixels"));

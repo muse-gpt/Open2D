@@ -1315,9 +1315,44 @@ pub(crate) fn slot_alpha_at(skel: &SpineSkeleton, anim: Option<&SpineAnimation>,
     alpha.clamp(0.0, 1.0)
 }
 
-/// 该动画是否含会改变 RGB tint 的 slot 颜色轨道（Open2D 图层只表达 alpha）。
-pub(crate) fn has_rgb_tint_timelines(anim: &SpineAnimation) -> usize {
-    anim.slot_timelines.iter().filter(|t| matches!(t.kind.as_str(), "rgba" | "rgb" | "rgb2" | "rgba2")).count()
+/// 采样一个 slot 在 `time`（秒）的 RGB 乘色（setup slot color RGB + rgba/rgb/rgba2/rgb2 时间线）。
+///
+/// `rgba2` / `rgb2` 是双色 tint：这里只取 light 颜色的 RGB，dark 颜色不可由单一 RGB
+/// 乘色表示，由导入层单独记 `slot-dark-tint-ignored` 损失。
+pub(crate) fn slot_tint_at(skel: &SpineSkeleton, anim: Option<&SpineAnimation>, slot_index: usize, time: f32) -> [f32; 3] {
+    let setup_slot = skel.slots.get(slot_index);
+    let setup = setup_slot
+        .map(|slot| [slot.color[0], slot.color[1], slot.color[2]])
+        .unwrap_or([1.0, 1.0, 1.0]);
+    let Some(anim) = anim else {
+        return [setup[0].clamp(0.0, 1.0), setup[1].clamp(0.0, 1.0), setup[2].clamp(0.0, 1.0)];
+    };
+    let mut tint = setup;
+    for timeline in &anim.slot_timelines {
+        if timeline.slot_index != slot_index || timeline.frames.is_empty() {
+            continue;
+        }
+        if (f64::from(time) + TIME_EPS) < f64::from(timeline.frames[0].time) {
+            continue;
+        }
+        let components = match timeline.kind.as_str() {
+            "rgba" => 4,
+            "rgb" => 3,
+            "rgba2" => 7,
+            "rgb2" => 6,
+            _ => continue,
+        };
+        let values = sample_curve_frames(&timeline.frames, time, components);
+        if values.len() >= 3 {
+            tint = [values[0], values[1], values[2]];
+        }
+    }
+    [tint[0].clamp(0.0, 1.0), tint[1].clamp(0.0, 1.0), tint[2].clamp(0.0, 1.0)]
+}
+
+/// 该动画含双色（light + dark）tint 时间线的数量；dark 颜色不在 Open2D 单乘色表达范围内。
+pub(crate) fn has_dark_tint_timelines(anim: &SpineAnimation) -> usize {
+    anim.slot_timelines.iter().filter(|t| matches!(t.kind.as_str(), "rgba2" | "rgb2")).count()
 }
 
 /// 采样 `time`（秒）时每个 slot 的画序名次：`rank[slot]`，0 为最底、`slot_count - 1` 为最顶。

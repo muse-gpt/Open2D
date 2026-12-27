@@ -72,6 +72,12 @@ export interface OrderKey {
     order: number;
 }
 
+/** Per-frame RGB multiply tint (`1` leaves the layer unchanged), holds until the next key. */
+export interface TintKey {
+    frame: number;
+    tint: [number, number, number];
+}
+
 export type WardrobeSlot =
     | 'back-hair'
     | 'front-hair'
@@ -439,6 +445,10 @@ export interface Layer {
     opacityKeys?: OpacityKey[];
     /** Per-frame draw order track; when present the sampled value replaces `order`. */
     orderKeys?: OrderKey[];
+    /** Static RGB multiply tint (`1` leaves the layer unchanged). */
+    tint?: [number, number, number];
+    /** Per-frame RGB tint track; when present the sampled value replaces `tint`. */
+    tintKeys?: TintKey[];
     tween?: Tween | null;
     mask?: Mask | null;
     binding?: LayerBinding | null;
@@ -608,6 +618,7 @@ export interface DrawLayer {
     rotation: number;
     scale: number;
     opacity: number;
+    tint: [number, number, number];
     mask: Mask | null;
     slot: WardrobeSlot | null;
     item: string | null;

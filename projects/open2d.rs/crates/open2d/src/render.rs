@@ -504,6 +504,24 @@ fn draw_mesh_mask(frame: &mut Frame, mask: &Mask, mapping: &MeshMapping) {
     }
 }
 
+/// Multiplies the layer's RGB channels in place by its authored tint.
+fn apply_layer_tint(frame: &mut Frame, tint: [f32; 3]) {
+    if (tint[0] - 1.0).abs() <= 1e-6 && (tint[1] - 1.0).abs() <= 1e-6 && (tint[2] - 1.0).abs() <= 1e-6 {
+        return;
+    }
+    let r = tint[0].clamp(0.0, 1.0);
+    let g = tint[1].clamp(0.0, 1.0);
+    let b = tint[2].clamp(0.0, 1.0);
+    for px in frame.pixels.chunks_exact_mut(4) {
+        if px[3] == 0 {
+            continue;
+        }
+        px[0] = (f32::from(px[0]) * r).round().clamp(0.0, 255.0) as u8;
+        px[1] = (f32::from(px[1]) * g).round().clamp(0.0, 255.0) as u8;
+        px[2] = (f32::from(px[2]) * b).round().clamp(0.0, 255.0) as u8;
+    }
+}
+
 /// Renders one resolved draw's matte into its layer slot according to its clip
 /// space. Mesh-following pieces reuse the same mapping as the texture.
 fn draw_mask(frame: &mut Frame, draw: &ResolvedDraw) {
@@ -564,6 +582,7 @@ pub fn render_frame_with<S: Stage + ?Sized>(
                 draw_fix(layer_frame, fix);
             }
         }
+        apply_layer_tint(layer_frame, draw.info.tint);
         if let Some(entry) = stack.layer_entry(index) {
             entry.opacity = draw.info.opacity.clamp(0.0, 1.0);
         }
