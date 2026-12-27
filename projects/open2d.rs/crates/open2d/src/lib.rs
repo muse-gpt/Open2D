@@ -114,6 +114,7 @@ pub mod deform;
 pub mod draworder;
 pub mod eval;
 pub mod fixes;
+pub mod import;
 pub mod model;
 pub mod parametric;
 pub mod patch;
@@ -139,6 +140,10 @@ pub use eval::{
     ResolvedLocalBone, ResolvedNode, ResolvedPose, ResolvedUvMesh, evaluate, evaluate_with, hit_test, hit_test_with,
 };
 pub use fixes::{FixReport, FixTarget, effective_fix_target, hand_fix_report};
+pub use import::{
+    ImportAssetRequest, ImportAssetResult, ImportLoss, ImportReport, LevelReport,
+    DependencyStatus, AnimationInfo, ProbeReport, encode_base64, import_asset, probe_asset,
+};
 pub use model::{
     BitmapAsset, ComponentDef, DrawOrderConstraint as ComponentDrawOrderConstraint, Element, FixDisposition, FrameLabel,
     HandFix, HitAction,

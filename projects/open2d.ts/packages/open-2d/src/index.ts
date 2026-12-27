@@ -17,6 +17,8 @@ import type {
     FrameTable,
     HitRegion,
     HitResult,
+    ImportAssetOptions,
+    ImportReport,
     Layer,
     LayerDeformer,
     Mask,
@@ -24,6 +26,7 @@ import type {
     ObservationTicket,
     OutfitView,
     PlanReport,
+    ProbeReport,
     AudioTrack,
     PatchExplain,
     PatchPlan,
@@ -84,6 +87,11 @@ export function version(): string {
     return call<{ version: string }>({ cmd: 'version' }).version;
 }
 
+/** Probes third-party asset bytes/path by content (magic bytes, JSON contract, binary header). */
+export function probeAsset(options: ImportAssetOptions): ProbeReport {
+    return call<{ probe: ProbeReport }>({ cmd: 'asset.probe', ...options }).probe;
+}
+
 /** An editable Open2D project. Every accepted edit bumps the revision. */
 export class Project {
     private state: ProjectData;
@@ -102,6 +110,16 @@ export class Project {
     static open(json: string): Project {
         const result = call<{ project: ProjectData; summary: ProjectSummary }>({ cmd: 'project.open', json });
         return new Project(result.project);
+    }
+
+    /**
+     * Natively imports a third-party asset (PSD/PSB, Spine JSON/`.skel`/`.atlas`, Live2D JSON family)
+     * into a fresh editable `Project` with an honest F0–F5 `ImportReport`. Formats are recognized by
+     * content, never by extension alone. In `strict` mode missing required dependencies throw atomically.
+     */
+    static importAsset(options: ImportAssetOptions): { project: Project; report: ImportReport } {
+        const result = call<{ project: ProjectData; report: ImportReport }>({ cmd: 'project.importAsset', ...options });
+        return { project: new Project(result.project), report: result.report };
     }
 
     /** Re-validates a project data object as a fresh project instance. */

@@ -17,3 +17,7 @@ media-canvas = { workspace = true }
 media-codec = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+data-binary-psd = { workspace = true }
+data-text-spine = { workspace = true }
+data-binary-spine = { workspace = true }
+data-text-live2d = { workspace = true }

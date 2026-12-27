@@ -945,3 +945,85 @@ export interface ResidentSessionInfo {
     count: number;
     nextHandle: number;
 }
+
+/** Options for content-based third-party asset probing and native import. */
+export interface ImportAssetOptions {
+    /** Main file path on disk (companion resources resolved inside its directory, no traversal outside root). */
+    path?: string;
+    /** Logical name when passing in-memory bytes (also used for relative resource keys). */
+    name?: string;
+    /** Main file bytes in standard or URL-safe base64. */
+    bytesBase64?: string;
+    /** Optional in-memory companion resources (`relative/path` -> base64), consulted before the filesystem. */
+    resourcesBase64?: Record<string, string>;
+    /** Strict mode: missing required dependencies or unsupported target fails atomically (throws). */
+    strict?: boolean;
+    /** Explicit `.atlas` path for Spine imports. */
+    atlasPath?: string;
+    /** Spine animation name to bake onto the main component timeline (default: first animation). */
+    animation?: string;
+    /** Target frame rate override. */
+    fps?: number;
+    /** Target duration in frames override. */
+    durationFrames?: number;
+    /** Target canvas width override. */
+    width?: number;
+    /** Target canvas height override. */
+    height?: number;
+}
+
+/** Content-based probe result (never trusts filename extension). */
+export interface ProbeReport {
+    format: string;
+    formatVersion: string;
+    family: string;
+    confident: boolean;
+    detail: string;
+}
+
+/** One explicit loss, approximation or normalization applied during import. */
+export interface ImportLoss {
+    code: string;
+    feature: string;
+    source: string;
+    detail: string;
+}
+
+/** Status of one F0–F5 acceptance level for this import. */
+export interface LevelReport {
+    level: 'F0' | 'F1' | 'F2' | 'F3' | 'F4' | 'F5' | string;
+    status: 'achieved' | 'not-achieved' | string;
+    note: string;
+}
+
+/** Dependency presence status for external files referenced by the source asset. */
+export interface DependencyStatus {
+    kind: string;
+    path: string;
+    status: string;
+    detail: string;
+}
+
+/** Animation manifest entry discovered in the source asset. */
+export interface AnimationInfo {
+    name: string;
+    durationSeconds: number;
+    imported: boolean;
+}
+
+/** Structured report accompanying every native import. */
+export interface ImportReport {
+    format: string;
+    formatVersion: string;
+    achievedLevel: string;
+    levels: LevelReport[];
+    losses: ImportLoss[];
+    sourceMap: Record<string, string>;
+    dependencies: DependencyStatus[];
+    animations: AnimationInfo[];
+    layersCreated: number;
+    parametersCreated: number;
+    assetsCreated: number;
+    verifiedRoundtrip: boolean;
+    notes: string[];
+}

@@ -1,0 +1,2142 @@
+//! Native third-party 2D asset import (PSD/PSB, Spine JSON/`.skel`/`.atlas`, Live2D JSON family).
+//!
+//! Formats are identified by content (magic bytes, JSON contract fields, Spine binary
+//! header), never by filename extension alone. Conversion produces an ordinary editable
+//! [`Project`] (layers, bitmap assets, skeleton skinning, parameter tracks) plus a
+//! structured [`ImportReport`] with honest F0–F5 levels, explicit losses, source
+//! mappings, dependency status and animation manifests.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+
+use data_binary_psd::PsdDecodeOptions;
+use data_binary_spine::{parse as parse_skel, probe_version as probe_skel_version};
+use data_text_live2d::{
+    Cdi3, classify_live2d_json, parse_cdi3, parse_exp3, parse_model3, parse_motion3,
+    parse_motionsync3, parse_physics3, parse_pose3, parse_userdata3,
+};
+use data_text_spine::curve::sample_curve_frames;
+use data_text_spine::model::{BoneTimelineKind, BoneTransformMode, SpineAttachment, SpineMesh};
+use data_text_spine::{SpineAtlas, SpineSkeleton, parse_atlas};
+use geometry::Affine2;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::model::{
+    BitmapAsset, Element, Layer, LayerDeformer, MeshDef, MeshVertex, ParametricDef,
+    ParameterDef, ParameterTrack, ParameterTrackKey, Project, ProjectCreateOptions, TimelineEvent,
+    TrackInterpolation, Transform,
+};
+use crate::skeleton::{BoneDef, BoneWeight, SkeletonDef, SkeletonPoseKey};
+use crate::{Open2dError, evaluate};
+
+/// Input request shared by `project.importAsset`, `asset.probe` and the Rust API.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportAssetRequest {
+    /// Filesystem path of the main asset; companion resources are resolved inside its directory (no traversal outside root).
+    #[serde(default)]
+    pub path: Option<String>,
+    /// Logical name of the main asset when passing in-memory bytes (also used for relative resource keys).
+    #[serde(default)]
+    pub name: Option<String>,
+    /// Main file bytes encoded in standard or URL-safe base64 (padding optional).
+    #[serde(default)]
+    pub bytes_base64: Option<String>,
+    /// Optional in-memory companion resources (`relative/path` -> base64), consulted before the filesystem.
+    #[serde(default)]
+    pub resources_base64: BTreeMap<String, String>,
+    /// Strict mode: missing required textures/dependencies or unsupported target fails atomically with `Err` (never returns a half-converted project).
+    #[serde(default)]
+    pub strict: bool,
+    /// Explicit `.atlas` path (relative to the main file's directory or root-relative key) for Spine imports.
+    #[serde(default)]
+    pub atlas_path: Option<String>,
+    /// Spine animation name to bake onto the main component timeline (default: first animation).
+    #[serde(default)]
+    pub animation: Option<String>,
+    /// Target frame rate (default: Spine/Live2D source fps or 24 for PSD, 30 otherwise).
+    #[serde(default)]
+    pub fps: Option<u32>,
+    /// Target duration in frames (default: derived from selected animation/motion duration).
+    #[serde(default)]
+    pub duration_frames: Option<u32>,
+    /// Target canvas width override.
+    #[serde(default)]
+    pub width: Option<u32>,
+    /// Target canvas height override.
+    #[serde(default)]
+    pub height: Option<u32>,
+}
+
+/// Content-based format probe result (never trusts the filename extension).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProbeReport {
+    /// Canonical format id, e.g. `psd`, `psb`, `spine-json`, `spine-skel`, `live2d-motion3`, `live2d-moc3`, `dragonbones-json`.
+    pub format: String,
+    /// Version string reported by the format (or `"unknown"`).
+    pub format_version: String,
+    /// Format family (`psd`, `spine`, `live2d`, `dragonbones`, `image`, `open2d`, `unknown`).
+    pub family: String,
+    /// Whether the bytes were positively recognized by magic/header/contract fields.
+    pub confident: bool,
+    /// Human-readable evidence and support scope note.
+    pub detail: String,
+}
+
+/// One explicit loss, approximation or normalization applied during import.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportLoss {
+    /// Machine-readable loss category (e.g. `blend-mode-normalized`, `non-uniform-scale`, `deform-timeline-unmapped`).
+    pub code: String,
+    /// Source feature affected.
+    pub feature: String,
+    /// Source object locator (layer/bone/slot/curve name or path).
+    pub source: String,
+    /// Precise explanation of what Open2D did instead.
+    pub detail: String,
+}
+
+/// Status of one F0–F5 acceptance level for this import.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LevelReport {
+    /// Level identifier (`F0`..`F5`).
+    pub level: String,
+    /// `achieved` or `not-achieved` for this import result.
+    pub status: String,
+    /// Level definition note (per-level scope caveats are listed in `ImportReport.notes` and `losses`).
+    pub note: String,
+}
+
+/// Dependency presence status for external files referenced by the source asset.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DependencyStatus {
+    /// Dependency kind (`moc3`, `texture`, `motion3:Idle`, `atlas`, `texture-page`, `spine-atlas`, ...).
+    pub kind: String,
+    /// Source path of the dependency.
+    pub path: String,
+    /// `present`, `missing`, `embedded` or `not-imported`.
+    pub status: String,
+    /// Additional note (e.g. whether its content was parsed or only located).
+    pub detail: String,
+}
+
+/// Animation manifest entry discovered in the source asset.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AnimationInfo {
+    /// Animation / motion group name.
+    pub name: String,
+    /// Duration in seconds (`0` when a motion group aggregates multiple files).
+    pub duration_seconds: f64,
+    /// Whether this animation was baked onto the imported main component timeline.
+    pub imported: bool,
+}
+
+/// Structured report accompanying every imported project.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportReport {
+    /// Canonical format id (`psd`, `psb`, `spine-json`, `spine-skel`, `spine-atlas`, `live2d-model3`, ...).
+    pub format: String,
+    /// Source format version string.
+    pub format_version: String,
+    /// Highest honest level claimed for the primary converted result (see `levels` for non-contiguous per-level detail).
+    pub achieved_level: String,
+    /// Per-level status for all six levels F0–F5.
+    pub levels: Vec<LevelReport>,
+    /// All losses, approximations and deliberately unimplemented source features.
+    pub losses: Vec<ImportLoss>,
+    /// Mapping from source locator (`psd:layer:0`, `spine:bone:root`, `live2d:param:ParamAngleX`) to Open2D id.
+    pub source_map: BTreeMap<String, String>,
+    /// External resource dependencies and presence status.
+    pub dependencies: Vec<DependencyStatus>,
+    /// All animations/motions discovered in source and which one was imported.
+    pub animations: Vec<AnimationInfo>,
+    /// Number of Open2D layers created on the root component.
+    pub layers_created: usize,
+    /// Number of parametric parameters created on the root component.
+    pub parameters_created: usize,
+    /// Number of bitmap assets embedded in the project.
+    pub assets_created: usize,
+    /// True when `Project.save` -> `Project.open` -> `evaluate` round-trip succeeded inside the importer.
+    pub verified_roundtrip: bool,
+    /// Additional coordinate mapping, origin placement and interpretation notes (including level scope caveats).
+    pub notes: Vec<String>,
+}
+
+/// Result of importing one asset: a fresh editable project and its structured report.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportAssetResult {
+    /// Imported project (`open-2d.contract/v0`).
+    pub project: Project,
+    /// Honest level, loss, mapping and dependency report.
+    pub report: ImportReport,
+}
+
+// ---------------------------------------------------------------------------
+// Base64 (self-contained, no extra dependency)
+// ---------------------------------------------------------------------------
+
+fn base64_value(byte: u8) -> Option<u8> {
+    match byte {
+        b'A'..=b'Z' => Some(byte - b'A'),
+        b'a'..=b'z' => Some(byte - b'a' + 26),
+        b'0'..=b'9' => Some(byte - b'0' + 52),
+        b'+' | b'-' => Some(62),
+        b'/' | b'_' => Some(63),
+        _ => None,
+    }
+}
+
+fn decode_base64(text: &str) -> Result<Vec<u8>, Open2dError> {
+    let mut acc = 0u32;
+    let mut bits = 0u32;
+    let mut out = Vec::with_capacity(text.len() * 3 / 4);
+    for byte in text.bytes() {
+        if byte.is_ascii_whitespace() {
+            continue;
+        }
+        if byte == b'=' {
+            break;
+        }
+        let value = base64_value(byte)
+            .ok_or_else(|| Open2dError::invalid_input(format!("invalid base64 byte 0x{byte:02x}")))?;
+        acc = (acc << 6) | u32::from(value);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((acc >> bits) & 0xff) as u8);
+        }
+    }
+    Ok(out)
+}
+
+/// Encodes bytes as standard padded base64 (useful for hosts and tests building requests).
+#[must_use]
+pub fn encode_base64(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = u32::from(chunk[0]);
+        let b1 = u32::from(*chunk.get(1).unwrap_or(&0));
+        let b2 = u32::from(*chunk.get(2).unwrap_or(&0));
+        let v = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((v >> 18) & 63) as usize] as char);
+        out.push(TABLE[((v >> 12) & 63) as usize] as char);
+        out.push(if chunk.len() > 1 { TABLE[((v >> 6) & 63) as usize] as char } else { '=' });
+        out.push(if chunk.len() > 2 { TABLE[(v & 63) as usize] as char } else { '=' });
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Resource resolution (in-memory map first, then confined filesystem root)
+// ---------------------------------------------------------------------------
+
+struct ResourceLoader {
+    root: Option<PathBuf>,
+    resources: BTreeMap<String, Vec<u8>>,
+}
+
+impl ResourceLoader {
+    fn new(request: &ImportAssetRequest) -> Result<Self, Open2dError> {
+        let mut resources = BTreeMap::new();
+        for (key, encoded) in &request.resources_base64 {
+            let norm = normalize_rel(key).ok_or_else(|| {
+                Open2dError::invalid_input(format!("resource key `{key}` escapes or is absolute"))
+            })?;
+            resources.insert(norm, decode_base64(encoded)?);
+        }
+        let root = match &request.path {
+            Some(path) => {
+                let canonical = std::fs::canonicalize(path).map_err(|error| {
+                    Open2dError::invalid_input(format!("cannot canonicalize import path `{path}`: {error}"))
+                })?;
+                let parent = canonical.parent().map(Path::to_path_buf).unwrap_or(canonical);
+                Some(parent)
+            }
+            None => None,
+        };
+        Ok(Self { root, resources })
+    }
+
+    fn read_main(&self, request: &ImportAssetRequest) -> Result<(String, Vec<u8>, String), Open2dError> {
+        if let Some(path) = &request.path {
+            let bytes = std::fs::read(path).map_err(|error| {
+                Open2dError::invalid_input(format!("cannot read import file `{path}`: {error}"))
+            })?;
+            let name = Path::new(path)
+                .file_name()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "asset".to_owned());
+            return Ok((name, bytes, String::new()));
+        }
+        if let Some(encoded) = &request.bytes_base64 {
+            let bytes = decode_base64(encoded)?;
+            let name = request.name.clone().unwrap_or_else(|| "asset".to_owned());
+            let dir = main_dir_rel(&name);
+            return Ok((name, bytes, dir));
+        }
+        Err(Open2dError::invalid_input("importAsset requires `path` or (`name` + `bytesBase64`)"))
+    }
+
+    /// Resolves `rel` relative to `base_rel` (a root-relative directory path), confined to root.
+    fn read_rel(&self, base_rel: &str, rel: &str) -> Option<(String, Vec<u8>)> {
+        if rel.trim().is_empty() {
+            return None;
+        }
+        let norm = resolve_under(base_rel, rel)?;
+        if let Some(bytes) = self.resources.get(&norm) {
+            return Some((norm, bytes.clone()));
+        }
+        if let Some(rel_only) = normalize_rel(rel)
+            && let Some(bytes) = self.resources.get(&rel_only)
+        {
+            return Some((rel_only, bytes.clone()));
+        }
+        if let Some(root) = &self.root {
+            let full = root.join(&norm);
+            if full.is_file()
+                && let Ok(bytes) = std::fs::read(&full)
+            {
+                return Some((norm, bytes));
+            }
+        }
+        None
+    }
+
+    fn exists_rel(&self, base_rel: &str, rel: &str) -> bool {
+        self.read_rel(base_rel, rel).is_some()
+    }
+}
+
+fn normalize_rel(path: &str) -> Option<String> {
+    resolve_under("", path)
+}
+
+fn resolve_under(base_rel: &str, rel: &str) -> Option<String> {
+    if rel.starts_with('/') || rel.starts_with('\\') {
+        return None;
+    }
+    let bytes = rel.as_bytes();
+    if bytes.len() >= 2 && bytes[1] == b':' {
+        return None;
+    }
+    let mut stack: Vec<String> = Vec::new();
+    for part in base_rel.split(['/', '\\']).filter(|p| !p.is_empty() && *p != ".") {
+        if part == ".." {
+            stack.pop()?;
+        } else {
+            stack.push(part.to_owned());
+        }
+    }
+    for part in rel.split(['/', '\\']) {
+        if part.is_empty() || part == "." {
+            continue;
+        }
+        if part == ".." {
+            stack.pop()?;
+        } else {
+            stack.push(part.to_owned());
+        }
+    }
+    Some(stack.join("/"))
+}
+
+fn main_dir_rel(name: &str) -> String {
+    normalize_rel(name)
+        .map(|n| n.rsplit_once('/').map(|(dir, _)| dir.to_owned()).unwrap_or_default())
+        .unwrap_or_default()
+}
+
+fn replace_extension(name: &str, new_ext: &str) -> String {
+    let dir = name.rsplit_once('/').map(|(d, _)| format!("{d}/")).unwrap_or_default();
+    let base = name.rsplit_once('/').map(|(_, b)| b).unwrap_or(name);
+    let stem = base.strip_suffix(".bytes").unwrap_or(base);
+    let stem = stem.strip_suffix(".txt").unwrap_or(stem);
+    let stem = stem.strip_suffix(".json").unwrap_or(stem);
+    let stem = stem.strip_suffix(".skel").unwrap_or(stem);
+    format!("{dir}{stem}.{new_ext}")
+}
+
+// ---------------------------------------------------------------------------
+// Content probing
+// ---------------------------------------------------------------------------
+
+fn spine_group(version: &str) -> &'static str {
+    for group in ["3.6", "3.7", "3.8", "4.0", "4.1", "4.2"] {
+        if version.starts_with(group) {
+            return match group {
+                "3.6" => "3.6",
+                "3.7" => "3.7",
+                "3.8" => "3.8",
+                "4.0" => "4.0",
+                "4.1" => "4.1",
+                _ => "4.2",
+            };
+        }
+    }
+    "unknown"
+}
+
+fn probe_bytes(bytes: &[u8], name: &str) -> ProbeReport {
+    if bytes.len() >= 26 && bytes.starts_with(b"8BPS") {
+        let version = u16::from_be_bytes([bytes[4], bytes[5]]);
+        if version == 1 || version == 2 {
+            let format = if version == 2 { "psb" } else { "psd" };
+            return ProbeReport {
+                format: format.to_owned(),
+                format_version: version.to_string(),
+                family: "psd".to_owned(),
+                confident: true,
+                detail: format!("8BPS signature, version {version} ({format} layered document)"),
+            };
+        }
+    }
+    if bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]) {
+        return ProbeReport {
+            format: "png".to_owned(),
+            format_version: "1".to_owned(),
+            family: "image".to_owned(),
+            confident: true,
+            detail: "PNG signature".to_owned(),
+        };
+    }
+    if bytes.starts_with(&[0xff, 0xd8, 0xff]) {
+        return ProbeReport {
+            format: "jpeg".to_owned(),
+            format_version: "1".to_owned(),
+            family: "image".to_owned(),
+            confident: true,
+            detail: "JPEG SOI/APP marker".to_owned(),
+        };
+    }
+    if bytes.starts_with(b"MOC3") {
+        let version_byte = bytes.get(4).copied();
+        return ProbeReport {
+            format: "live2d-moc3".to_owned(),
+            format_version: version_byte.map(|b| format!("moc3-byte-{b}")).unwrap_or_else(|| "moc3".to_owned()),
+            family: "live2d".to_owned(),
+            confident: true,
+            detail: "MOC3 binary signature (compiled runtime model; F0 recognition in batch 1)".to_owned(),
+        };
+    }
+
+    if let Ok(text) = std::str::from_utf8(bytes) {
+        let trimmed = text.trim_start_matches('\u{feff}').trim();
+        if trimmed.starts_with('{')
+            && let Ok(value) = serde_json::from_str::<Value>(trimmed)
+        {
+            let schema = value.get("schema").and_then(Value::as_str).unwrap_or("");
+            if schema.starts_with("open-2d") {
+                return ProbeReport {
+                    format: "open2d-project".to_owned(),
+                    format_version: schema.to_owned(),
+                    family: "open2d".to_owned(),
+                    confident: true,
+                    detail: "Already a native Open2D project JSON; open it with Project.open".to_owned(),
+                };
+            }
+            if let Some(kind) = classify_live2d_json(&value) {
+                return ProbeReport {
+                    format: format!("live2d-{kind}"),
+                    format_version: value.get("Version").and_then(Value::as_f64).map(|v| v.to_string()).unwrap_or_else(|| "3".to_owned()),
+                    family: "live2d".to_owned(),
+                    confident: true,
+                    detail: format!("Live2D Cubism public JSON family: {kind}"),
+                };
+            }
+            let is_spine = value.get("skeleton").and_then(Value::as_object).is_some()
+                && (value.get("bones").is_some() || value.get("slots").is_some());
+            if is_spine {
+                let version = value
+                    .get("skeleton")
+                    .and_then(|s| s.get("spine"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown")
+                    .to_owned();
+                let group = spine_group(&version);
+                return ProbeReport {
+                    format: "spine-json".to_owned(),
+                    format_version: version,
+                    family: "spine".to_owned(),
+                    confident: true,
+                    detail: format!("Spine JSON skeleton (`skeleton` + bones/slots), version group {group}"),
+                };
+            }
+            if value.get("armature").is_some() && value.get("frameRate").is_some() {
+                return ProbeReport {
+                    format: "dragonbones-json".to_owned(),
+                    format_version: value.get("version").and_then(Value::as_str).unwrap_or("5.x").to_owned(),
+                    family: "dragonbones".to_owned(),
+                    confident: true,
+                    detail: "DragonBones JSON armature detected (F0 recognition only in batch 1)".to_owned(),
+                };
+            }
+        }
+        if looks_like_spine_atlas(trimmed) {
+            return ProbeReport {
+                format: "spine-atlas".to_owned(),
+                format_version: "atlas1".to_owned(),
+                family: "spine".to_owned(),
+                confident: true,
+                detail: "Spine `.atlas` page/region text layout detected".to_owned(),
+            };
+        }
+    }
+
+    if let Some(version) = probe_skel_version(bytes) {
+        let group = spine_group(&version);
+        let supported = matches!(group, "4.0" | "4.1" | "4.2");
+        return ProbeReport {
+            format: "spine-skel".to_owned(),
+            format_version: version.clone(),
+            family: "spine".to_owned(),
+            confident: true,
+            detail: if supported {
+                format!("Spine binary header version {version} (supported group {group}; recognized by header, ignoring extension `{name}`)")
+            } else {
+                format!("Spine binary header version {version} (group {group}; `.skel` binary parser supports 4.0/4.1/4.2, F0 only for {group})")
+            },
+        };
+    }
+
+    ProbeReport {
+        format: "unknown".to_owned(),
+        format_version: "unknown".to_owned(),
+        family: "unknown".to_owned(),
+        confident: false,
+        detail: format!("Content of `{name}` matched none of PSD/PSB, PNG/JPEG, Spine JSON/`.skel`/`.atlas`, Live2D JSON/`.moc3` or DragonBones JSON"),
+    }
+}
+
+fn looks_like_spine_atlas(text: &str) -> bool {
+    let trimmed = text.trim_start_matches('\u{feff}').trim();
+    if trimmed.is_empty() || trimmed.starts_with('{') || trimmed.starts_with('[') {
+        return false;
+    }
+    let mut lines = trimmed.lines().map(str::trim).filter(|l| !l.is_empty());
+    let Some(first) = lines.next() else { return false };
+    if first.contains(':') {
+        return false;
+    }
+    let rest: Vec<&str> = lines.take(8).collect();
+    rest.iter().any(|l| l.starts_with("size:"))
+        || rest.iter().any(|l| l.starts_with("format:") || l.starts_with("filter:"))
+}
+
+/// Probes an asset from disk or in-memory bytes purely by content.
+pub fn probe_asset(request: &ImportAssetRequest) -> Result<ProbeReport, Open2dError> {
+    let loader = ResourceLoader::new(request)?;
+    let (name, bytes, _) = loader.read_main(request)?;
+    Ok(probe_bytes(&bytes, &name))
+}
+
+// ---------------------------------------------------------------------------
+// Level helpers & round-trip verification
+// ---------------------------------------------------------------------------
+
+fn levels_for(achieved: &[&str]) -> Vec<LevelReport> {
+    let all = [
+        ("F0", "格式识别、版本分组与依赖/动画清单"),
+        ("F1", "静态图层、像素、网格几何与贴图还原"),
+        ("F2", "原生骨骼或参数轨道表演（作用域见 notes/losses，不含外部专有运行时几何）"),
+        ("F3", "可编辑 Open2D 图层、部件、骨骼网格与参数轨道"),
+        ("F4", "Open2D 工程保存重开并逐帧求值闭环（本进程自验）"),
+        ("F5", "交换交付回原播放器/引擎复验（本批不做，绝不声明）"),
+    ];
+    all.into_iter()
+        .map(|(level, note)| LevelReport {
+            level: level.to_owned(),
+            status: if achieved.contains(&level) { "achieved" } else { "not-achieved" }.to_owned(),
+            note: note.to_owned(),
+        })
+        .collect()
+}
+
+fn highest_level(achieved: &[&str]) -> String {
+    ["F4", "F3", "F2", "F1", "F0"]
+        .into_iter()
+        .find(|l| achieved.contains(l))
+        .unwrap_or("F0")
+        .to_owned()
+}
+
+fn verify_roundtrip(project: &Project) -> Result<(), Open2dError> {
+    let json = project.save()?;
+    let reopened = Project::open(&json)?;
+    evaluate(&reopened, 0)?;
+    if reopened.duration_frames > 1 {
+        evaluate(&reopened, reopened.duration_frames / 2)?;
+        evaluate(&reopened, reopened.duration_frames - 1)?;
+    }
+    Ok(())
+}
+
+fn new_project(name: &str, width: u32, height: u32, fps: u32, duration_frames: u32, loops: bool) -> Result<Project, Open2dError> {
+    Project::create(ProjectCreateOptions {
+        name: name.to_owned(),
+        width: width.max(1),
+        height: height.max(1),
+        fps: fps.clamp(1, 120),
+        duration_frames: duration_frames.max(1),
+        loops,
+    })
+}
+
+fn add_loss(losses: &mut Vec<ImportLoss>, code: &str, feature: &str, source: &str, detail: impl Into<String>) {
+    losses.push(ImportLoss {
+        code: code.to_owned(),
+        feature: feature.to_owned(),
+        source: source.to_owned(),
+        detail: detail.into(),
+    });
+}
+
+fn decode_png_rgba(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), Open2dError> {
+    let decoded = media_image::decode_png(bytes, media_image::DecodeLimits::pixel_budget(64 * 1024 * 1024))
+        .map_err(|error| Open2dError::invalid_input(format!("PNG texture decode failed: {error}")))?;
+    Ok((decoded.bitmap.width, decoded.bitmap.height, decoded.bitmap.rgba))
+}
+
+fn unpremultiply_rgba(rgba: &mut [u8]) {
+    for pixel in rgba.chunks_exact_mut(4) {
+        let a = u32::from(pixel[3]);
+        if a > 0 && a < 255 {
+            for c in &mut pixel[0..3] {
+                *c = ((u32::from(*c) * 255).div_ceil(a)).min(255) as u8;
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Entry point
+// ---------------------------------------------------------------------------
+
+/// Imports a third-party 2D asset by content into a fresh editable Open2D [`Project`].
+///
+/// Never mutates an existing project: failures return `Err` before any result is produced,
+/// so strict mode is inherently atomic.
+pub fn import_asset(request: &ImportAssetRequest) -> Result<ImportAssetResult, Open2dError> {
+    let loader = ResourceLoader::new(request)?;
+    let (name, bytes, main_dir) = loader.read_main(request)?;
+    let probe = probe_bytes(&bytes, &name);
+    match probe.format.as_str() {
+        "psd" | "psb" => import_psd(&bytes, &name, &probe, request),
+        "png" => import_still_image(&bytes, &name, &probe, request),
+        "jpeg" => Err(Open2dError::invalid_input("JPEG still import is not enabled in this batch; export PNG or PSD")),
+        "spine-json" => {
+            let text = std::str::from_utf8(&bytes)
+                .map_err(|error| Open2dError::invalid_input(format!("Spine JSON is not UTF-8: {error}")))?;
+            let skel = data_text_spine::json::parse_json(text)
+                .map_err(|error| Open2dError::invalid_input(format!("Spine JSON parse failed: {error}")))?;
+            import_spine(skel, &name, &main_dir, "spine-json", &loader, request)
+        }
+        "spine-skel" => {
+            let group = spine_group(&probe.format_version);
+            if !matches!(group, "4.0" | "4.1" | "4.2") {
+                if request.strict {
+                    return Err(Open2dError::invalid_input(format!(
+                        "Spine `.skel` version {} (group {group}) is not supported by the 4.0/4.1/4.2 binary parser",
+                        probe.format_version
+                    )));
+                }
+                let mut project = new_project(&name, request.width.unwrap_or(1024), request.height.unwrap_or(1024), request.fps.unwrap_or(30), 1, false)?;
+                project.name = name.clone();
+                let mut losses = Vec::new();
+                add_loss(
+                    &mut losses,
+                    "spine-binary-version-unsupported",
+                    "Spine binary 3.x",
+                    &probe.format_version,
+                    format!("Version group {group} identified by content; batch 1 native `.skel` parser supports 4.0/4.1/4.2. Use Spine JSON export or upgrade."),
+                );
+                let achieved = ["F0"];
+                return Ok(ImportAssetResult {
+                    project,
+                    report: ImportReport {
+                        format: "spine-skel".to_owned(),
+                        format_version: probe.format_version,
+                        achieved_level: "F0".to_owned(),
+                        levels: levels_for(&achieved),
+                        losses,
+                        source_map: BTreeMap::new(),
+                        dependencies: Vec::new(),
+                        animations: Vec::new(),
+                        layers_created: 0,
+                        parameters_created: 0,
+                        assets_created: 0,
+                        verified_roundtrip: false,
+                        notes: vec![format!("Spine binary version group {group}; F0 recognition only")],
+                    },
+                });
+            }
+            let skel = parse_skel(&bytes)
+                .map_err(|error| Open2dError::invalid_input(format!("Spine `.skel` parse failed (group {group}): {error}")))?;
+            import_spine(skel, &name, &main_dir, "spine-skel", &loader, request)
+        }
+        "spine-atlas" => {
+            let text = std::str::from_utf8(&bytes)
+                .map_err(|error| Open2dError::invalid_input(format!("Spine atlas is not UTF-8: {error}")))?;
+            import_standalone_atlas(text, &name, &main_dir, &loader, request)
+        }
+        "live2d-model3" => {
+            let text = std::str::from_utf8(&bytes)
+                .map_err(|error| Open2dError::invalid_input(format!("model3.json is not UTF-8: {error}")))?;
+            import_live2d_model3(text, &name, &main_dir, &loader, request)
+        }
+        "live2d-moc3" => import_live2d_moc3(&bytes, &name, request),
+        format if format.starts_with("live2d-") => {
+            let text = std::str::from_utf8(&bytes)
+                .map_err(|error| Open2dError::invalid_input(format!("Live2D JSON is not UTF-8: {error}")))?;
+            let kind = format.strip_prefix("live2d-").unwrap_or("unknown");
+            import_live2d_sidecar(kind, text, &name, request)
+        }
+        "dragonbones-json" => {
+            if request.strict {
+                return Err(Open2dError::invalid_input("DragonBones JSON is F0-recognized only in batch 1; strict mode requires a supported importer"));
+            }
+            let mut project = new_project(&name, request.width.unwrap_or(1024), request.height.unwrap_or(1024), request.fps.unwrap_or(24), 1, false)?;
+            project.name = name.clone();
+            let mut losses = Vec::new();
+            add_loss(&mut losses, "dragonbones-not-imported", "DragonBones animation", "dragonbones-json", "F0 content recognition only in batch 1; armature/timeline conversion scheduled for batch 3");
+            let achieved = ["F0"];
+            Ok(ImportAssetResult {
+                project,
+                report: ImportReport {
+                    format: "dragonbones-json".to_owned(),
+                    format_version: probe.format_version,
+                    achieved_level: "F0".to_owned(),
+                    levels: levels_for(&achieved),
+                    losses,
+                    source_map: BTreeMap::new(),
+                    dependencies: Vec::new(),
+                    animations: Vec::new(),
+                    layers_created: 0,
+                    parameters_created: 0,
+                    assets_created: 0,
+                    verified_roundtrip: false,
+                    notes: vec!["DragonBones JSON recognized by content (`armature` + `frameRate`)".to_owned()],
+                },
+            })
+        }
+        "open2d-project" => Err(Open2dError::invalid_input(
+            "Input is already a native Open2D project JSON; use Project.open() instead of importAsset()",
+        )),
+        other => Err(Open2dError::invalid_input(format!(
+            "Unsupported or unrecognized content for `{name}` (detected `{other}`). Supported: PSD/PSB, Spine JSON/`.skel` (4.0–4.2, `.atlas`), Live2D `.model3.json`/`.motion3.json`/`.exp3.json` family and `.moc3` (F0). Extension is ignored."
+        ))),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// PSD / PSB import
+// ---------------------------------------------------------------------------
+
+fn ancestor_opacity(layers: &[data_binary_psd::PsdLayer], mut parent: Option<usize>) -> f32 {
+    let mut factor = 1.0_f32;
+    while let Some(index) = parent {
+        if let Some(group) = layers.get(index) {
+            factor *= f32::from(group.opacity) / 255.0;
+            parent = group.parent;
+        } else {
+            break;
+        }
+    }
+    factor
+}
+
+fn import_psd(bytes: &[u8], name: &str, probe: &ProbeReport, request: &ImportAssetRequest) -> Result<ImportAssetResult, Open2dError> {
+    let doc = data_binary_psd::parse(
+        bytes,
+        &PsdDecodeOptions { decode_composite: false, ..PsdDecodeOptions::default() },
+    )
+    .map_err(|error| Open2dError::invalid_input(format!("PSD/PSB parse failed: {error}")))?;
+    let width = request.width.unwrap_or(doc.width).max(1);
+    let height = request.height.unwrap_or(doc.height).max(1);
+    let fps = request.fps.unwrap_or(24).clamp(1, 120);
+    let duration_frames = request.duration_frames.unwrap_or(1).max(1);
+    let mut project = new_project(name, width, height, fps, duration_frames, false)?;
+    project.name = name.to_owned();
+
+    let mut report = ImportReport {
+        format: probe.format.clone(),
+        format_version: probe.format_version.clone(),
+        achieved_level: "F4".to_owned(),
+        levels: levels_for(&["F0", "F1", "F3", "F4"]),
+        losses: Vec::new(),
+        source_map: BTreeMap::new(),
+        dependencies: vec![DependencyStatus {
+            kind: "source-document".to_owned(),
+            path: name.to_owned(),
+            status: "embedded".to_owned(),
+            detail: "Layer pixels and masks decoded natively and embedded as RGBA bitmap assets".to_owned(),
+        }],
+        animations: Vec::new(),
+        layers_created: 0,
+        parameters_created: 0,
+        assets_created: 0,
+        verified_roundtrip: false,
+        notes: vec![format!("PSD/PSB layer order is bottom-to-top (Open2D `order` ascending), canvas {}x{}, depth {} bit, colorMode {}", doc.width, doc.height, doc.depth, doc.color_mode)],
+    };
+
+    let mut order_counter = 0i32;
+    let mut group_count = 0usize;
+    let mut mask_baked_count = 0usize;
+    let root_index = project.components.iter().position(|c| c.id == project.root).unwrap_or(0);
+
+    for (i, layer) in doc.layers.iter().enumerate() {
+        if layer.is_group {
+            group_count += 1;
+            continue;
+        }
+        let Some(pixels) = &layer.pixels else { continue };
+        if layer.width == 0 || layer.height == 0 {
+            continue;
+        }
+        let mask_active = layer.mask.is_some() && !layer.mask_disabled;
+        let rgba = if mask_active {
+            mask_baked_count += 1;
+            layer.masked_rgba().unwrap_or_else(|| pixels.rgba.clone())
+        } else {
+            pixels.rgba.clone()
+        };
+        if rgba.len() != (layer.width as usize) * (layer.height as usize) * 4 {
+            return Err(Open2dError::internal(format!("PSD layer {} decoded RGBA length mismatch", layer.index)));
+        }
+        let group_opacity = ancestor_opacity(&doc.layers, layer.parent);
+        let opacity = (f32::from(layer.opacity) / 255.0 * group_opacity).clamp(0.0, 1.0);
+        let visible = doc.effective_visible(i);
+
+        let layer_id = format!("psd-layer-{}", order_counter);
+        let elem_id = format!("psd-elem-{}", order_counter);
+        let asset_id = format!("psd-asset-{}", order_counter);
+        let blend = layer.blend_mode.trim();
+
+        if !blend.is_empty() && blend != "norm" {
+            add_loss(
+                &mut report.losses,
+                "blend-mode-normalized",
+                "PSD blend mode",
+                &layer.name,
+                format!("Source blend key `{}` approximated by Open2D normal alpha compositing", layer.blend_mode),
+            );
+        }
+        if layer.clipping {
+            add_loss(
+                &mut report.losses,
+                "clipping-mask-flattened",
+                "PSD clipping mask",
+                &layer.name,
+                "Clipping mask relationship is not mapped to Open2D Mask; layer alpha preserved",
+            );
+        }
+        if mask_active {
+            add_loss(
+                &mut report.losses,
+                "layer-mask-baked",
+                "PSD user layer mask",
+                &layer.name,
+                "User mask multiplied into layer alpha (baked to RGBA), mask no longer separately editable",
+            );
+        }
+
+        let frames = vec![Some(elem_id.clone()); duration_frames as usize];
+        report.source_map.insert(format!("psd:layer:{}", layer.index), layer_id.clone());
+        report.source_map.insert(format!("psd:layer-name:{}", layer.name), layer_id.clone());
+
+        project.assets.push(BitmapAsset {
+            id: asset_id.clone(),
+            width: layer.width,
+            height: layer.height,
+            rgba,
+        });
+        project.components[root_index].elements.push(Element::Bitmap {
+            id: elem_id.clone(),
+            asset: asset_id,
+            x: layer.left as f32,
+            y: layer.top as f32,
+            width: layer.width as f32,
+            height: layer.height as f32,
+        });
+        project.components[root_index].layers.push(Layer {
+            id: layer_id,
+            name: layer.name.clone(),
+            order: order_counter,
+            frames,
+            transform: Transform::default(),
+            opacity,
+            tween: None,
+            mask: None,
+            binding: None,
+            visible,
+            deformers: Vec::new(),
+            secondary: false,
+        });
+        order_counter += 1;
+    }
+
+    if group_count > 0 {
+        add_loss(
+            &mut report.losses,
+            "psd-groups-flattened",
+            "PSD group hierarchy",
+            "groups",
+            format!("{group_count} group folders flattened to flat layers; group visibility and opacity folded into children"),
+        );
+    }
+    if mask_baked_count > 0 {
+        report.notes.push(format!("{mask_baked_count} user layer mask(s) baked to alpha at import time"));
+    }
+    let root_layers = project.components[root_index].layers.len();
+    if root_layers == 0 {
+        if request.strict {
+            return Err(Open2dError::invalid_input("PSD contains no renderable pixel layers"));
+        }
+        add_loss(&mut report.losses, "psd-no-visible-pixels", "PSD pixels", name, "No non-group pixel layer had non-empty pixels");
+    }
+
+    report.layers_created = root_layers;
+    report.assets_created = project.assets.len();
+    verify_roundtrip(&project)?;
+    report.verified_roundtrip = true;
+    Ok(ImportAssetResult { project, report })
+}
+
+// ---------------------------------------------------------------------------
+// Single still image import
+// ---------------------------------------------------------------------------
+
+fn import_still_image(bytes: &[u8], name: &str, probe: &ProbeReport, request: &ImportAssetRequest) -> Result<ImportAssetResult, Open2dError> {
+    let (w, h, rgba) = decode_png_rgba(bytes)?;
+    let width = request.width.unwrap_or(w).max(1);
+    let height = request.height.unwrap_or(h).max(1);
+    let fps = request.fps.unwrap_or(24).clamp(1, 120);
+    let duration_frames = request.duration_frames.unwrap_or(1).max(1);
+    let mut project = new_project(name, width, height, fps, duration_frames, false)?;
+    project.name = name.to_owned();
+    let root_index = project.components.iter().position(|c| c.id == project.root).unwrap_or(0);
+    project.assets.push(BitmapAsset { id: "img-asset-0".to_owned(), width: w, height: h, rgba });
+    project.components[root_index].elements.push(Element::Bitmap {
+        id: "img-elem-0".to_owned(),
+        asset: "img-asset-0".to_owned(),
+        x: 0.0,
+        y: 0.0,
+        width: w as f32,
+        height: h as f32,
+    });
+    project.components[root_index].layers.push(Layer {
+        id: "img-layer-0".to_owned(),
+        name: name.to_owned(),
+        order: 0,
+        frames: vec![Some("img-elem-0".to_owned()); duration_frames as usize],
+        transform: Transform::default(),
+        opacity: 1.0,
+        tween: None,
+        mask: None,
+        binding: None,
+        visible: true,
+        deformers: Vec::new(),
+        secondary: false,
+    });
+    verify_roundtrip(&project)?;
+    let mut source_map = BTreeMap::new();
+    source_map.insert(format!("image:{name}"), "img-layer-0".to_owned());
+    Ok(ImportAssetResult {
+        project,
+        report: ImportReport {
+            format: probe.format.clone(),
+            format_version: probe.format_version.clone(),
+            achieved_level: "F4".to_owned(),
+            levels: levels_for(&["F0", "F1", "F3", "F4"]),
+            losses: Vec::new(),
+            source_map,
+            dependencies: Vec::new(),
+            animations: Vec::new(),
+            layers_created: 1,
+            parameters_created: 0,
+            assets_created: 1,
+            verified_roundtrip: true,
+            notes: vec![format!("Decoded still image {}x{} placed at canvas origin (0,0)", w, h)],
+        },
+    })
+}
+
+fn import_standalone_atlas(
+    text: &str,
+    name: &str,
+    main_dir: &str,
+    loader: &ResourceLoader,
+    request: &ImportAssetRequest,
+) -> Result<ImportAssetResult, Open2dError> {
+    let atlas = parse_atlas(text).map_err(|error| Open2dError::invalid_input(format!("Spine `.atlas` parse failed: {error}")))?;
+    let mut pages_rgba: Vec<(u32, u32, Vec<u8>)> = Vec::new();
+    let mut dependencies = Vec::new();
+    let mut losses = Vec::new();
+    for page in &atlas.pages {
+        let loaded = load_atlas_page_bytes(loader, main_dir, &page.name, main_dir);
+        match loaded {
+            Some((_, bytes)) => {
+                let (w, h, mut rgba) = decode_png_rgba(&bytes)?;
+                if page.pma {
+                    unpremultiply_rgba(&mut rgba);
+                }
+                dependencies.push(DependencyStatus {
+                    kind: "texture-page".to_owned(),
+                    path: page.name.clone(),
+                    status: "present".to_owned(),
+                    detail: format!("Decoded PNG page {w}x{h}"),
+                });
+                pages_rgba.push((w, h, rgba));
+            }
+            None => {
+                if request.strict {
+                    return Err(Open2dError::invalid_input(format!("Missing atlas page PNG `{}`", page.name)));
+                }
+                dependencies.push(DependencyStatus {
+                    kind: "texture-page".to_owned(),
+                    path: page.name.clone(),
+                    status: "missing".to_owned(),
+                    detail: "Page texture missing; regions skipped".to_owned(),
+                });
+                add_loss(&mut losses, "atlas-page-missing", "Spine atlas page", &page.name, "Missing page PNG");
+                pages_rgba.push((0, 0, Vec::new()));
+            }
+        }
+    }
+
+    let total_regions: usize = atlas.pages.iter().map(|p| p.regions.len()).sum();
+    let cols = ((total_regions.max(1) as f32).sqrt().ceil() as u32).max(1);
+    let cell_w = atlas.pages.iter().flat_map(|p| p.regions.iter().map(|r| r.width)).max().unwrap_or(64).max(64) + 16;
+    let cell_h = atlas.pages.iter().flat_map(|p| p.regions.iter().map(|r| r.height)).max().unwrap_or(64).max(64) + 16;
+    let rows = (total_regions.max(1) as u32).div_ceil(cols);
+    let width = request.width.unwrap_or(cols * cell_w).max(64);
+    let height = request.height.unwrap_or(rows * cell_h).max(64);
+    let fps = request.fps.unwrap_or(24).clamp(1, 120);
+    let mut project = new_project(name, width, height, fps, 1, false)?;
+    project.name = name.to_owned();
+    let root_index = project.components.iter().position(|c| c.id == project.root).unwrap_or(0);
+    let mut source_map = BTreeMap::new();
+    let mut idx = 0usize;
+    for (p_idx, page) in atlas.pages.iter().enumerate() {
+        let (pw, ph, rgba) = &pages_rgba[p_idx];
+        for region in &page.regions {
+            let mut rgba_asset = region.extract_upright(rgba, *pw, *ph).unwrap_or_default();
+            if rgba_asset.len() != (region.width as usize) * (region.height as usize) * 4 {
+                rgba_asset = vec![255, 0, 255, 255];
+            }
+            let asset_id = format!("atlas-asset-{idx}");
+            let elem_id = format!("atlas-elem-{idx}");
+            let layer_id = format!("atlas-layer-{idx}");
+            project.assets.push(BitmapAsset { id: asset_id.clone(), width: region.width, height: region.height, rgba: rgba_asset });
+            let col = (idx as u32) % cols;
+            let row = (idx as u32) / cols;
+            project.components[root_index].elements.push(Element::Bitmap {
+                id: elem_id.clone(),
+                asset: asset_id,
+                x: (col * cell_w + 8) as f32,
+                y: (row * cell_h + 8) as f32,
+                width: region.width as f32,
+                height: region.height as f32,
+            });
+            project.components[root_index].layers.push(Layer {
+                id: layer_id.clone(),
+                name: region.name.clone(),
+                order: idx as i32,
+                frames: vec![Some(elem_id.clone())],
+                transform: Transform::default(),
+                opacity: 1.0,
+                tween: None,
+                mask: None,
+                binding: None,
+                visible: true,
+                deformers: Vec::new(),
+                secondary: false,
+            });
+            source_map.insert(format!("spine-atlas:region:{}", region.name), layer_id);
+            idx += 1;
+        }
+    }
+    verify_roundtrip(&project)?;
+    Ok(ImportAssetResult {
+        project,
+        report: ImportReport {
+            format: "spine-atlas".to_owned(),
+            format_version: "atlas1".to_owned(),
+            achieved_level: "F4".to_owned(),
+            levels: levels_for(&["F0", "F1", "F3", "F4"]),
+            losses,
+            source_map,
+            dependencies,
+            animations: Vec::new(),
+            layers_created: idx,
+            parameters_created: 0,
+            assets_created: idx,
+            verified_roundtrip: true,
+            notes: vec!["Standalone `.atlas` imported as upright region sprite sheets arranged in a grid".to_owned()],
+        },
+    })
+}
+
+fn load_atlas_page_bytes(loader: &ResourceLoader, atlas_dir: &str, page_name: &str, main_dir: &str) -> Option<(String, Vec<u8>)> {
+    loader
+        .read_rel(atlas_dir, page_name)
+        .or_else(|| loader.read_rel(main_dir, page_name))
+        .or_else(|| loader.read_rel("", page_name))
+        .or_else(|| {
+            let tail = page_name.rsplit('/').next().unwrap_or(page_name);
+            loader.read_rel(atlas_dir, tail).or_else(|| loader.read_rel(main_dir, tail)).or_else(|| loader.read_rel("", tail))
+        })
+}
+
+// ---------------------------------------------------------------------------
+// Spine skeleton import (JSON + .skel + .atlas)
+// ---------------------------------------------------------------------------
+
+struct LoadedAtlas {
+    atlas: SpineAtlas,
+    page_textures: BTreeMap<String, (u32, u32, Vec<u8>)>,
+}
+
+fn load_spine_atlas(
+    main_name: &str,
+    main_dir: &str,
+    loader: &ResourceLoader,
+    request: &ImportAssetRequest,
+    report_losses: &mut Vec<ImportLoss>,
+    dependencies: &mut Vec<DependencyStatus>,
+    notes: &mut Vec<String>,
+) -> Result<Option<LoadedAtlas>, Open2dError> {
+    let mut candidates: Vec<String> = Vec::new();
+    if let Some(explicit) = &request.atlas_path {
+        candidates.push(explicit.clone());
+    }
+    candidates.push(replace_extension(main_name, "atlas"));
+    if let Some((dir, bare)) = main_name.rsplit_once('/') {
+        candidates.push(replace_extension(&format!("{dir}/{bare}"), "atlas"));
+    }
+    candidates.push("skeleton.atlas".to_owned());
+
+    let mut found: Option<(String, String, Vec<u8>)> = None;
+    for candidate in &candidates {
+        if let Some((key, bytes)) = loader.read_rel(main_dir, candidate) {
+            found = Some((candidate.clone(), key, bytes));
+            break;
+        }
+    }
+    let Some((used_rel, used_key, atlas_bytes)) = found else {
+        dependencies.push(DependencyStatus {
+            kind: "spine-atlas".to_owned(),
+            path: candidates.first().cloned().unwrap_or_else(|| "skeleton.atlas".to_owned()),
+            status: "missing".to_owned(),
+            detail: "No `.atlas` file found in resource set".to_owned(),
+        });
+        if request.strict {
+            return Err(Open2dError::invalid_input("Spine import requires `.atlas` (not found); pass `atlasPath` or provide it in `resourcesBase64`"));
+        }
+        add_loss(report_losses, "spine-atlas-missing", "Spine atlas", main_name, "No `.atlas` texture atlas found; slots requiring textures use placeholder magenta and are reported");
+        return Ok(None);
+    };
+    let text = std::str::from_utf8(&atlas_bytes)
+        .map_err(|error| Open2dError::invalid_input(format!("Atlas `{used_rel}` is not UTF-8: {error}")))?;
+    let atlas = parse_atlas(text).map_err(|error| Open2dError::invalid_input(format!("Spine `.atlas` parse failed for `{used_rel}`: {error}")))?;
+    let atlas_dir = main_dir_rel(&used_key);
+    dependencies.push(DependencyStatus {
+        kind: "spine-atlas".to_owned(),
+        path: used_rel.clone(),
+        status: "present".to_owned(),
+        detail: format!("Parsed {} page(s)", atlas.pages.len()),
+    });
+
+    let mut page_textures: BTreeMap<String, (u32, u32, Vec<u8>)> = BTreeMap::new();
+    for page in &atlas.pages {
+        let loaded = load_atlas_page_bytes(loader, &atlas_dir, &page.name, main_dir);
+        match loaded {
+            Some((page_key, bytes)) => {
+                let (w, h, mut rgba) = decode_png_rgba(&bytes)?;
+                if page.pma {
+                    unpremultiply_rgba(&mut rgba);
+                    notes.push(format!("Atlas page `{}` declared pma=true; pixels unpremultiplied to straight RGBA for Open2D", page.name));
+                }
+                if w == 0 || h == 0 {
+                    return Err(Open2dError::invalid_input(format!("Atlas page `{page_key}` has zero dimensions")));
+                }
+                dependencies.push(DependencyStatus {
+                    kind: "texture-page".to_owned(),
+                    path: page_key.clone(),
+                    status: "present".to_owned(),
+                    detail: format!("Decoded {w}x{h} RGBA PNG"),
+                });
+                page_textures.insert(page.name.clone(), (w, h, rgba));
+            }
+            None => {
+                dependencies.push(DependencyStatus {
+                    kind: "texture-page".to_owned(),
+                    path: page.name.clone(),
+                    status: "missing".to_owned(),
+                    detail: "Referenced atlas page PNG not found in resources".to_owned(),
+                });
+                if request.strict {
+                    return Err(Open2dError::invalid_input(format!("Missing Spine atlas page texture `{}` in strict mode", page.name)));
+                }
+                add_loss(report_losses, "atlas-page-missing", "Spine atlas page", &page.name, "Texture page missing; slots referencing its regions use placeholder texture");
+            }
+        }
+    }
+    Ok(Some(LoadedAtlas { atlas, page_textures }))
+}
+
+fn placeholder_asset(id: &str) -> BitmapAsset {
+    BitmapAsset { id: id.to_owned(), width: 1, height: 1, rgba: vec![255, 0, 255, 255] }
+}
+
+fn unique_name(base: &str, used: &mut BTreeSet<String>) -> String {
+    let base = if base.is_empty() { "item" } else { base };
+    if used.insert(base.to_owned()) {
+        return base.to_owned();
+    }
+    let mut n = 2usize;
+    loop {
+        let candidate = format!("{base}_{n}");
+        if used.insert(candidate.clone()) {
+            return candidate;
+        }
+        n += 1;
+    }
+}
+
+fn bone_rest_world(index: usize, bones: &[data_text_spine::model::SpineBone], local_rest: &[Transform], memo: &mut [Option<Affine2>]) -> Affine2 {
+    if let Some(Some(world)) = memo.get(index) {
+        return *world;
+    }
+    let local_affine = local_rest[index].to_affine();
+    let world = match bones.get(index).and_then(|b| b.parent) {
+        Some(parent) if parent < bones.len() => bone_rest_world(parent, bones, local_rest, memo).then(&local_affine),
+        _ => local_affine,
+    };
+    memo[index] = Some(world);
+    world
+}
+
+fn uniform_scale(sx: f32, sy: f32) -> f32 {
+    let sx = if sx.is_finite() { sx } else { 1.0 };
+    let sy = if sy.is_finite() { sy } else { 1.0 };
+    let s = ((sx.abs() * sy.abs()).sqrt() + (sx.abs() + sy.abs()) * 0.25) * 0.5;
+    if s.is_finite() && s.abs() > 1e-4 { s } else { 1.0 }
+}
+
+fn sanitize_id(text: &str) -> String {
+    let cleaned: String = text.chars().map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect();
+    if cleaned.is_empty() { "item".to_owned() } else { cleaned }
+}
+
+fn find_attachment_in_skins<'a>(skel: &'a SpineSkeleton, slot_index: usize, key: &str) -> Option<&'a SpineAttachment> {
+    skel.find_attachment(None, slot_index, key)
+        .or_else(|| skel.skins.iter().find_map(|skin| skin.find(slot_index, key)))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_mesh_layer(
+    elements: &mut Vec<Element>,
+    layers: &mut Vec<Layer>,
+    layer_id: &str,
+    elem_id: &str,
+    asset_id: &str,
+    slot_name: &str,
+    slot_keys: &[Option<String>],
+    key: &str,
+    duration_frames: u32,
+    mesh_def: &MeshDef,
+    weights: &[Vec<BoneWeight>],
+    alpha: f32,
+    draw_rank: usize,
+    sub_index: i32,
+) {
+    let frames: Vec<Option<String>> = (0..duration_frames as usize)
+        .map(|f| {
+            if slot_keys.get(f).and_then(|k| k.as_deref()) == Some(key) {
+                Some(elem_id.to_owned())
+            } else {
+                None
+            }
+        })
+        .collect();
+    elements.push(Element::Bitmap {
+        id: elem_id.to_owned(),
+        asset: asset_id.to_owned(),
+        x: 0.0,
+        y: 0.0,
+        width: 1.0,
+        height: 1.0,
+    });
+    let mut full_weights = weights.to_vec();
+    if full_weights.len() < mesh_def.vertices.len() {
+        full_weights.resize(mesh_def.vertices.len(), Vec::new());
+    }
+    layers.push(Layer {
+        id: layer_id.to_owned(),
+        name: format!("{slot_name} ({key})"),
+        order: draw_rank as i32 * 256 + sub_index,
+        frames,
+        transform: Transform::default(),
+        opacity: alpha,
+        tween: None,
+        mask: None,
+        binding: None,
+        visible: true,
+        deformers: vec![
+            LayerDeformer::Mesh { mesh: mesh_def.clone() },
+            LayerDeformer::Skin { weights: full_weights },
+        ],
+        secondary: false,
+    });
+}
+
+fn mesh_geometry_and_weights(
+    m: &SpineMesh,
+    slot_bone: usize,
+    rest_world: &[Affine2],
+    bone_ids: &[String],
+    slot_name: &str,
+    losses: &mut Vec<ImportLoss>,
+) -> Option<(MeshDef, Vec<Vec<BoneWeight>>)> {
+    let v_count = m.vertices.vertex_count.max(m.vertex_count);
+    let triangles: Vec<[u32; 3]> = m.triangles.chunks_exact(3).map(|c| [c[0], c[1], c[2]]).collect();
+    if triangles.is_empty() {
+        add_loss(losses, "spine-mesh-empty-triangles", "Spine Mesh attachment", &format!("{slot_name}/{}", m.name), "Mesh has zero triangles; skipped");
+        return None;
+    }
+    let mut rest = Vec::with_capacity(v_count);
+    let mut weights: Vec<Vec<BoneWeight>> = Vec::with_capacity(v_count);
+    if !m.vertices.weighted {
+        let xy = m.vertices.unweighted_xy();
+        if xy.len() < v_count {
+            add_loss(losses, "spine-mesh-vertex-mismatch", "Spine Mesh vertices", &format!("{slot_name}/{}", m.name), format!("Expected {v_count} unweighted vertices but got {}", xy.len()));
+            return None;
+        }
+        for item in xy.iter().take(v_count) {
+            rest.push(rest_world[slot_bone].apply([item[0], -item[1]]));
+            weights.push(vec![BoneWeight { bone: bone_ids[slot_bone].clone(), weight: 1.0 }]);
+        }
+    } else {
+        let mut b_cursor = 0usize;
+        let mut f_cursor = 0usize;
+        for _ in 0..v_count {
+            if b_cursor >= m.vertices.bones.len() {
+                return None;
+            }
+            let bc = m.vertices.bones[b_cursor];
+            b_cursor += 1;
+            let mut acc = [0.0_f32, 0.0_f32];
+            let mut total_w = 0.0_f32;
+            let mut local_weights: Vec<BoneWeight> = Vec::new();
+            for _ in 0..bc {
+                let bi = match m.vertices.bones.get(b_cursor).copied() {
+                    Some(b) => b,
+                    None => break,
+                };
+                b_cursor += 1;
+                let px = m.vertices.vertices.get(f_cursor).copied().unwrap_or(0.0);
+                let py = m.vertices.vertices.get(f_cursor + 1).copied().unwrap_or(0.0);
+                let w = m.vertices.vertices.get(f_cursor + 2).copied().unwrap_or(0.0);
+                f_cursor += 3;
+                if bi >= rest_world.len() || !w.is_finite() || w <= 0.0 {
+                    continue;
+                }
+                let world_pt = rest_world[bi].apply([px, -py]);
+                acc[0] += world_pt[0] * w;
+                acc[1] += world_pt[1] * w;
+                total_w += w;
+                local_weights.push(BoneWeight { bone: bone_ids[bi].clone(), weight: w });
+            }
+            if total_w > 1e-8 {
+                rest.push([acc[0] / total_w, acc[1] / total_w]);
+                for bw in &mut local_weights {
+                    bw.weight /= total_w;
+                }
+                weights.push(local_weights);
+            } else {
+                rest.push(rest_world[slot_bone].apply([0.0, 0.0]));
+                weights.push(vec![BoneWeight { bone: bone_ids[slot_bone].clone(), weight: 1.0 }]);
+                add_loss(losses, "spine-zero-weight-vertex", "Spine weighted vertex", slot_name, "Vertex weights summed to zero; bound 100% to slot bone");
+            }
+        }
+    }
+    // Spine regionUVs are relative to the untrimmed original image; our BitmapAsset is
+    // `place_in_original_canvas` (originalWidth x originalHeight), so regionUVs map directly.
+    let mut vertices = Vec::with_capacity(v_count);
+    for i in 0..v_count {
+        let u = m.uvs.get(2 * i).copied().unwrap_or(0.0);
+        let v = m.uvs.get(2 * i + 1).copied().unwrap_or(0.0);
+        vertices.push(MeshVertex { rest: rest[i], uv: [u, v] });
+    }
+    Some((MeshDef { vertices, triangles }, weights))
+}
+
+fn import_spine(
+    skel: SpineSkeleton,
+    main_name: &str,
+    main_dir: &str,
+    format_id: &str,
+    loader: &ResourceLoader,
+    request: &ImportAssetRequest,
+) -> Result<ImportAssetResult, Open2dError> {
+    let version = if skel.version.is_empty() { "unknown".to_owned() } else { skel.version.clone() };
+    let group = spine_group(&version);
+    if group == "unknown" {
+        if request.strict {
+            return Err(Open2dError::invalid_input(format!("Spine version `{version}` not recognized into 3.6–3.8 or 4.0–4.2 groups")));
+        }
+    }
+
+    let width = request.width.unwrap_or_else(|| {
+        if skel.width > 0.0 && skel.width.is_finite() { (skel.width.ceil() as u32).max(64) } else { 1024 }
+    }).max(16);
+    let height = request.height.unwrap_or_else(|| {
+        if skel.height > 0.0 && skel.height.is_finite() { (skel.height.ceil() as u32).max(64) } else { 1024 }
+    }).max(16);
+    let fps = request.fps.unwrap_or_else(|| if skel.fps > 0.0 && skel.fps.is_finite() { skel.fps.round() as u32 } else { 30 }).clamp(1, 120);
+
+    let selected_anim: Option<&data_text_spine::model::SpineAnimation> = match &request.animation {
+        Some(wanted) => Some(skel.animation(wanted).ok_or_else(|| {
+            Open2dError::invalid_input_candidates(
+                format!("Spine animation `{wanted}` not found"),
+                skel.animations.iter().map(|a| a.name.clone()).collect(),
+            )
+        })?),
+        None => skel.animations.first(),
+    };
+
+    let default_duration = selected_anim
+        .map(|anim| ((anim.duration().max(0.0) * fps as f32).ceil() as u32) + 1)
+        .unwrap_or(1)
+        .max(1);
+    let duration_frames = request.duration_frames.unwrap_or(default_duration).max(1);
+    let loops = selected_anim.is_some();
+    let mut project = new_project(main_name, width, height, fps, duration_frames, loops)?;
+    project.name = main_name.to_owned();
+
+    let mut losses = Vec::new();
+    let mut dependencies = Vec::new();
+    let mut notes = vec![
+        format!("Spine version `{version}` (group `{group}`) imported from {format_id}; content-identified regardless of extension"),
+        format!("Coordinate map: Spine (x, y, rotation) -> Open2D (x + originX, -y + originY, -rotation); origin=({}, {})", width as f32 * 0.5, height as f32 * 0.75),
+        "Pivots are zero so bone-art local space equals bone local space; Skin deformer rest vertices are in component setup coordinates (equivalent to official Spine LBS)".to_owned(),
+    ];
+
+    let atlas_bundle = load_spine_atlas(main_name, main_dir, loader, request, &mut losses, &mut dependencies, &mut notes)?;
+    let mut region_asset_cache: BTreeMap<(String, String), String> = BTreeMap::new();
+
+    let root_index = project.components.iter().position(|c| c.id == project.root).unwrap_or(0);
+    let mut used_ids = BTreeSet::new();
+    let mut bone_ids: Vec<String> = Vec::with_capacity(skel.bones.len());
+    for (i, bone) in skel.bones.iter().enumerate() {
+        let base = if bone.name.is_empty() { format!("bone-{i}") } else { bone.name.clone() };
+        bone_ids.push(unique_name(&base, &mut used_ids));
+    }
+
+    let origin_x = width as f32 * 0.5;
+    let origin_y = height as f32 * 0.75;
+    let mut local_rest: Vec<Transform> = Vec::with_capacity(skel.bones.len());
+    for bone in &skel.bones {
+        let is_root = bone.parent.is_none();
+        let sx = if bone.scale_x.is_finite() { bone.scale_x } else { 1.0 };
+        let sy = if bone.scale_y.is_finite() { bone.scale_y } else { 1.0 };
+        if (sx - sy).abs() > 1e-4 {
+            add_loss(&mut losses, "non-uniform-scale", "Spine bone setup scale", &bone.name, format!("scaleX={sx}, scaleY={sy} approximated by uniform scale (Transform has one scale factor)"));
+        }
+        if sx < 0.0 || sy < 0.0 {
+            add_loss(&mut losses, "negative-scale-reflection", "Spine bone reflection", &bone.name, "Negative setup scale mirrored axis cannot be represented by uniform positive scale");
+        }
+        if bone.shear_x.abs() > 1e-4 || bone.shear_y.abs() > 1e-4 {
+            add_loss(&mut losses, "shear-unsupported", "Spine bone shear", &bone.name, format!("setup shearX={} shearY={} not representable in Transform", bone.shear_x, bone.shear_y));
+        }
+        if !matches!(bone.transform_mode, BoneTransformMode::Normal) {
+            add_loss(&mut losses, "transform-mode-inherit", "Spine BoneTransformMode", &bone.name, format!("transformMode `{:?}` approximated by Normal parent FK", bone.transform_mode));
+        }
+        local_rest.push(Transform {
+            x: bone.x + if is_root { origin_x } else { 0.0 },
+            y: -bone.y + if is_root { origin_y } else { 0.0 },
+            rotation: -bone.rotation,
+            scale: uniform_scale(sx, sy),
+        });
+    }
+
+    let mut memo: Vec<Option<Affine2>> = vec![None; skel.bones.len()];
+    let rest_world: Vec<Affine2> = (0..skel.bones.len()).map(|i| bone_rest_world(i, &skel.bones, &local_rest, &mut memo)).collect();
+
+    let mut skeleton_bones: Vec<BoneDef> = Vec::with_capacity(skel.bones.len());
+    let mut source_map: BTreeMap<String, String> = BTreeMap::new();
+    for (i, bone) in skel.bones.iter().enumerate() {
+        skeleton_bones.push(BoneDef {
+            id: bone_ids[i].clone(),
+            parent: bone.parent.map(|p| bone_ids[p].clone()),
+            rest: local_rest[i],
+            pivot: [0.0, 0.0],
+        });
+        source_map.insert(format!("spine:bone:{}", bone.name), bone_ids[i].clone());
+    }
+
+    if !skel.ik_constraints.is_empty() {
+        add_loss(&mut losses, "spine-constraints-not-solved", "Spine IK constraints", "skeleton", format!("{} IK constraints are not solved during LBS pose evaluation (bake target animation in Spine or apply Open2D IK separately)", skel.ik_constraints.len()));
+    }
+    if !skel.transform_constraints.is_empty() {
+        add_loss(&mut losses, "spine-constraints-not-solved", "Spine Transform constraints", "skeleton", format!("{} Transform constraints not evaluated", skel.transform_constraints.len()));
+    }
+    if !skel.path_constraints.is_empty() {
+        add_loss(&mut losses, "spine-constraints-not-solved", "Spine Path constraints", "skeleton", format!("{} Path constraints not evaluated", skel.path_constraints.len()));
+    }
+    if !skel.physics_constraints.is_empty() {
+        add_loss(&mut losses, "spine-physics-not-simulated", "Spine Physics constraints", "skeleton", format!("{} Physics constraints parsed in source model but not mapped to Open2D secondary tracks in batch 1", skel.physics_constraints.len()));
+    }
+
+    let mut pose_keys: Vec<SkeletonPoseKey> = Vec::new();
+    if let Some(anim) = selected_anim {
+        let mut noted_kinds = BTreeSet::new();
+        for tl in &anim.bone_timelines {
+            match tl.kind {
+                BoneTimelineKind::Shear | BoneTimelineKind::ShearX | BoneTimelineKind::ShearY => {
+                    if noted_kinds.insert("shear-timeline") {
+                        add_loss(&mut losses, "shear-timeline", "Spine shear timeline", &anim.name, "Shear timelines cannot be represented by Transform");
+                    }
+                }
+                BoneTimelineKind::Inherit => {
+                    if noted_kinds.insert("inherit-timeline") {
+                        add_loss(&mut losses, "inherit-timeline", "Spine inherit timeline", &anim.name, "Inherit timeline ignored; setup Normal inheritance kept");
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !anim.ik_timelines.is_empty() || !anim.transform_timelines.is_empty() || !anim.path_timelines.is_empty() || !anim.physics_timelines.is_empty() {
+            add_loss(&mut losses, "constraint-timeline-unmapped", "Spine constraint timelines", &anim.name, format!("ik={} transform={} path={} physics={} timelines not evaluated on Open2D skeleton", anim.ik_timelines.len(), anim.transform_timelines.len(), anim.path_timelines.len(), anim.physics_timelines.len()));
+        }
+        if !anim.deform_timelines.is_empty() {
+            add_loss(&mut losses, "deform-timeline-unmapped", "Spine deform timelines", &anim.name, format!("{} vertex deform timelines parsed (exact curves in Boost) but Open2D MeshDef has no per-frame vertex offsets; static setup mesh rest positions retained", anim.deform_timelines.len()));
+        }
+        if !anim.sequence_timelines.is_empty() {
+            add_loss(&mut losses, "sequence-timeline-unmapped", "Spine sequence timelines", &anim.name, format!("{} sequence frame timelines not mapped in batch 1", anim.sequence_timelines.len()));
+        }
+        let non_attach_slot_tl = anim.slot_timelines.iter().filter(|t| t.kind != "attachment").count();
+        if non_attach_slot_tl > 0 {
+            add_loss(&mut losses, "slot-color-timeline", "Spine slot rgba/rgb/alpha timelines", &anim.name, format!("{non_attach_slot_tl} color/alpha timelines approximated by static slot setup alpha opacity"));
+        }
+        if !anim.draw_order.is_empty() {
+            add_loss(&mut losses, "draw-order-static", "Spine draw order timeline", &anim.name, "Layer draw order fixed at setup slot draw order; dynamic draw-order offsets not applied");
+        }
+
+        for frame in 0..duration_frames {
+            let time = frame as f32 / fps as f32;
+            let mut locals = BTreeMap::new();
+            for (i, bone) in skel.bones.iter().enumerate() {
+                let mut dx = 0.0_f32;
+                let mut dy = 0.0_f32;
+                let mut drot = 0.0_f32;
+                let mut sx_mul = 1.0_f32;
+                let mut sy_mul = 1.0_f32;
+                for tl in anim.bone_timelines.iter().filter(|t| t.bone_index == i) {
+                    let vals = sample_curve_frames(&tl.frames, time, tl.kind.value_count());
+                    let v0 = vals.first().copied().unwrap_or(0.0);
+                    let v1 = vals.get(1).copied().unwrap_or(0.0);
+                    match tl.kind {
+                        BoneTimelineKind::Rotate => drot += v0,
+                        BoneTimelineKind::Translate => { dx += v0; dy += v1; }
+                        BoneTimelineKind::TranslateX => { dx += v0; }
+                        BoneTimelineKind::TranslateY => { dy += v0; }
+                        BoneTimelineKind::Scale => { sx_mul *= v0; sy_mul *= v1; }
+                        BoneTimelineKind::ScaleX => { sx_mul *= v0; }
+                        BoneTimelineKind::ScaleY => { sy_mul *= v1; }
+                        BoneTimelineKind::Shear | BoneTimelineKind::ShearX | BoneTimelineKind::ShearY | BoneTimelineKind::Inherit => {}
+                    }
+                }
+                let base_scale = local_rest[i].scale;
+                if (sx_mul - sy_mul).abs() > 1e-4 && noted_kinds.insert("non-uniform-scale-timeline") {
+                    add_loss(&mut losses, "non-uniform-scale-timeline", "Spine scale timeline", &bone.name, "Non-uniform animated scaleX/scaleY approximated by averaged uniform scale");
+                }
+                let is_root = bone.parent.is_none();
+                locals.insert(bone_ids[i].clone(), Transform {
+                    x: bone.x + dx + if is_root { origin_x } else { 0.0 },
+                    y: -(bone.y + dy) + if is_root { origin_y } else { 0.0 },
+                    rotation: -(bone.rotation + drot),
+                    scale: if (sx_mul - 1.0).abs() < 1e-6 && (sy_mul - 1.0).abs() < 1e-6 {
+                        base_scale
+                    } else {
+                        uniform_scale(bone.scale_x * sx_mul, bone.scale_y * sy_mul).max(1e-3)
+                    },
+                });
+            }
+            pose_keys.push(SkeletonPoseKey {
+                frame,
+                name: if frame == 0 { Some(anim.name.clone()) } else { None },
+                locals,
+            });
+        }
+    }
+
+    let mut frame_keys: Vec<Vec<Option<String>>> = vec![Vec::new(); skel.slots.len()];
+    for (s_idx, slot) in skel.slots.iter().enumerate() {
+        let mut keys = Vec::with_capacity(duration_frames as usize);
+        for frame in 0..duration_frames {
+            let time = frame as f32 / fps as f32;
+            let mut active = slot.attachment.clone();
+            if let Some(anim) = selected_anim {
+                for tl in &anim.slot_timelines {
+                    if tl.slot_index == s_idx && tl.kind == "attachment" {
+                        let mut chosen: Option<&Option<String>> = None;
+                        for (fi, frame_def) in tl.frames.iter().enumerate() {
+                            if frame_def.time <= time + 1e-5 {
+                                chosen = tl.attachment_names.get(fi);
+                            } else {
+                                break;
+                            }
+                        }
+                        active = chosen.cloned().unwrap_or_else(|| slot.attachment.clone());
+                    }
+                }
+            }
+            keys.push(active);
+        }
+        frame_keys[s_idx] = keys;
+    }
+
+    let mut draw_rank: Vec<usize> = (0..skel.slots.len()).collect();
+    if let Some(anim) = selected_anim
+        && let Some(first) = anim.draw_order.first()
+        && first.draw_order.len() == skel.slots.len()
+        && first.draw_order.iter().all(|s| *s < skel.slots.len())
+    {
+        for (rank, &s_idx) in first.draw_order.iter().enumerate() {
+            draw_rank[s_idx] = rank;
+        }
+    }
+
+    let mut elements: Vec<Element> = Vec::new();
+    let mut layers: Vec<Layer> = Vec::new();
+    let mut tex_counter = 0usize;
+
+    for s_idx in 0..skel.slots.len() {
+        let slot = &skel.slots[s_idx];
+        let mut unique_keys: Vec<String> = Vec::new();
+        for k in frame_keys[s_idx].iter().flatten() {
+            if !unique_keys.contains(k) {
+                unique_keys.push(k.clone());
+            }
+        }
+        if unique_keys.is_empty() {
+            continue;
+        }
+        let mut sub_index = 0i32;
+        for key in &unique_keys {
+            let attachment = find_attachment_in_skins(&skel, s_idx, key);
+            let Some(attachment) = attachment else {
+                add_loss(&mut losses, "spine-missing-attachment", "Spine attachment key", &format!("{} / {key}", slot.name), "Attachment key not found in any skin");
+                continue;
+            };
+            let layer_id = unique_name(&format!("spine-{}-{}", sanitize_id(&slot.name), sanitize_id(key)), &mut used_ids);
+            let elem_id = format!("{layer_id}-elem");
+
+            let (mesh_def, weights, texture_path, display_alpha) = match attachment {
+                SpineAttachment::Region { path, rotation, x, y, scale_x, scale_y, width: rw, height: rh, color, .. } => {
+                    let corners_local: [[f32; 2]; 4] = [
+                        [-rw * 0.5 * scale_x, -rh * 0.5 * scale_y],
+                        [rw * 0.5 * scale_x, -rh * 0.5 * scale_y],
+                        [rw * 0.5 * scale_x, rh * 0.5 * scale_y],
+                        [-rw * 0.5 * scale_x, rh * 0.5 * scale_y],
+                    ];
+                    let rad = rotation.to_radians();
+                    let (sin, cos) = rad.sin_cos();
+                    let mut rest_pts = Vec::with_capacity(4);
+                    for [cx, cy] in corners_local {
+                        let lx = cx * cos - cy * sin + x;
+                        let ly = cx * sin + cy * cos + y;
+                        rest_pts.push(rest_world[slot.bone].apply([lx, -ly]));
+                    }
+                    let mesh = MeshDef {
+                        vertices: rest_pts
+                            .into_iter()
+                            .zip([[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]])
+                            .map(|(rest, uv)| MeshVertex { rest, uv })
+                            .collect(),
+                        triangles: vec![[0, 1, 2], [0, 2, 3]],
+                    };
+                    let weights = vec![vec![BoneWeight { bone: bone_ids[slot.bone].clone(), weight: 1.0 }]; 4];
+                    let alpha = color[3] * slot.color[3];
+                    (mesh, weights, path.clone(), alpha.clamp(0.0, 1.0))
+                }
+                SpineAttachment::Mesh(m) => {
+                    match mesh_geometry_and_weights(m, slot.bone, &rest_world, &bone_ids, &slot.name, &mut losses) {
+                        Some((mesh, weights)) => {
+                            (mesh, weights, m.path.clone(), (m.color[3] * slot.color[3]).clamp(0.0, 1.0))
+                        }
+                        None => continue,
+                    }
+                }
+                other => {
+                    let kind = match other {
+                        SpineAttachment::BoundingBox { .. } => "bounding-box",
+                        SpineAttachment::Path { .. } => "path",
+                        SpineAttachment::Point { .. } => "point",
+                        SpineAttachment::Clipping { .. } => "clipping",
+                        _ => "other",
+                    };
+                    add_loss(&mut losses, "spine-non-renderable-attachment", "Spine non-mesh attachment", &format!("{} / {key}", slot.name), format!("Attachment type `{kind}` is collision/path/point/clip metadata and not a drawable bitmap in Spine either; skipped visual layer"));
+                    continue;
+                }
+            };
+
+            let asset_id: String;
+            if let Some(bundle) = &atlas_bundle {
+                let found_region = bundle.atlas.find_region(&texture_path).or_else(|| bundle.atlas.find_region(key));
+                if let Some((page, region)) = found_region {
+                    let cache_key = (page.name.clone(), region.name.clone());
+                    if let Some(existing_id) = region_asset_cache.get(&cache_key) {
+                        asset_id = existing_id.clone();
+                    } else if let Some((pw, ph, rgba)) = bundle.page_textures.get(&page.name) {
+                        if let Some(upright) = region.extract_upright(rgba, *pw, *ph) {
+                            let canvas_rgba = region.place_in_original_canvas(&upright);
+                            let ow = region.original_width.max(region.width);
+                            let oh = region.original_height.max(region.height);
+                            if canvas_rgba.len() == (ow as usize) * (oh as usize) * 4 {
+                                let new_id = format!("spine-tex-{tex_counter}");
+                                tex_counter += 1;
+                                project.assets.push(BitmapAsset { id: new_id.clone(), width: ow, height: oh, rgba: canvas_rgba });
+                                region_asset_cache.insert(cache_key, new_id.clone());
+                                asset_id = new_id;
+                            } else {
+                                asset_id = format!("spine-tex-{tex_counter}");
+                                tex_counter += 1;
+                                project.assets.push(placeholder_asset(&asset_id));
+                                add_loss(&mut losses, "placeholder-texture", "Spine attachment region", &format!("{} / {key}", slot.name), "Original-canvas RGBA size mismatch; used placeholder texture");
+                            }
+                        } else {
+                            asset_id = format!("spine-tex-{tex_counter}");
+                            tex_counter += 1;
+                            project.assets.push(placeholder_asset(&asset_id));
+                            add_loss(&mut losses, "placeholder-texture", "Spine attachment region", &format!("{} / {key}", slot.name), "Region extraction failed; used placeholder texture");
+                        }
+                    } else {
+                        asset_id = format!("spine-tex-{tex_counter}");
+                        tex_counter += 1;
+                        project.assets.push(placeholder_asset(&asset_id));
+                        add_loss(&mut losses, "placeholder-texture", "Spine attachment texture", &format!("{} / {key}", slot.name), format!("Atlas page `{}` missing; used placeholder texture", page.name));
+                    }
+                } else {
+                    if request.strict {
+                        return Err(Open2dError::invalid_input(format!("Strict Spine import: attachment `{key}` texture region `{texture_path}` missing from atlas")));
+                    }
+                    dependencies.push(DependencyStatus {
+                        kind: "spine-region".to_owned(),
+                        path: texture_path.clone(),
+                        status: "missing".to_owned(),
+                        detail: format!("Region `{texture_path}` for attachment `{key}` not found in atlas"),
+                    });
+                    add_loss(&mut losses, "placeholder-texture", "Spine attachment region", &format!("{} / {key}", slot.name), format!("Region `{texture_path}` missing from atlas; used 1x1 magenta placeholder"));
+                    asset_id = format!("spine-tex-{tex_counter}");
+                    tex_counter += 1;
+                    project.assets.push(placeholder_asset(&asset_id));
+                }
+            } else {
+                add_loss(&mut losses, "placeholder-texture", "Spine attachment texture", &format!("{} / {key}", slot.name), format!("No atlas available for region `{texture_path}`; used 1x1 magenta placeholder"));
+                asset_id = format!("spine-tex-{tex_counter}");
+                tex_counter += 1;
+                project.assets.push(placeholder_asset(&asset_id));
+            }
+
+            push_mesh_layer(
+                &mut elements,
+                &mut layers,
+                &layer_id,
+                &elem_id,
+                &asset_id,
+                &slot.name,
+                &frame_keys[s_idx],
+                key,
+                duration_frames,
+                &mesh_def,
+                &weights,
+                display_alpha,
+                draw_rank[s_idx],
+                sub_index,
+            );
+            source_map.insert(format!("spine:attachment:{}:{}", slot.name, key), layer_id.clone());
+            source_map.entry(format!("spine:slot:{}", slot.name)).or_insert_with(|| layer_id);
+            sub_index += 1;
+        }
+    }
+
+    let mut events = Vec::new();
+    if let Some(anim) = selected_anim {
+        for (ei, ev) in anim.events.iter().enumerate() {
+            events.push(TimelineEvent {
+                id: format!("spine-ev-{ei}"),
+                name: ev.event_name.clone(),
+                frame: (ev.time.max(0.0) * fps as f32).round() as u32,
+                payload: Some(json!({
+                    "intValue": ev.int_value,
+                    "floatValue": ev.float_value,
+                    "stringValue": ev.string_value,
+                    "volume": ev.volume,
+                    "balance": ev.balance,
+                })),
+            });
+            source_map.insert(format!("spine:event:{}", ev.event_name), format!("spine-ev-{ei}"));
+        }
+    }
+
+    let root_comp = &mut project.components[root_index];
+    root_comp.elements = elements;
+    root_comp.layers = layers;
+    root_comp.skeleton = Some(SkeletonDef {
+        bones: skeleton_bones,
+        attach_points: Vec::new(),
+        pose_keys,
+        weights: None,
+    });
+    root_comp.events = events;
+
+    verify_roundtrip(&project)?;
+    let mut achieved: Vec<&str> = vec!["F0"];
+    if !project.components[root_index].layers.is_empty() {
+        achieved.push("F1");
+    }
+    if selected_anim.is_some() {
+        achieved.push("F2");
+    }
+    achieved.push("F3");
+    achieved.push("F4");
+    let achieved_level = highest_level(&achieved);
+    if selected_anim.is_none() {
+        notes.push("No Spine animations present: achieved static restoration + editable rig (F1/F3/F4), F2 marked not-achieved".to_owned());
+    }
+
+    let animations: Vec<AnimationInfo> = skel.animations.iter().map(|a| AnimationInfo {
+        name: a.name.clone(),
+        duration_seconds: f64::from(a.duration()),
+        imported: selected_anim.map(|sel| sel.name == a.name).unwrap_or(false),
+    }).collect();
+
+    let layer_count = project.components[root_index].layers.len();
+    let assets_len = project.assets.len();
+    Ok(ImportAssetResult {
+        project,
+        report: ImportReport {
+            format: format_id.to_owned(),
+            format_version: version,
+            achieved_level,
+            levels: levels_for(&achieved),
+            losses,
+            source_map,
+            dependencies,
+            animations,
+            layers_created: layer_count,
+            parameters_created: 0,
+            assets_created: assets_len,
+            verified_roundtrip: true,
+            notes,
+        },
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Live2D JSON & moc3 import
+// ---------------------------------------------------------------------------
+
+fn live2d_base(name: &str, format_id: &str, version: &str, fps: u32, duration_frames: u32, request: &ImportAssetRequest) -> Result<(Project, ImportReport), Open2dError> {
+    let width = request.width.unwrap_or(1024).max(16);
+    let height = request.height.unwrap_or(1024).max(16);
+    let project = new_project(name, width, height, fps, duration_frames, false)?;
+    let report = ImportReport {
+        format: format_id.to_owned(),
+        format_version: version.to_owned(),
+        achieved_level: "F0".to_owned(),
+        levels: levels_for(&["F0"]),
+        losses: Vec::new(),
+        source_map: BTreeMap::new(),
+        dependencies: Vec::new(),
+        animations: Vec::new(),
+        layers_created: 0,
+        parameters_created: 0,
+        assets_created: 0,
+        verified_roundtrip: false,
+        notes: Vec::new(),
+    };
+    Ok((project, report))
+}
+
+fn finish_live2d(project: &mut Project, report: &mut ImportReport) -> Result<(), Open2dError> {
+    verify_roundtrip(project)?;
+    report.verified_roundtrip = true;
+    Ok(())
+}
+
+fn register_cdi3_parameters(cdi: &Cdi3, project: &mut Project, report: &mut ImportReport) {
+    let root_index = project.components.iter().position(|c| c.id == project.root).unwrap_or(0);
+    for param in &cdi.parameters {
+        if project.components[root_index]
+            .parametric
+            .as_ref()
+            .map(|p| p.parameters.iter().any(|q| q.id == param.id))
+            .unwrap_or(false)
+        {
+            continue;
+        }
+        project.components[root_index]
+            .parametric
+            .get_or_insert_with(ParametricDef::default)
+            .parameters
+            .push(ParameterDef { id: param.id.clone(), min: -30.0, max: 30.0, neutral: 0.0 });
+        report.source_map.insert(format!("live2d:param:{}", param.id), param.id.clone());
+    }
+    report.parameters_created = project.components[root_index].parametric.as_ref().map(|p| p.parameters.len()).unwrap_or(0);
+}
+
+fn import_live2d_model3(
+    text: &str,
+    name: &str,
+    main_dir: &str,
+    loader: &ResourceLoader,
+    request: &ImportAssetRequest,
+) -> Result<ImportAssetResult, Open2dError> {
+    let model = parse_model3(text).map_err(|error| Open2dError::invalid_input(format!("Live2D model3 parse failed: {error}")))?;
+    if request.strict {
+        return Err(Open2dError::invalid_input(
+            "Live2D `.model3.json` strict geometry import is not available in batch 1: `.moc3` compiled ArtMesh geometry requires the batch 2 Cubism native bridge (non-strict mode returns F0 dependency/manifest report)",
+        ));
+    }
+    let fps = request.fps.unwrap_or(30).clamp(1, 120);
+    let (mut project, mut report) = live2d_base(name, "live2d-model3", "model3", fps, request.duration_frames.unwrap_or(1), request)?;
+
+    let deps = model.dependencies();
+    let moc_missing = model.file_references.moc.as_deref().map(|moc| !loader.exists_rel(main_dir, moc)).unwrap_or(true);
+    if moc_missing {
+        add_loss(&mut report.losses, "moc3-missing", "Live2D `.moc3` model", model.file_references.moc.as_deref().unwrap_or("<none>"), "Referenced `.moc3` file is missing from resources/disk");
+    }
+    for (kind, path) in &deps {
+        let present = loader.exists_rel(main_dir, path);
+        report.dependencies.push(DependencyStatus {
+            kind: kind.clone(),
+            path: path.clone(),
+            status: if present { "present".to_owned() } else { "missing".to_owned() },
+            detail: if present { "Located and readable".to_owned() } else { "Referenced file not found in resources".to_owned() },
+        });
+        if present && path.ends_with("cdi3.json")
+            && let Some((_, cdi_bytes)) = loader.read_rel(main_dir, path)
+            && let Ok(cdi_text) = std::str::from_utf8(&cdi_bytes)
+            && let Ok(cdi) = parse_cdi3(cdi_text)
+        {
+            register_cdi3_parameters(&cdi, &mut project, &mut report);
+        }
+    }
+
+    report.animations = model
+        .animation_names()
+        .into_iter()
+        .map(|name| AnimationInfo { name, duration_seconds: 0.0, imported: false })
+        .collect();
+
+    add_loss(
+        &mut report.losses,
+        "moc3-geometry-not-imported",
+        "Live2D compiled ArtMesh geometry and runtime deformers",
+        model.file_references.moc.as_deref().unwrap_or("moc3"),
+        "`.moc3` is a compiled runtime binary without a public authoring spec; batch 1 deliberately does NOT fabricate ArtMeshes. ArtMesh/Drawable/Deformer geometry and physics simulation are routed via the Cubism SDK native bridge evaluation (see doc 55).",
+    );
+    report.achieved_level = "F0".to_owned();
+    report.levels = levels_for(&["F0"]);
+    report.notes.push("`.model3.json` manifest, `.moc3`/texture/motion/sidecar dependencies, parameter display names (cdi3 when present) and motion group manifest extracted natively; achieved F0 only (F2/F3/F4 for Live2D model explicitly NOT claimed).".to_owned());
+    finish_live2d(&mut project, &mut report)?;
+    Ok(ImportAssetResult { project, report })
+}
+
+fn import_live2d_moc3(bytes: &[u8], name: &str, request: &ImportAssetRequest) -> Result<ImportAssetResult, Open2dError> {
+    if request.strict {
+        return Err(Open2dError::invalid_input(
+            "`.moc3` strict import not supported in batch 1: compiled runtime model has no public geometry spec; non-strict returns F0 identification",
+        ));
+    }
+    let fps = request.fps.unwrap_or(30).clamp(1, 120);
+    let (mut project, mut report) = live2d_base(name, "live2d-moc3", "moc3", fps, request.duration_frames.unwrap_or(1), request)?;
+    add_loss(
+        &mut report.losses,
+        "moc3-geometry-not-imported",
+        "Live2D `.moc3` ArtMesh geometry",
+        name,
+        format!("`.moc3` magic verified ({} bytes); ArtMesh/drawable/deformer sections intentionally NOT decoded via guesswork. Route: batch 2 Cubism native bridge evaluation.", bytes.len()),
+    );
+    report.achieved_level = "F0".to_owned();
+    report.levels = levels_for(&["F0"]);
+    report.notes.push("`.moc3` identified by binary signature `MOC3` independent of extension; F0 only, no fabricated geometry, no ArtMesh/DrawOrder/Deformer claimed.".to_owned());
+    finish_live2d(&mut project, &mut report)?;
+    Ok(ImportAssetResult { project, report })
+}
+
+fn infer_parameter_range(id: &str, observed_min: f32, observed_max: f32) -> (f32, f32) {
+    let (base_min, base_max): (f32, f32) = if id.contains("Angle") {
+        (-30.0, 30.0)
+    } else if id.contains("Eye") || id.contains("Mouth") || id.contains("Opacity") || id.contains("Blink") {
+        (0.0, 1.0)
+    } else if observed_min >= -1.5 && observed_max <= 1.5 {
+        (-1.0, 1.0)
+    } else {
+        (-10.0, 10.0)
+    };
+    (base_min.min(observed_min - 0.01), base_max.max(observed_max + 0.01))
+}
+
+fn import_live2d_sidecar(kind: &str, text: &str, name: &str, request: &ImportAssetRequest) -> Result<ImportAssetResult, Open2dError> {
+    match kind {
+        "motion3" => import_live2d_motion3(text, name, request),
+        "exp3" => {
+            let exp = parse_exp3(text).map_err(|error| Open2dError::invalid_input(format!("exp3 parse failed: {error}")))?;
+            let fps = request.fps.unwrap_or(30).clamp(1, 120);
+            let (mut project, mut report) = live2d_base(name, "live2d-exp3", "exp3", fps, request.duration_frames.unwrap_or(1), request)?;
+            let root_index = project.components.iter().position(|c| c.id == project.root).unwrap_or(0);
+            let mut parametric = ParametricDef::default();
+            for param in &exp.parameters {
+                let value = param.value as f32;
+                let min = value.min(0.0).min(-1.0);
+                let max = value.max(0.0).max(1.0);
+                if param.blend != "Overwrite" && !param.blend.is_empty() {
+                    add_loss(&mut report.losses, "exp3-blend-mode", "Live2D expression blend mode", &param.id, format!("Blend `{}` stored as neutral parameter preset value {} (no ArtMesh keyform to add/multiply against)", param.blend, value));
+                }
+                parametric.parameters.push(ParameterDef { id: param.id.clone(), min, max, neutral: value });
+                report.source_map.insert(format!("live2d:param:{}", param.id), param.id.clone());
+            }
+            project.components[root_index].parametric = Some(parametric);
+            report.parameters_created = exp.parameters.len();
+            report.achieved_level = "F3".to_owned();
+            report.levels = levels_for(&["F0", "F3", "F4"]);
+            report.notes.push("Expression parameter preset values stored in editable `ParametricDef.parameters` (neutral value). F3 achieved for parameter presets; no ArtMesh keyform offsets claimed.".to_owned());
+            finish_live2d(&mut project, &mut report)?;
+            Ok(ImportAssetResult { project, report })
+        }
+        "cdi3" => {
+            let cdi = parse_cdi3(text).map_err(|error| Open2dError::invalid_input(format!("cdi3 parse failed: {error}")))?;
+            let fps = request.fps.unwrap_or(30).clamp(1, 120);
+            let (mut project, mut report) = live2d_base(name, "live2d-cdi3", "cdi3", fps, 1, request)?;
+            register_cdi3_parameters(&cdi, &mut project, &mut report);
+            report.achieved_level = "F0".to_owned();
+            report.levels = levels_for(&["F0"]);
+            report.notes.push(format!("`.cdi3.json` parameter display info parsed ({} parameters registered with default [-30,30] ranges; cdi3 does not define numeric ranges)", cdi.parameters.len()));
+            finish_live2d(&mut project, &mut report)?;
+            Ok(ImportAssetResult { project, report })
+        }
+        "physics3" => {
+            let value = parse_physics3(text).map_err(|error| Open2dError::invalid_input(format!("physics3 parse failed: {error}")))?;
+            sidecar_f0(value, "live2d-physics3", name, request, "physics3 parameters/settings validated as JSON; pendulum physics simulation not mapped to Open2D secondary tracks in batch 1")
+        }
+        "pose3" => {
+            let value = parse_pose3(text).map_err(|error| Open2dError::invalid_input(format!("pose3 parse failed: {error}")))?;
+            sidecar_f0(value, "live2d-pose3", name, request, "pose3 group opacity linkage validated as JSON; part linkage not applied without ArtMesh parts")
+        }
+        "userdata3" => {
+            let value = parse_userdata3(text).map_err(|error| Open2dError::invalid_input(format!("userdata3 parse failed: {error}")))?;
+            sidecar_f0(value, "live2d-userdata3", name, request, "userdata3 metadata validated and accepted as F0; external user data notes recorded as source metadata")
+        }
+        "motionsync3" => {
+            let value = parse_motionsync3(text).map_err(|error| Open2dError::invalid_input(format!("motionsync3 parse failed: {error}")))?;
+            sidecar_f0(value, "live2d-motionsync3", name, request, "motionsync3 lip-sync settings validated as JSON; audio lip-sync driving not attached in batch 1")
+        }
+        other => Err(Open2dError::invalid_input(format!("Unknown Live2D JSON kind `{other}`"))),
+    }
+}
+
+fn sidecar_f0(value: Value, format_id: &str, name: &str, request: &ImportAssetRequest, note: &str) -> Result<ImportAssetResult, Open2dError> {
+    if request.strict {
+        return Err(Open2dError::invalid_input(format!("Live2D `{format_id}` sidecar is F0-metadata only in batch 1; strict mode requires native simulation support")));
+    }
+    let fps = request.fps.unwrap_or(30).clamp(1, 120);
+    let (mut project, mut report) = live2d_base(name, format_id, "3", fps, 1, request)?;
+    add_loss(&mut report.losses, "sidecar-metadata-only", "Live2D sidecar runtime behavior", name, note.to_owned());
+    report.achieved_level = "F0".to_owned();
+    report.levels = levels_for(&["F0"]);
+    report.notes.push(format!("Validated JSON object with {} top-level keys; {note}", value.as_object().map(|o| o.len()).unwrap_or(0)));
+    finish_live2d(&mut project, &mut report)?;
+    Ok(ImportAssetResult { project, report })
+}
+
+fn import_live2d_motion3(text: &str, name: &str, request: &ImportAssetRequest) -> Result<ImportAssetResult, Open2dError> {
+    let motion = parse_motion3(text).map_err(|error| Open2dError::invalid_input(format!("Live2D motion3 parse failed: {error}")))?;
+    let fps = request.fps.unwrap_or_else(|| {
+        if motion.fps.is_finite() && motion.fps > 0.0 { motion.fps.round().clamp(1.0, 120.0) as u32 } else { 30 }
+    }).clamp(1, 120);
+    let default_duration = ((motion.duration.max(0.0) * f64::from(fps)).ceil() as u32).saturating_add(1).max(1);
+    let duration_frames = request.duration_frames.unwrap_or(default_duration).max(1);
+    let (mut project, mut report) = live2d_base(name, "live2d-motion3", "3", fps, duration_frames, request)?;
+
+    let root_index = project.components.iter().position(|c| c.id == project.root).unwrap_or(0);
+    let mut parametric = ParametricDef::default();
+    let mut seen_params = BTreeSet::new();
+    let mut part_opacity_curves = 0usize;
+    let mut model_curves = 0usize;
+
+    for curve in &motion.curves {
+        match curve.target.as_str() {
+            "Parameter" => {
+                if !seen_params.insert(curve.id.clone()) {
+                    add_loss(&mut report.losses, "motion3-duplicate-curve", "Live2D duplicate parameter curve", &curve.id, "Multiple motion3 curves share the same parameter id; first curve retained as track, duplicate recorded here");
+                    continue;
+                }
+                let mut observed_min = curve.start_value as f32;
+                let mut observed_max = curve.start_value as f32;
+                let mut keys = Vec::with_capacity(duration_frames as usize);
+                for frame in 0..duration_frames {
+                    let t = f64::from(frame) / f64::from(fps);
+                    let value = curve.evaluate(t) as f32;
+                    observed_min = observed_min.min(value);
+                    observed_max = observed_max.max(value);
+                    keys.push(ParameterTrackKey { frame, value });
+                }
+                let (min, max) = infer_parameter_range(&curve.id, observed_min, observed_max);
+                parametric.parameters.push(ParameterDef {
+                    id: curve.id.clone(),
+                    min,
+                    max,
+                    neutral: curve.start_value as f32,
+                });
+                parametric.tracks.push(ParameterTrack {
+                    parameter: curve.id.clone(),
+                    interpolation: TrackInterpolation::Linear,
+                    keys,
+                });
+                report.source_map.insert(format!("live2d:param:{}", curve.id), curve.id.clone());
+            }
+            "PartOpacity" => part_opacity_curves += 1,
+            "Model" => model_curves += 1,
+            other => {
+                add_loss(&mut report.losses, "motion3-target-unknown", "Live2D motion target", &curve.id, format!("Unknown motion3 target `{other}` ignored"));
+            }
+        }
+    }
+
+    if part_opacity_curves > 0 {
+        add_loss(&mut report.losses, "part-opacity-target-unbound", "Live2D PartOpacity curves", name, format!("{part_opacity_curves} `PartOpacity` curves parsed and evaluated in Boost, but part opacity requires Live2D Part/ArtMesh geometry (moc3) to drive visually"));
+    }
+    if model_curves > 0 {
+        add_loss(&mut report.losses, "model-target-unbound", "Live2D Model opacity curves", name, format!("{model_curves} `Model` opacity curves not mapped to whole-stage opacity in batch 1"));
+    }
+    if !seen_params.is_empty() {
+        add_loss(&mut report.losses, "parameter-range-inferred", "Live2D parameter numeric range", "motion3 curves", "motion3 does not carry parameter min/max metadata; ranges inferred from parameter id convention and widened to cover every sampled curve value so nothing clamps");
+        add_loss(&mut report.losses, "motion3-parameter-only-geometry", "Live2D standalone motion3", name, "A `.motion3.json` file contains parameter curves, not mesh geometry: its parameter curves are restored as native Open2D `ParameterTrack`s on `stage` (F2/F3/F4 for parameter tracks), while driving actual ArtMesh visuals requires the companion model geometry");
+    }
+
+    project.components[root_index].parametric = Some(parametric);
+    report.parameters_created = project.components[root_index].parametric.as_ref().map(|p| p.parameters.len()).unwrap_or(0);
+    report.animations = vec![AnimationInfo {
+        name: name.to_owned(),
+        duration_seconds: motion.duration,
+        imported: true,
+    }];
+    report.achieved_level = "F4".to_owned();
+    report.levels = levels_for(&["F0", "F2", "F3", "F4"]);
+    report.notes.push(format!("motion3 duration {}s, fps {} sampled into {duration_frames} integer-frame `ParameterTrack` keys (segment types Linear/Bezier/Stepped/InverseStepped evaluated natively by Boost)", motion.duration, motion.fps));
+    finish_live2d(&mut project, &mut report)?;
+    Ok(ImportAssetResult { project, report })
+}

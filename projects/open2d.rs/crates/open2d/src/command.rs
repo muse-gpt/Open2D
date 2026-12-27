@@ -302,6 +302,18 @@ pub fn execute(request_json: &str) -> Result<String, Open2dError> {
             let info = summary(&project);
             json!({ "project": project, "summary": info })
         }
+        "project.importAsset" => {
+            let options: crate::import::ImportAssetRequest = serde_json::from_value(request.clone())
+                .map_err(|error| Open2dError::invalid_input(format!("importAsset options invalid: {error}")))?;
+            let result = crate::import::import_asset(&options)?;
+            json!({ "project": result.project, "report": result.report })
+        }
+        "asset.probe" => {
+            let options: crate::import::ImportAssetRequest = serde_json::from_value(request.clone())
+                .map_err(|error| Open2dError::invalid_input(format!("asset.probe options invalid: {error}")))?;
+            let probe = crate::import::probe_asset(&options)?;
+            json!({ "probe": probe })
+        }
         "project.save" => {
             let project = project_field(&request)?;
             json!({ "json": project.save()? })
