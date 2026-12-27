@@ -262,7 +262,7 @@ fn zip_bundle_direct_import_lazy_members_entry_and_path_safety() {
 
     // Pure editor .spine files are not runtime assets and report clearly.
     let only_spine = make_zip(vec![
-        ZipEntry::stored("editor/project.spine", vec![0xec, 0x7d, 0x09, 0x58, 0x00, 0x11, 0x22]),
+        ZipEntry::stored("editor/project.spine", spine_project_fixture("3.8.7", "c072_00")),
         ZipEntry::stored("tools/tool.exe", vec![b'M', b'Z', 0x90, 0x00]),
     ]);
     let r_none = import_asset(&ImportAssetRequest {
@@ -271,8 +271,165 @@ fn zip_bundle_direct_import_lazy_members_entry_and_path_safety() {
         strict: true,
         ..ImportAssetRequest::default()
     });
-    assert!(r_none.is_err(), "editor .spine only zip must error instead of faking import");
+    let err_text = format!("{:?}", r_none.expect_err("editor .spine only zip must error instead of faking import"));
+    assert!(err_text.contains("no importable 2D asset member"), "error: {err_text}");
+    assert!(err_text.contains("editor 3.8.7") && err_text.contains("c072_00"), "error should inspect .spine metadata: {err_text}");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Raw-DEFLATE stored block carrying `payload` verbatim (valid RFC 1951 framing for test fixtures).
+fn raw_deflate_stored(payload: &[u8]) -> Vec<u8> {
+    assert!(payload.len() <= 65535);
+    let mut out = vec![0x01];
+    out.extend_from_slice(&(payload.len() as u16).to_le_bytes());
+    out.extend_from_slice(&(!(payload.len() as u16)).to_le_bytes());
+    out.extend_from_slice(payload);
+    out
+}
+
+/// Minimal `.spine` author-project envelope: raw DEFLATE around the header metadata
+/// `byte0, b0, 20, b0, 20 + editor version + 02 01 01 + high-bit-terminated skeleton name`.
+fn spine_project_fixture(editor: &str, skeleton: &str) -> Vec<u8> {
+    let mut payload = vec![0x0f, 0xb0, 0x20, 0xb0, 0x20];
+    payload.extend_from_slice(editor.as_bytes());
+    payload.extend_from_slice(&[0x02, 0x01, 0x01]);
+    let bytes = skeleton.as_bytes();
+    payload.extend_from_slice(&bytes[..bytes.len() - 1]);
+    payload.push(bytes[bytes.len() - 1] | 0x80);
+    raw_deflate_stored(&payload)
+}
+
+fn spine_37_skel_bytes(hash: &str) -> Vec<u8> {
+    struct B(Vec<u8>);
+    impl B {
+        fn u8(&mut self, v: u8) { self.0.push(v); }
+        fn f32(&mut self, v: f32) { self.0.extend_from_slice(&v.to_be_bytes()); }
+        fn i32(&mut self, v: i32) { self.0.extend_from_slice(&v.to_be_bytes()); }
+        fn varint(&mut self, mut v: u32) {
+            loop {
+                if v & !0x7f == 0 { self.0.push(v as u8); break; }
+                self.0.push(((v & 0x7f) | 0x80) as u8);
+                v >>= 7;
+            }
+        }
+        fn string(&mut self, s: Option<&str>) {
+            match s {
+                None => self.varint(0),
+                Some("") => self.varint(1),
+                Some(s) => {
+                    self.varint((s.len() + 1) as u32);
+                    self.0.extend_from_slice(s.as_bytes());
+                }
+            }
+        }
+    }
+    let mut w = B(Vec::new());
+    w.string(Some(hash));
+    w.string(Some("3.7.93"));
+    w.f32(100.0);
+    w.f32(100.0);
+    w.u8(0);
+    w.varint(1);
+    w.string(Some("root"));
+    w.f32(0.0); w.f32(0.0); w.f32(10.0); w.f32(1.0); w.f32(1.0); w.f32(0.0); w.f32(0.0); w.f32(50.0); w.varint(0);
+    w.varint(1);
+    w.string(Some("s1")); w.varint(0); w.i32(0x7f_ff_ff_ff); w.i32(-1); w.string(Some("quad")); w.varint(0);
+    w.varint(0); w.varint(0); w.varint(0);
+    w.varint(1); w.varint(0); w.varint(1);
+    w.string(Some("quad")); w.string(None); w.u8(0); w.string(None);
+    w.f32(0.0); w.f32(0.0); w.f32(0.0); w.f32(1.0); w.f32(1.0); w.f32(16.0); w.f32(16.0); w.i32(-1);
+    w.varint(0);
+    w.varint(0);
+    w.varint(0);
+    w.0
+}
+
+#[test]
+fn spine_editor_project_probe_and_f0_import_are_metadata_only() {
+    let bytes = spine_project_fixture("3.8.7", "c072_00");
+    let probe = probe_asset(&ImportAssetRequest {
+        name: Some("renamed.bin".to_owned()),
+        bytes_base64: Some(encode_base64(&bytes)),
+        ..ImportAssetRequest::default()
+    })
+    .expect("probe .spine envelope");
+    assert_eq!(probe.format, "spine-project");
+    assert_eq!(probe.format_version, "3.8.7");
+    assert_eq!(probe.family, "spine");
+    assert!(probe.confident);
+    assert!(probe.detail.contains("c072_00"), "{}", probe.detail);
+
+    let strict_err = import_asset(&ImportAssetRequest {
+        name: Some("project.spine".to_owned()),
+        bytes_base64: Some(encode_base64(&bytes)),
+        strict: true,
+        ..ImportAssetRequest::default()
+    })
+    .expect_err("strict mode must refuse author project as runtime skeleton");
+    let strict_text = format!("{strict_err:?}");
+    assert!(strict_text.contains("not a runtime skeleton export"), "{strict_text}");
+    assert!(strict_text.contains("c072_00"), "{strict_text}");
+
+    let imported = import_asset(&ImportAssetRequest {
+        name: Some("project.spine".to_owned()),
+        bytes_base64: Some(encode_base64(&bytes)),
+        ..ImportAssetRequest::default()
+    })
+    .expect("non-strict returns F0 metadata project");
+    assert_eq!(imported.report.format, "spine-project");
+    assert_eq!(imported.report.format_version, "3.8.7");
+    assert_eq!(imported.report.achieved_level, "F0");
+    assert_eq!(imported.report.layers_created, 0);
+    assert_eq!(imported.report.assets_created, 0);
+    assert!(imported.report.notes.iter().any(|n| n.contains("c072_00") && n.contains("editor 3.8.7")), "{:?}", imported.report.notes);
+    assert!(imported.report.losses.iter().any(|l| l.code == "spine-project-not-runtime-export"));
+}
+
+#[test]
+fn zip_prefers_same_hash_supported_skel_over_derived_spine_json() {
+    let derived_json = json!({
+        "skeleton": { "hash": "hash", "spine": "4.1.0", "x": -8, "y": -8, "width": 16, "height": 16, "images": "" },
+        "bones": [ { "name": "root" } ],
+        "slots": [ { "name": "s1", "bone": "root", "attachment": "quad" } ],
+        "skins": [ { "name": "default", "attachments": {
+            "s1": { "quad": { "type": "region", "path": "quad", "width": 16, "height": 16, "scaleX": 2.0, "scaleY": 2.0 } }
+        } } ],
+        "animations": {}
+    }).to_string();
+    let zip_same = make_zip(vec![
+        ZipEntry::deflated("hero/hero.json", derived_json.clone().into_bytes()),
+        ZipEntry::deflated("hero/hero.skel", spine_37_skel_bytes("hash")),
+    ]);
+    let probe = probe_asset(&ImportAssetRequest {
+        name: Some("bundle.zip".to_owned()),
+        bytes_base64: Some(encode_base64(&zip_same)),
+        ..ImportAssetRequest::default()
+    })
+    .expect("probe bundle");
+    assert_eq!(probe.format, "spine-skel");
+    assert!(probe.detail.contains("hero.skel"), "probe detail: {}", probe.detail);
+    let imported = import_asset(&ImportAssetRequest {
+        name: Some("bundle.zip".to_owned()),
+        bytes_base64: Some(encode_base64(&zip_same)),
+        ..ImportAssetRequest::default()
+    })
+    .expect("import bundle");
+    assert_eq!(imported.report.format, "spine-skel");
+    assert_eq!(imported.report.format_version, "3.7.93");
+    assert_eq!(imported.report.layers_created, 1);
+
+    let zip_other = make_zip(vec![
+        ZipEntry::deflated("hero/hero.json", derived_json.into_bytes()),
+        ZipEntry::deflated("hero/hero.skel", spine_37_skel_bytes("different-hash")),
+    ]);
+    let imported_other = import_asset(&ImportAssetRequest {
+        name: Some("bundle.zip".to_owned()),
+        bytes_base64: Some(encode_base64(&zip_other)),
+        ..ImportAssetRequest::default()
+    })
+    .expect("import bundle with mismatched skel");
+    assert_eq!(imported_other.report.format, "spine-json");
+    assert_eq!(imported_other.report.format_version, "4.1.0");
 }
 
 #[test]

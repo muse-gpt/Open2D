@@ -126,6 +126,8 @@ pub mod secondary;
 pub mod session;
 pub mod skeleton;
 mod spine_bake;
+/// Spine Editor `.spine` author-project envelope inspection.
+pub mod spine_project;
 pub mod wardrobe;
 
 pub use command::execute;

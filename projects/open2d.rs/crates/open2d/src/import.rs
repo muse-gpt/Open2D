@@ -28,6 +28,7 @@ use crate::model::{
 };
 use crate::skeleton::{BoneDef, BoneWeight, SkeletonDef, SkeletonPoseKey};
 use crate::spine_bake::{self, BakedDeformTrack, BakedPose, SpineRuntime};
+use crate::spine_project;
 use crate::{Open2dError, evaluate};
 
 #[path = "import_json_atlas.rs"]
@@ -324,7 +325,15 @@ impl ResourceLoader {
                 })?
             } else {
                 pick_zip_main_entry(zip).ok_or_else(|| {
-                    Open2dError::invalid_input(format!("ZIP archive `{}` contains no importable 2D asset member (supports Spine/DragonBones/PSD/ORA/still images inside ZIP; `.spine` editor project files are not runtime assets)", self.zip_label.as_deref().unwrap_or("bundle")))
+                    let spine_note = zip.norm_keys().into_iter()
+                        .find(|key| key.to_ascii_lowercase().ends_with(".spine"))
+                        .and_then(|key| zip.read_by_norm(&key).and_then(|bytes| spine_project::inspect_spine_project(&bytes)))
+                        .map(|meta| format!(
+                            "; found `.spine` editor author project (editor {}, skeleton `{}`, {} -> {} bytes) — export to Spine JSON or `.skel` in Spine Editor to import",
+                            meta.editor_version, meta.skeleton_name, meta.compressed_bytes, meta.uncompressed_bytes
+                        ))
+                        .unwrap_or_default();
+                    Open2dError::invalid_input(format!("ZIP archive `{}` contains no importable 2D asset member (supports Spine/DragonBones/PSD/ORA/still images inside ZIP; `.spine` editor project files are not runtime assets{spine_note})", self.zip_label.as_deref().unwrap_or("bundle")))
                 })?
             };
             let bytes = zip.read_exact_norm(&key).map(|(_, b)| b).ok_or_else(|| {
@@ -713,6 +722,12 @@ fn pick_zip_main_entry(zip: &ZipStore) -> Option<String> {
     }
     content_ranked.sort_by(|a, b| (a.0, a.1, &a.2).cmp(&(b.0, b.1, &b.2)));
     if let Some(best) = content_ranked.into_iter().next() {
+        // Derived Spine JSON (e.g. converted from `.skel` by a third-party tool) can carry
+        // wrong attachment scales. When the same skeleton's supported `.skel` sits next to it
+        // (same hash), the official runtime binary is the authoritative export.
+        if let Some(skel_key) = same_skeleton_supported_skel(zip, &keys, &best.2) {
+            return Some(skel_key);
+        }
         return Some(best.2);
     }
     // No inspectable skeleton JSON matched: prefer named non-JSON assets (.skel/.ora/.psd), then first candidate.
@@ -720,6 +735,69 @@ fn pick_zip_main_entry(zip: &ZipStore) -> Option<String> {
         .cloned()
         .or_else(|| scored.first().cloned())
         .map(|(_, _, k)| k)
+}
+
+fn same_skeleton_supported_skel(zip: &ZipStore, keys: &[String], json_key: &str) -> Option<String> {
+    let json_bytes = zip.read_by_norm(json_key)?;
+    let json_value: Value = serde_json::from_slice(&json_bytes).ok()?;
+    let json_hash = json_value.get("skeleton")?.get("hash")?.as_str()?.trim().to_owned();
+    if json_hash.is_empty() {
+        return None;
+    }
+    let json_lower = json_key.to_ascii_lowercase();
+    let json_stem = json_lower.rsplit('/').next()?.strip_suffix(".json")?;
+    let json_parent = json_key.rsplit_once('/').map(|(parent, _)| parent).unwrap_or("");
+    let mut best: Option<(u8, usize, String)> = None;
+    for key in keys {
+        let lower = key.to_ascii_lowercase();
+        let base = lower.rsplit('/').next().unwrap_or(&lower);
+        let Some(stem) = base.strip_suffix(".skel.bytes").or_else(|| base.strip_suffix(".skel")) else {
+            continue;
+        };
+        if stem != json_stem {
+            continue;
+        }
+        let Some(bytes) = zip.read_by_norm(key) else { continue };
+        let Some(version) = probe_skel_version(&bytes) else { continue };
+        if !matches!(spine_group(&version), "3.7" | "4.0" | "4.1" | "4.2") {
+            continue;
+        }
+        let Ok(skel) = parse_skel(&bytes) else { continue };
+        if !spine_binary_hash_matches(&bytes, &version, &skel.hash, &json_hash) {
+            continue;
+        }
+        let parent = key.rsplit_once('/').map(|(parent, _)| parent).unwrap_or("");
+        let same_dir_rank = if parent == json_parent { 0 } else { 1 };
+        let candidate_rank = (same_dir_rank, key.len(), key.clone());
+        let better = match &best {
+            Some((r0, r1, rk)) => (candidate_rank.0, candidate_rank.1, candidate_rank.2.as_str()) < (*r0, *r1, rk.as_str()),
+            None => true,
+        };
+        if better {
+            best = Some(candidate_rank);
+        }
+    }
+    best.map(|(_, _, key)| key)
+}
+
+/// Compares a parsed `.skel` skeleton hash against the JSON `skeleton.hash` string.
+///
+/// Spine 3.x stores the same text hash in both exports. Spine 4.x stores two big-endian u32
+/// hash words in the binary header while the JSON export stores the same 8 bytes as unpadded
+/// base64 (for example binary `29d974c5 527d7423` <-> JSON `Kdl0xVJ9dCM`). The parser's
+/// formatting of 4.x hash words is not the JSON encoding, so compare the raw header bytes.
+fn spine_binary_hash_matches(bytes: &[u8], version: &str, parsed_hash: &str, json_hash: &str) -> bool {
+    if parsed_hash.trim() == json_hash {
+        return true;
+    }
+    if !version.starts_with("4.") || bytes.len() < 8 {
+        return false;
+    }
+    let Ok(decoded) = decode_base64(json_hash) else { return false };
+    if decoded.len() != 8 || bytes[..8] != decoded[..] {
+        return false;
+    }
+    true
 }
 
 fn probe_zip_bytes(bytes: &[u8]) -> ProbeReport {
@@ -971,6 +1049,19 @@ fn probe_bytes_inner(bytes: &[u8], name: &str, depth: u32) -> ProbeReport {
         }
     }
 
+    if let Some(meta) = spine_project::inspect_spine_project(bytes) {
+        return ProbeReport {
+            format: "spine-project".to_owned(),
+            format_version: meta.editor_version.clone(),
+            family: "spine".to_owned(),
+            confident: true,
+            detail: format!(
+                "Spine Editor `.spine` author project (raw-DEFLATE Kryo payload; editor {}, skeleton `{}`, {} compressed -> {} decompressed bytes). F0 envelope/metadata recognition only; export from Spine Editor to JSON/`.skel` for runtime rendering",
+                meta.editor_version, meta.skeleton_name, meta.compressed_bytes, meta.uncompressed_bytes
+            ),
+        };
+    }
+
     if let Some(version) = probe_skel_version(bytes) {
         let group = spine_group(&version);
         let supported = matches!(group, "3.7" | "4.0" | "4.1" | "4.2");
@@ -1152,6 +1243,7 @@ pub fn import_asset(request: &ImportAssetRequest) -> Result<ImportAssetResult, O
             }
         }
         "jpeg" | "bmp" => import_still_image(&bytes, &name, &probe, request),
+        "spine-project" => import_spine_project(&bytes, &name, &probe, request),
         "spine-json" => {
             let text = std::str::from_utf8(&bytes)
                 .map_err(|error| Open2dError::invalid_input(format!("Spine JSON is not UTF-8: {error}")))?;
@@ -1999,6 +2091,35 @@ fn find_attachment_in_skins<'a>(skel: &'a SpineSkeleton, slot_index: usize, key:
         .or_else(|| skel.skins.iter().find_map(|skin| skin.find(slot_index, key)))
 }
 
+fn select_spine_skin(skel: &SpineSkeleton) -> Option<usize> {
+    if skel.skins.is_empty() {
+        return None;
+    }
+    if skel.skins.len() == 1 {
+        return Some(0);
+    }
+    skel.skins
+        .iter()
+        .enumerate()
+        .max_by_key(|(index, skin)| {
+            let setup_hits = skel.slots.iter().enumerate().filter(|(slot_i, slot)| {
+                slot.attachment.as_deref().map(|key| skin.find(*slot_i, key).is_some()).unwrap_or(false)
+            }).count();
+            let mut drawable = 0usize;
+            let mut total = 0usize;
+            for attachments in skin.slots.values() {
+                for attachment in attachments.values() {
+                    total += 1;
+                    if matches!(attachment, SpineAttachment::Region { .. } | SpineAttachment::Mesh(_)) {
+                        drawable += 1;
+                    }
+                }
+            }
+            (setup_hits, drawable, total, std::cmp::Reverse(*index))
+        })
+        .map(|(index, _)| index)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn push_mesh_layer(
     elements: &mut Vec<Element>,
@@ -2414,12 +2535,47 @@ fn import_spine(
         .map(|track| ((track.slot_index, track.attachment_name), track.keys))
         .collect();
 
+    // One active skin per project: pick the most complete skin instead of merging all skins'
+    // setup attachments (which pulled in sparse-skin placeholders such as a watermark with no
+    // atlas texture). Attachment keys explicitly named by animation timelines may still resolve
+    // from the other skins so cross-skin animation overlays stay drawable.
+    let selected_skin_idx = select_spine_skin(&skel);
+    if skel.skins.len() > 1 {
+        if let Some(si) = selected_skin_idx {
+            let skin = &skel.skins[si];
+            let setup_hits = skel.slots.iter().enumerate().filter(|(slot_i, slot)| {
+                slot.attachment.as_deref().map(|key| skin.find(*slot_i, key).is_some()).unwrap_or(false)
+            }).count();
+            notes.push(format!(
+                "Spine skins: {} defined; active skin `{}` selected as most complete ({setup_hits} setup attachment(s) resolved, animation-named keys may fall back to other skins)",
+                skel.skins.len(),
+                skin.name
+            ));
+        }
+    }
+    let mut animated_attachment_keys: BTreeSet<(usize, String)> = BTreeSet::new();
+    if let Some(anim) = selected_anim {
+        for tl in &anim.slot_timelines {
+            if tl.kind == "attachment" {
+                for key in tl.attachment_names.iter().flatten() {
+                    animated_attachment_keys.insert((tl.slot_index, key.clone()));
+                }
+            }
+        }
+    }
     let mut frame_keys: Vec<Vec<Option<String>>> = vec![Vec::new(); skel.slots.len()];
     for (s_idx, slot) in skel.slots.iter().enumerate() {
+        let selected_skin = selected_skin_idx.map(|si| &skel.skins[si]);
+        let setup_active: Option<String> = slot.attachment.as_ref().and_then(|key| {
+            match selected_skin {
+                Some(skin) => skin.find(s_idx, key).is_some().then(|| key.clone()),
+                None => Some(key.clone()),
+            }
+        });
         let mut keys = Vec::with_capacity(duration_frames as usize);
         for frame in 0..duration_frames {
             let time = frame as f32 / fps as f32;
-            let mut active = slot.attachment.clone();
+            let mut active = setup_active.clone();
             if let Some(anim) = selected_anim {
                 for tl in &anim.slot_timelines {
                     if tl.slot_index == s_idx && tl.kind == "attachment" {
@@ -2431,7 +2587,7 @@ fn import_spine(
                                 break;
                             }
                         }
-                        active = chosen.cloned().unwrap_or_else(|| slot.attachment.clone());
+                        active = chosen.cloned().unwrap_or_else(|| setup_active.clone());
                     }
                 }
             }
@@ -2459,10 +2615,20 @@ fn import_spine(
             continue;
         }
         let mut sub_index = 0i32;
+        let selected_skin = selected_skin_idx.map(|si| &skel.skins[si]);
         for key in &unique_keys {
-            let attachment = find_attachment_in_skins(&skel, s_idx, key);
+            let attachment = match selected_skin {
+                Some(skin) => skin.find(s_idx, key).or_else(|| {
+                    if animated_attachment_keys.contains(&(s_idx, key.clone())) {
+                        find_attachment_in_skins(&skel, s_idx, key)
+                    } else {
+                        None
+                    }
+                }),
+                None => find_attachment_in_skins(&skel, s_idx, key),
+            };
             let Some(attachment) = attachment else {
-                add_loss(&mut losses, "spine-missing-attachment", "Spine attachment key", &format!("{} / {key}", slot.name), "Attachment key not found in any skin");
+                add_loss(&mut losses, "spine-missing-attachment", "Spine attachment key", &format!("{} / {key}", slot.name), "Attachment key not found in the active skin (animation-named keys may fall back to other skins)");
                 continue;
             };
             let layer_id = unique_name(&format!("spine-{}-{}", sanitize_id(&slot.name), sanitize_id(key)), &mut used_ids);
@@ -2872,6 +3038,62 @@ fn import_live2d_model3(
     Ok(ImportAssetResult { project, report })
 }
 
+fn import_spine_project(
+    bytes: &[u8],
+    name: &str,
+    probe: &ProbeReport,
+    request: &ImportAssetRequest,
+) -> Result<ImportAssetResult, Open2dError> {
+    let Some(meta) = spine_project::inspect_spine_project(bytes) else {
+        return Err(Open2dError::invalid_input(format!(
+            "`{name}` did not match the Spine Editor `.spine` raw-DEFLATE project envelope"
+        )));
+    };
+    if request.strict {
+        return Err(Open2dError::invalid_input(format!(
+            "Spine Editor `.spine` author project (editor {}, skeleton `{}`) is a private Kryo project payload, not a runtime skeleton export; strict import refused. Export from Spine Editor to Spine JSON or `.skel` to render, or call non-strict for F0 envelope/metadata inspection",
+            meta.editor_version, meta.skeleton_name
+        )));
+    }
+    let fps = request.fps.unwrap_or(30).clamp(1, 120);
+    let (mut project, _) = live2d_base(name, "spine-project", &probe.format_version, fps, request.duration_frames.unwrap_or(1), request)?;
+    let mut report = ImportReport {
+        format: "spine-project".to_owned(),
+        format_version: meta.editor_version.clone(),
+        achieved_level: "F0".to_owned(),
+        levels: levels_for(&["F0"]),
+        losses: Vec::new(),
+        source_map: BTreeMap::new(),
+        dependencies: Vec::new(),
+        animations: Vec::new(),
+        layers_created: 0,
+        parameters_created: 0,
+        assets_created: 0,
+        verified_roundtrip: false,
+        notes: vec![
+            format!(
+                "Spine Editor `.spine` author project recognized by raw-DEFLATE envelope: editor {}, skeleton `{}`, {} -> {} decompressed bytes",
+                meta.editor_version, meta.skeleton_name, meta.compressed_bytes, meta.uncompressed_bytes
+            ),
+            "F0 only: private Kryo project payload is not decoded; no skeleton/skin/animation geometry is claimed or fabricated".to_owned(),
+        ],
+    };
+    add_loss(
+        &mut report.losses,
+        "spine-project-not-runtime-export",
+        "Spine Editor `.spine` author project",
+        &meta.skeleton_name,
+        format!(
+            "Editor project envelope (editor {}) is not a runtime skeleton export; export to Spine JSON or `.skel` in Spine Editor before rendering",
+            meta.editor_version
+        ),
+    );
+    project.name = name.to_owned();
+    verify_roundtrip(&mut project)?;
+    report.verified_roundtrip = true;
+    Ok(ImportAssetResult { project, report })
+}
+
 fn import_live2d_moc3(bytes: &[u8], name: &str, request: &ImportAssetRequest) -> Result<ImportAssetResult, Open2dError> {
     if request.strict {
         return Err(Open2dError::invalid_input(
@@ -3056,4 +3278,20 @@ fn import_live2d_motion3(text: &str, name: &str, request: &ImportAssetRequest) -
     report.notes.push(format!("motion3 duration {}s, fps {} sampled into {duration_frames} integer-frame `ParameterTrack` keys (segment types Linear/Bezier/Stepped/InverseStepped evaluated natively by Boost)", motion.duration, motion.fps));
     finish_live2d(&mut project, &mut report)?;
     Ok(ImportAssetResult { project, report })
+}
+
+#[cfg(test)]
+mod spine_hash_tests {
+    use super::spine_binary_hash_matches;
+
+    #[test]
+    fn spine_hash_matches_3x_text_and_4x_raw_base64_words() {
+        assert!(spine_binary_hash_matches(b"not-used", "3.7.93", "abc", "abc"));
+        assert!(!spine_binary_hash_matches(b"not-used", "3.7.93", "abc", "def"));
+        // Base64 `Kdl0xVJ9dCM` decodes to the 8 big-endian bytes 29 d9 74 c5 52 7d 74 23.
+        let header = [0x29, 0xd9, 0x74, 0xc5, 0x52, 0x7d, 0x74, 0x23];
+        assert!(spine_binary_hash_matches(&header, "4.2.43", "cannot_match_hex_format", "Kdl0xVJ9dCM"));
+        assert!(!spine_binary_hash_matches(&header, "4.2.43", "cannot_match_hex_format", "AAAAAAAAAAA"));
+        assert!(!spine_binary_hash_matches(&header, "3.7.93", "cannot_match", "Kdl0xVJ9dCM"));
+    }
 }

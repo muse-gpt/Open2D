@@ -1025,6 +1025,62 @@ fn spine_37_skel_is_recognized_and_imported_natively() {
     assert!(imported.report.levels.iter().any(|l| l.level == "F1" && l.status == "achieved"));
 }
 #[test]
+fn spine_active_skin_selection_avoids_unused_placeholder_and_keeps_animated_cross_skin_keys() {
+    let value = json!({
+        "skeleton": { "spine": "4.1.24", "x": -32, "y": -32, "width": 64, "height": 64, "fps": 30 },
+        "bones": [ { "name": "root", "x": 0, "y": 0, "rotation": 0 } ],
+        "slots": [
+            { "name": "slotA", "bone": "root", "attachment": "quadA" },
+            { "name": "slotB", "bone": "root", "attachment": "extraB" },
+            { "name": "slotWater", "bone": "root", "attachment": "wm" },
+            { "name": "slotMouth", "bone": "root" }
+        ],
+        "skins": [
+            { "name": "default", "attachments": {
+                "slotWater": { "wm": { "type": "region", "path": "watermark-missing", "width": 700, "height": 700 } },
+                "slotMouth": { "talk": { "type": "region", "path": "quad", "width": 16, "height": 16 } }
+            } },
+            { "name": "00", "attachments": {
+                "slotA": { "quadA": { "type": "region", "path": "quad", "width": 16, "height": 16 } },
+                "slotB": { "extraB": { "type": "region", "path": "quad", "width": 16, "height": 16 } }
+            } }
+        ],
+        "animations": {
+            "talk": { "slots": { "slotMouth": { "attachment": [ { "time": 0, "name": "talk" } ] } } }
+        }
+    }).to_string();
+    let mut res = BTreeMap::new();
+    res.insert("hero.atlas".to_owned(), encode_base64(spine_atlas_text().as_bytes()));
+    res.insert("page.png".to_owned(), encode_base64(&make_png_page(32, 32)));
+    let imported = import_asset(&ImportAssetRequest {
+        name: Some("hero.json".to_owned()),
+        bytes_base64: Some(encode_base64(value.as_bytes())),
+        resources_base64: res,
+        width: Some(64),
+        height: Some(64),
+        ..ImportAssetRequest::default()
+    })
+    .expect("multi-skin spine json imports");
+    assert_eq!(imported.report.format, "spine-json");
+    // slotA + slotB from active skin `00`, slotMouth `talk` from default (explicitly animated);
+    // slotWater `wm` exists only in the sparse default skin and is not drawn at all.
+    assert_eq!(imported.report.layers_created, 3, "layers: {:?}, losses: {:?}", imported.project.components[0].layers.iter().map(|l| &l.id).collect::<Vec<_>>(), imported.report.losses);
+    assert!(
+        !imported.report.losses.iter().any(|l| l.code == "placeholder-texture"),
+        "sparse-skin watermark must not become a magenta placeholder: {:?}",
+        imported.report.losses
+    );
+    assert!(
+        imported.report.notes.iter().any(|n| n.contains("active skin `00`")),
+        "notes: {:?}",
+        imported.report.notes
+    );
+    let layer_ids: Vec<String> = imported.project.components[0].layers.iter().map(|l| l.id.clone()).collect();
+    assert!(layer_ids.iter().any(|id| id.contains("slotMouth")), "animated cross-skin key should emit a layer: {layer_ids:?}");
+    assert!(layer_ids.iter().any(|id| id.contains("slotA")), "active-skin setup layer missing: {layer_ids:?}");
+}
+
+#[test]
 fn spine_page_size_mismatch_is_reported_and_bbox_origin_fits_height() {
     // 1) Header bbox y=-20, height=420 on default 1024x1024 canvas -> origin_y = 512 - 20 + 210 = 702 (top at 42).
     // 2) Page PNG 16x16 while atlas declares 32x32 -> explicit atlas-page-size-mismatch loss and F1 not achieved
