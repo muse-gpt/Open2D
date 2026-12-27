@@ -695,5 +695,18 @@ test('Spine Editor .spine project pairs with companion runtime export and ZIP me
     assert.ok(mixedCaseZip.report.dependencies.some(d => d.kind === 'texture-page' && d.path === 'pack/PAGE.PNG'));
     assert.deepEqual(mixedCaseZip.project.renderPng(15), res.project.renderPng(15));
 
+    // UTF-8 BOM on runtime Spine JSON (direct import and companion).
+    const bomRig = Buffer.concat([Buffer.from([0xEF, 0xBB, 0xBF]), Buffer.from(rig)]);
+    const directBom = Project.importAsset({ name: 'rig.json', bytesBase64: b64(bomRig), resourcesBase64: { 'rig.atlas': b64(Buffer.from(atlas)), 'page.png': b64(page) }, strict: true });
+    assert.equal(directBom.report.format, 'spine-json');
+    assert.equal(directBom.report.achievedLevel, 'F4');
+    assert.deepEqual(directBom.project.renderPng(15), res.project.renderPng(15));
+    const bomResources = { 'hero.json': b64(bomRig), 'hero.atlas': b64(Buffer.from(atlas)), 'page.png': b64(page) };
+    const resBom = Project.importAsset({ name: 'hero.spine', bytesBase64: b64(Buffer.from(spine)), resourcesBase64: bomResources, strict: true });
+    assert.equal(resBom.report.format, 'spine-project');
+    assert.equal(resBom.report.achievedLevel, 'F4');
+    assert.ok(resBom.report.dependencies.some(d => d.kind === 'spine-companion-export' && d.path === 'hero.json'));
+    assert.deepEqual(resBom.project.renderPng(15), res.project.renderPng(15));
+
     assert.throws(() => Project.importAsset({ name: 'hero.spine', bytesBase64: b64(Buffer.from(spine)), strict: true }));
 });

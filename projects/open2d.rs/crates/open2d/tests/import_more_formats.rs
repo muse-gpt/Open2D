@@ -1162,6 +1162,80 @@ fn spine_project_resolves_mixed_case_export_atlas_and_page_in_resources_and_zip(
 }
 
 #[test]
+fn spine_json_accepts_utf8_bom_for_direct_import_and_project_companion() {
+    let page = make_rgba_png(32, 32, |_, _| [30, 90, 230, 255]);
+    let atlas_text = "page.png\nsize: 32,32\nformat: RGBA8888\nfilter: Linear,Linear\nrepeat: none\npartA\n  xy: 4, 4\n  size: 24, 24\n  orig: 24, 24\n  offset: 0, 0\n  index: -1\n";
+    let spine = spine_project_fixture("3.8.7", "hero");
+    let rig = spine_fixture_json();
+    let mut bom_rig = vec![0xEF, 0xBB, 0xBF];
+    bom_rig.extend_from_slice(rig.as_bytes());
+
+    // Direct runtime JSON import: the content probe already strips a UTF-8 BOM, so the actual
+    // skeleton parser must strip it too.
+    let direct_resources: BTreeMap<String, String> = BTreeMap::from([
+        ("rig.atlas".to_owned(), encode_base64(atlas_text.as_bytes())),
+        ("page.png".to_owned(), encode_base64(&page)),
+    ]);
+    let direct = import_asset(&ImportAssetRequest {
+        name: Some("rig.json".to_owned()),
+        bytes_base64: Some(encode_base64(&bom_rig)),
+        resources_base64: direct_resources,
+        strict: true,
+        ..ImportAssetRequest::default()
+    })
+    .expect("UTF-8 BOM Spine JSON imports directly");
+    assert_eq!(direct.report.format, "spine-json");
+    assert_eq!(direct.report.achieved_level, "F4");
+    let f15 = render_frame(&direct.project, 15).unwrap();
+    assert!(f15.pixels.chunks_exact(4).any(|p| p[2] > 180 && p[0] < 80 && p[3] > 0), "blue atlas page painted from direct BOM JSON");
+    assert_ne!(render_frame(&direct.project, 0).unwrap().pixels, f15.pixels);
+
+    // `.spine` project whose companion runtime JSON was re-saved with a UTF-8 BOM.
+    let resources: BTreeMap<String, String> = BTreeMap::from([
+        ("hero.json".to_owned(), encode_base64(&bom_rig)),
+        ("hero.atlas".to_owned(), encode_base64(atlas_text.as_bytes())),
+        ("page.png".to_owned(), encode_base64(&page)),
+    ]);
+    let by_resources = import_asset(&ImportAssetRequest {
+        name: Some("hero.spine".to_owned()),
+        bytes_base64: Some(encode_base64(&spine)),
+        resources_base64: resources,
+        strict: true,
+        ..ImportAssetRequest::default()
+    })
+    .expect("BOM companion JSON pairs with .spine project in resources");
+    assert_eq!(by_resources.report.format, "spine-project");
+    assert_eq!(by_resources.report.achieved_level, "F4");
+    assert!(by_resources.report.dependencies.iter().any(|d| d.kind == "spine-companion-export" && d.path == "hero.json"), "{:?}", by_resources.report.dependencies);
+    assert_eq!(render_frame(&by_resources.project, 15).unwrap().pixels, f15.pixels);
+
+    // Renamed companion JSON (different stem) exercises the global single-export fallback's
+    // JSON validity probe, which must also accept the BOM.
+    let zip_bytes = make_zip(vec![
+        ZipEntry::deflated("pack/hero.spine", spine.clone()),
+        ZipEntry::deflated("pack/export/Character.json", bom_rig.clone()),
+        ZipEntry::deflated("pack/export/sheet.atlas", atlas_text.as_bytes().to_vec()),
+        ZipEntry::deflated("pack/export/page.png", page.clone()),
+    ]);
+    let by_zip = import_asset(&ImportAssetRequest {
+        name: Some("pack.zip".to_owned()),
+        bytes_base64: Some(encode_base64(&zip_bytes)),
+        entry: Some("pack/hero.spine".to_owned()),
+        strict: true,
+        ..ImportAssetRequest::default()
+    })
+    .expect("BOM renamed companion JSON pairs through ZIP fallback");
+    assert_eq!(by_zip.report.format, "spine-project");
+    assert_eq!(by_zip.report.achieved_level, "F4");
+    assert!(
+        by_zip.report.dependencies.iter().any(|d| d.kind == "spine-companion-export" && d.path == "export/Character.json"),
+        "{:?}",
+        by_zip.report.dependencies
+    );
+    assert_eq!(render_frame(&by_zip.project, 15).unwrap().pixels, f15.pixels);
+}
+
+#[test]
 fn spine_project_unique_export_fallback_covers_renamed_child_export_and_rejects_ambiguity() {
     let page = make_rgba_png(32, 32, |_, _| [30, 90, 230, 255]);
     let atlas_text = "page.png\nsize: 32,32\nformat: RGBA8888\nfilter: Linear,Linear\nrepeat: none\npartA\n  xy: 4, 4\n  size: 24, 24\n  orig: 24, 24\n  offset: 0, 0\n  index: -1\n";

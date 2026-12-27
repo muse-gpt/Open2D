@@ -1490,7 +1490,7 @@ pub fn import_asset(request: &ImportAssetRequest) -> Result<ImportAssetResult, O
         "spine-json" => {
             let text = std::str::from_utf8(&bytes)
                 .map_err(|error| Open2dError::invalid_input(format!("Spine JSON is not UTF-8: {error}")))?;
-            let skel = data_text_spine::json::parse_json(text)
+            let skel = data_text_spine::json::parse_json(spine_json_text(text))
                 .map_err(|error| Open2dError::invalid_input(format!("Spine JSON parse failed: {error}")))?;
             import_spine(skel, &name, &main_dir, "spine-json", &loader, request, &[])
         }
@@ -3403,6 +3403,10 @@ fn import_live2d_model3(
     Ok(ImportAssetResult { project, report })
 }
 
+fn spine_json_text(text: &str) -> &str {
+    text.strip_prefix('\u{feff}').unwrap_or(text)
+}
+
 fn spine_project_companion_stem(name: &str) -> String {
     let base = name.rsplit('/').next().unwrap_or(name);
     if base.len() >= 6 && base.to_ascii_lowercase().ends_with(".spine") {
@@ -3747,7 +3751,7 @@ fn try_spine_project_companion_candidate(
                 return None;
             }
         };
-        match data_text_spine::json::parse_json(text) {
+        match data_text_spine::json::parse_json(spine_json_text(text)) {
             Ok(skeleton) => {
                 let version = if skeleton.version.is_empty() { "unknown".to_owned() } else { skeleton.version.clone() };
                 return Some(SpineProjectCompanion {
@@ -3793,7 +3797,7 @@ fn spine_export_groups_for_scope(
         *json_budget -= 1;
         let Some(bytes) = read_spine_project_scope_file(scope, loader, &sibling) else { continue };
         let Ok(text) = std::str::from_utf8(&bytes) else { continue };
-        if data_text_spine::json::parse_json(text).is_ok() {
+        if data_text_spine::json::parse_json(spine_json_text(text)).is_ok() {
             groups.entry(stem).or_default().push(sibling);
         }
     }
