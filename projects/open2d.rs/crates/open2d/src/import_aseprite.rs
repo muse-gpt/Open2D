@@ -947,7 +947,7 @@ pub(super) fn import_aseprite(
         report.source_map.insert(format!("aseprite:layer:{li}"), layer_id.clone());
         report.source_map.insert(format!("aseprite:layer-name:{}", layer_meta.name), layer_id.clone());
 
-        project.components[root_index].layers.push(Layer {
+        project.components[root_index].layers.push(Layer { opacity_keys: Vec::new(), order_keys: Vec::new(),
             id: layer_id,
             name: if layer_meta.name.is_empty() { format!("Layer {li}") } else { layer_meta.name.clone() },
             order: order_counter,

@@ -15,19 +15,19 @@ use data_text_live2d::{
     Cdi3, classify_live2d_json, parse_cdi3, parse_exp3, parse_model3, parse_motion3,
     parse_motionsync3, parse_physics3, parse_pose3, parse_userdata3,
 };
-use data_text_spine::curve::sample_curve_frames;
-use data_text_spine::model::{BoneTimelineKind, BoneTransformMode, SpineAttachment, SpineMesh};
-use data_text_spine::{SpineAtlas, SpineSkeleton, parse_atlas};
+use data_text_spine::model::{SpineAttachment, SpineMesh};
+use data_text_spine::{AtlasPage, AtlasRegion, SpineAtlas, SpineSkeleton, parse_atlas};
 use geometry::Affine2;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::model::{
-    BitmapAsset, Element, Layer, LayerDeformer, MeshDef, MeshVertex, ParametricDef,
+    BitmapAsset, Element, Layer, LayerDeformer, MeshDef, MeshDeformKey, MeshVertex, OpacityKey, OrderKey, ParametricDef,
     ParameterDef, ParameterTrack, ParameterTrackKey, Project, ProjectCreateOptions, TimelineEvent,
     TrackInterpolation, Transform,
 };
 use crate::skeleton::{BoneDef, BoneWeight, SkeletonDef, SkeletonPoseKey};
+use crate::spine_bake::{self, BakedDeformTrack, BakedPose, SpineRuntime};
 use crate::{Open2dError, evaluate};
 
 #[path = "import_json_atlas.rs"]
@@ -1409,7 +1409,7 @@ fn import_psd(bytes: &[u8], name: &str, probe: &ProbeReport, request: &ImportAss
             width: layer.width as f32,
             height: layer.height as f32,
         });
-        project.components[root_index].layers.push(Layer {
+        project.components[root_index].layers.push(Layer { opacity_keys: Vec::new(), order_keys: Vec::new(),
             id: layer_id,
             name: layer.name.clone(),
             order: order_counter,
@@ -1476,7 +1476,7 @@ fn import_still_image(bytes: &[u8], name: &str, probe: &ProbeReport, request: &I
         width: w as f32,
         height: h as f32,
     });
-    project.components[root_index].layers.push(Layer {
+    project.components[root_index].layers.push(Layer { opacity_keys: Vec::new(), order_keys: Vec::new(),
         id: "img-layer-0".to_owned(),
         name: name.to_owned(),
         order: 0,
@@ -1617,7 +1617,7 @@ fn try_import_png_sequence(
     let frames: Vec<Option<String>> = (0..duration_frames)
         .map(|f| Some(elem_ids[(f as usize) % n_frames].clone()))
         .collect();
-    let layer = Layer {
+    let layer = Layer { opacity_keys: Vec::new(), order_keys: Vec::new(),
         id: "seq-layer-0".to_owned(),
         name: format!("{prefix}sequence ({} frames)", n_frames),
         order: 0,
@@ -1756,7 +1756,7 @@ fn import_standalone_atlas(
                 width: region.width as f32,
                 height: region.height as f32,
             });
-            project.components[root_index].layers.push(Layer {
+            project.components[root_index].layers.push(Layer { opacity_keys: Vec::new(), order_keys: Vec::new(),
                 id: layer_id.clone(),
                 name: region.name.clone(),
                 order: idx as i32,
@@ -1910,6 +1910,43 @@ fn load_spine_atlas(
     Ok(Some(LoadedAtlas { atlas, page_textures }))
 }
 
+/// Resolves an atlas region for a Spine attachment path/key: exact name first, then an
+/// unambiguous fallback (same trailing path component or one path being a directory suffix of
+/// the other). Ambiguous basenames are rejected instead of silently taking the first region.
+fn resolve_spine_region<'a>(atlas: &'a SpineAtlas, wanted: &[&str]) -> Option<(&'a AtlasPage, &'a AtlasRegion)> {
+    for want in wanted {
+        for page in &atlas.pages {
+            if let Some(region) = page.regions.iter().find(|r| r.name == *want) {
+                return Some((page, region));
+            }
+        }
+    }
+    let mut candidates: Vec<(&AtlasPage, &AtlasRegion)> = Vec::new();
+    for want in wanted {
+        if want.is_empty() {
+            continue;
+        }
+        let tail = want.rsplit('/').next().unwrap_or(want);
+        for page in &atlas.pages {
+            for region in &page.regions {
+                let region_tail = region.name.rsplit('/').next().unwrap_or(region.name.as_str());
+                let suffix = region.name.ends_with(&format!("/{want}")) || want.ends_with(&format!("/{}", region.name));
+                if (tail == region_tail || suffix) && !candidates.iter().any(|(p, r)| p.name == page.name && r.name == region.name) {
+                    candidates.push((page, region));
+                }
+            }
+        }
+        if candidates.len() > 1 {
+            return None;
+        }
+    }
+    if candidates.len() == 1 {
+        candidates.pop()
+    } else {
+        None
+    }
+}
+
 fn placeholder_asset(id: &str) -> BitmapAsset {
     BitmapAsset { id: id.to_owned(), width: 1, height: 1, rgba: vec![255, 0, 255, 255] }
 }
@@ -1927,19 +1964,6 @@ fn unique_name(base: &str, used: &mut BTreeSet<String>) -> String {
         }
         n += 1;
     }
-}
-
-fn bone_rest_world(index: usize, bones: &[data_text_spine::model::SpineBone], local_rest: &[Transform], memo: &mut [Option<Affine2>]) -> Affine2 {
-    if let Some(Some(world)) = memo.get(index) {
-        return *world;
-    }
-    let local_affine = local_rest[index].to_affine();
-    let world = match bones.get(index).and_then(|b| b.parent) {
-        Some(parent) if parent < bones.len() => bone_rest_world(parent, bones, local_rest, memo).then(&local_affine),
-        _ => local_affine,
-    };
-    memo[index] = Some(world);
-    world
 }
 
 fn uniform_scale(sx: f32, sy: f32) -> f32 {
@@ -1975,6 +1999,9 @@ fn push_mesh_layer(
     alpha: f32,
     draw_rank: usize,
     sub_index: i32,
+    opacity_keys: Vec<OpacityKey>,
+    order_keys: Vec<OrderKey>,
+    deform_keys: Option<Vec<MeshDeformKey>>,
 ) {
     let frames: Vec<Option<String>> = (0..duration_frames as usize)
         .map(|f| {
@@ -1997,6 +2024,14 @@ fn push_mesh_layer(
     if full_weights.len() < mesh_def.vertices.len() {
         full_weights.resize(mesh_def.vertices.len(), Vec::new());
     }
+    let mut deformers = vec![LayerDeformer::Mesh { mesh: mesh_def.clone() }];
+    if let Some(keys) = deform_keys
+        && !keys.is_empty()
+        && keys.iter().all(|k| k.offsets.len() == mesh_def.vertices.len())
+    {
+        deformers.push(LayerDeformer::Deform { keys });
+    }
+    deformers.push(LayerDeformer::Skin { weights: full_weights });
     layers.push(Layer {
         id: layer_id.to_owned(),
         name: format!("{slot_name} ({key})"),
@@ -2004,14 +2039,13 @@ fn push_mesh_layer(
         frames,
         transform: Transform::default(),
         opacity: alpha,
+        opacity_keys,
+        order_keys,
         tween: None,
         mask: None,
         binding: None,
         visible: true,
-        deformers: vec![
-            LayerDeformer::Mesh { mesh: mesh_def.clone() },
-            LayerDeformer::Skin { weights: full_weights },
-        ],
+        deformers,
         secondary: false,
     });
 }
@@ -2246,30 +2280,17 @@ fn import_spine(
     } else {
         (width as f32 * 0.5, height as f32 * 0.75)
     };
-    let mut local_rest: Vec<Transform> = Vec::with_capacity(skel.bones.len());
-    for bone in &skel.bones {
-        let is_root = bone.parent.is_none();
-        let sx = if bone.scale_x.is_finite() { bone.scale_x } else { 1.0 };
-        let sy = if bone.scale_y.is_finite() { bone.scale_y } else { 1.0 };
-        if (sx - sy).abs() > 1e-4 {
-            add_loss(&mut losses, "non-uniform-scale", "Spine bone setup scale", &bone.name, format!("scaleX={sx}, scaleY={sy} approximated by uniform scale (Transform has one scale factor)"));
-        }
-        if sx < 0.0 || sy < 0.0 {
-            add_loss(&mut losses, "negative-scale-reflection", "Spine bone reflection", &bone.name, "Negative setup scale mirrored axis cannot be represented by uniform positive scale");
-        }
-        if bone.shear_x.abs() > 1e-4 || bone.shear_y.abs() > 1e-4 {
-            add_loss(&mut losses, "shear-unsupported", "Spine bone shear", &bone.name, format!("setup shearX={} shearY={} not representable in Transform", bone.shear_x, bone.shear_y));
-        }
-        if !matches!(bone.transform_mode, BoneTransformMode::Normal) {
-            add_loss(&mut losses, "transform-mode-inherit", "Spine BoneTransformMode", &bone.name, format!("transformMode `{:?}` approximated by Normal parent FK", bone.transform_mode));
-        }
-        local_rest.push(Transform {
-            x: bone.x + if is_root { origin_x } else { 0.0 },
-            y: -bone.y + if is_root { origin_y } else { 0.0 },
-            rotation: -bone.rotation,
-            scale: uniform_scale(sx, sy),
-        });
-    }
+    // Exact Spine runtime evaluation: setup pose with IK/Transform constraints and transformMode
+    // inheritance solved once for rest placement, then every timeline frame.
+    let origin = [f64::from(origin_x), f64::from(origin_y)];
+    let mut runtime = SpineRuntime::new(&skel);
+    let rest_worlds = runtime.setup_worlds();
+    let BakedPose { locals: rest_locals, local_affines: rest_affines } =
+        runtime.bake_current_pose(&rest_worlds, origin, &bone_ids);
+    let rest_world: Vec<Affine2> = rest_worlds
+        .iter()
+        .map(|world| spine_bake::world_to_open(world, origin))
+        .collect();
 
     // Surface atlas page PNG vs declared `size:` mismatches explicitly (e.g. wrong thumbnail copied next to atlas).
     if let Some(bundle) = &atlas_bundle {
@@ -2284,116 +2305,98 @@ fn import_spine(
         }
     }
 
-    let mut memo: Vec<Option<Affine2>> = vec![None; skel.bones.len()];
-    let rest_world: Vec<Affine2> = (0..skel.bones.len()).map(|i| bone_rest_world(i, &skel.bones, &local_rest, &mut memo)).collect();
-
     let mut skeleton_bones: Vec<BoneDef> = Vec::with_capacity(skel.bones.len());
     let mut source_map: BTreeMap<String, String> = BTreeMap::new();
+    let mut affine_bone_count = 0usize;
     for (i, bone) in skel.bones.iter().enumerate() {
+        let id = bone_ids[i].clone();
+        let rest = rest_locals.get(&id).copied().unwrap_or_default();
+        let rest_affine = rest_affines.get(&id).copied();
+        if rest_affine.is_some() {
+            affine_bone_count += 1;
+        }
         skeleton_bones.push(BoneDef {
-            id: bone_ids[i].clone(),
-            parent: bone.parent.map(|p| bone_ids[p].clone()),
-            rest: local_rest[i],
+            id: id.clone(),
+            parent: bone.parent.filter(|p| *p < skel.bones.len()).map(|p| bone_ids[p].clone()),
+            rest,
             pivot: [0.0, 0.0],
+            rest_affine,
         });
-        source_map.insert(format!("spine:bone:{}", bone.name), bone_ids[i].clone());
+        source_map.insert(format!("spine:bone:{}", bone.name), id);
+    }
+    let constraint_note = format!(
+        "Spine runtime baked per frame: {} IK + {} Transform constraints solved in official update-cache order; transformMode inheritance, per-axis/negative scale and shear are exact; {affine_bone_count} setup bone(s) use exact local affine overrides where uniform Transform cannot represent them",
+        skel.ik_constraints.len(),
+        skel.transform_constraints.len()
+    );
+    notes.push(constraint_note);
+    if skel.bones.iter().any(|b| b.skin_required)
+        || skel.ik_constraints.iter().any(|c| c.skin_required)
+        || skel.transform_constraints.iter().any(|c| c.skin_required)
+    {
+        notes.push("Spine skinRequired bones/constraints are treated as active (Open2D skeleton evaluates a single skin)".to_owned());
     }
 
-    if !skel.ik_constraints.is_empty() {
-        add_loss(&mut losses, "spine-constraints-not-solved", "Spine IK constraints", "skeleton", format!("{} IK constraints are not solved during LBS pose evaluation (bake target animation in Spine or apply Open2D IK separately)", skel.ik_constraints.len()));
-    }
-    if !skel.transform_constraints.is_empty() {
-        add_loss(&mut losses, "spine-constraints-not-solved", "Spine Transform constraints", "skeleton", format!("{} Transform constraints not evaluated", skel.transform_constraints.len()));
-    }
     if !skel.path_constraints.is_empty() {
-        add_loss(&mut losses, "spine-constraints-not-solved", "Spine Path constraints", "skeleton", format!("{} Path constraints not evaluated", skel.path_constraints.len()));
+        add_loss(&mut losses, "spine-path-constraints-not-solved", "Spine Path constraints", "skeleton", format!("{} Path constraints are not solved during pose evaluation", skel.path_constraints.len()));
     }
     if !skel.physics_constraints.is_empty() {
-        add_loss(&mut losses, "spine-physics-not-simulated", "Spine Physics constraints", "skeleton", format!("{} Physics constraints parsed in source model but not mapped to Open2D secondary tracks in batch 1", skel.physics_constraints.len()));
+        add_loss(&mut losses, "spine-physics-not-simulated", "Spine Physics constraints", "skeleton", format!("{} Physics constraints parsed in source model but not simulated (no secondary dynamics)", skel.physics_constraints.len()));
     }
 
+    let slot_count = skel.slots.len();
+    let slot_origin_opacity: Vec<f32> = skel.slots.iter().map(|slot| slot.color[3]).collect();
+    let mut slot_alpha_table: Vec<Vec<f32>> = (0..slot_count)
+        .map(|s| vec![slot_origin_opacity[s]; duration_frames as usize])
+        .collect();
+    let mut slot_rank_table: Vec<Vec<usize>> = (0..slot_count)
+        .map(|s| vec![s; duration_frames as usize])
+        .collect();
     let mut pose_keys: Vec<SkeletonPoseKey> = Vec::new();
+    let mut deform_tracks: Vec<BakedDeformTrack> = Vec::new();
     if let Some(anim) = selected_anim {
-        let mut noted_kinds = BTreeSet::new();
-        for tl in &anim.bone_timelines {
-            match tl.kind {
-                BoneTimelineKind::Shear | BoneTimelineKind::ShearX | BoneTimelineKind::ShearY => {
-                    if noted_kinds.insert("shear-timeline") {
-                        add_loss(&mut losses, "shear-timeline", "Spine shear timeline", &anim.name, "Shear timelines cannot be represented by Transform");
-                    }
-                }
-                BoneTimelineKind::Inherit => {
-                    if noted_kinds.insert("inherit-timeline") {
-                        add_loss(&mut losses, "inherit-timeline", "Spine inherit timeline", &anim.name, "Inherit timeline ignored; setup Normal inheritance kept");
-                    }
-                }
-                _ => {}
-            }
-        }
-        if !anim.ik_timelines.is_empty() || !anim.transform_timelines.is_empty() || !anim.path_timelines.is_empty() || !anim.physics_timelines.is_empty() {
-            add_loss(&mut losses, "constraint-timeline-unmapped", "Spine constraint timelines", &anim.name, format!("ik={} transform={} path={} physics={} timelines not evaluated on Open2D skeleton", anim.ik_timelines.len(), anim.transform_timelines.len(), anim.path_timelines.len(), anim.physics_timelines.len()));
-        }
-        if !anim.deform_timelines.is_empty() {
-            add_loss(&mut losses, "deform-timeline-unmapped", "Spine deform timelines", &anim.name, format!("{} vertex deform timelines parsed (exact curves in Boost) but Open2D MeshDef has no per-frame vertex offsets; static setup mesh rest positions retained", anim.deform_timelines.len()));
+        if !anim.path_timelines.is_empty() || !anim.physics_timelines.is_empty() {
+            add_loss(&mut losses, "constraint-timeline-unmapped", "Spine constraint timelines", &anim.name, format!("path={} physics={} timeline(s) not evaluated on Open2D skeleton (IK/Transform timelines are baked)", anim.path_timelines.len(), anim.physics_timelines.len()));
         }
         if !anim.sequence_timelines.is_empty() {
             add_loss(&mut losses, "sequence-timeline-unmapped", "Spine sequence timelines", &anim.name, format!("{} sequence frame timelines not mapped in batch 1", anim.sequence_timelines.len()));
         }
-        let non_attach_slot_tl = anim.slot_timelines.iter().filter(|t| t.kind != "attachment").count();
-        if non_attach_slot_tl > 0 {
-            add_loss(&mut losses, "slot-color-timeline", "Spine slot rgba/rgb/alpha timelines", &anim.name, format!("{non_attach_slot_tl} color/alpha timelines approximated by static slot setup alpha opacity"));
+        let tint_count = spine_bake::has_rgb_tint_timelines(anim);
+        if tint_count > 0 {
+            add_loss(&mut losses, "slot-rgb-tint-ignored", "Spine slot RGB timelines", &anim.name, format!("{tint_count} slot color timeline(s) animate RGB tint; Open2D layers drive the animated alpha only (RGB multiply not represented)"));
         }
-        if !anim.draw_order.is_empty() {
-            add_loss(&mut losses, "draw-order-static", "Spine draw order timeline", &anim.name, "Layer draw order fixed at setup slot draw order; dynamic draw-order offsets not applied");
-        }
-
         for frame in 0..duration_frames {
             let time = frame as f32 / fps as f32;
-            let mut locals = BTreeMap::new();
-            for (i, bone) in skel.bones.iter().enumerate() {
-                let mut dx = 0.0_f32;
-                let mut dy = 0.0_f32;
-                let mut drot = 0.0_f32;
-                let mut sx_mul = 1.0_f32;
-                let mut sy_mul = 1.0_f32;
-                for tl in anim.bone_timelines.iter().filter(|t| t.bone_index == i) {
-                    let vals = sample_curve_frames(&tl.frames, time, tl.kind.value_count());
-                    let v0 = vals.first().copied().unwrap_or(0.0);
-                    let v1 = vals.get(1).copied().unwrap_or(0.0);
-                    match tl.kind {
-                        BoneTimelineKind::Rotate => drot += v0,
-                        BoneTimelineKind::Translate => { dx += v0; dy += v1; }
-                        BoneTimelineKind::TranslateX => { dx += v0; }
-                        BoneTimelineKind::TranslateY => { dy += v0; }
-                        BoneTimelineKind::Scale => { sx_mul *= v0; sy_mul *= v1; }
-                        BoneTimelineKind::ScaleX => { sx_mul *= v0; }
-                        BoneTimelineKind::ScaleY => { sy_mul *= v1; }
-                        BoneTimelineKind::Shear | BoneTimelineKind::ShearX | BoneTimelineKind::ShearY | BoneTimelineKind::Inherit => {}
-                    }
-                }
-                let base_scale = local_rest[i].scale;
-                if (sx_mul - sy_mul).abs() > 1e-4 && noted_kinds.insert("non-uniform-scale-timeline") {
-                    add_loss(&mut losses, "non-uniform-scale-timeline", "Spine scale timeline", &bone.name, "Non-uniform animated scaleX/scaleY approximated by averaged uniform scale");
-                }
-                let is_root = bone.parent.is_none();
-                locals.insert(bone_ids[i].clone(), Transform {
-                    x: bone.x + dx + if is_root { origin_x } else { 0.0 },
-                    y: -(bone.y + dy) + if is_root { origin_y } else { 0.0 },
-                    rotation: -(bone.rotation + drot),
-                    scale: if (sx_mul - 1.0).abs() < 1e-6 && (sy_mul - 1.0).abs() < 1e-6 {
-                        base_scale
-                    } else {
-                        uniform_scale(bone.scale_x * sx_mul, bone.scale_y * sy_mul).max(1e-3)
-                    },
-                });
-            }
+            let worlds = runtime.frame_worlds(anim, time);
+            let BakedPose { locals, local_affines } = runtime.bake_current_pose(&worlds, origin, &bone_ids);
             pose_keys.push(SkeletonPoseKey {
                 frame,
                 name: if frame == 0 { Some(anim.name.clone()) } else { None },
                 locals,
+                local_affines,
             });
+            let ranks = spine_bake::slot_ranks_at(&skel, Some(anim), time);
+            for s in 0..slot_count {
+                slot_alpha_table[s][frame as usize] = spine_bake::slot_alpha_at(&skel, Some(anim), s, time);
+                slot_rank_table[s][frame as usize] = ranks.get(s).copied().unwrap_or(s);
+            }
+        }
+        let outcome = spine_bake::bake_deform_tracks(&skel, anim, &rest_world, fps as f32, duration_frames);
+        deform_tracks = outcome.tracks;
+        if outcome.unresolved > 0 {
+            add_loss(&mut losses, "deform-timeline-unmapped", "Spine deform timelines", &anim.name, format!("{} of {} deform timeline(s) target non-mesh attachments or unresolved skin entries; no FFD track emitted for them", outcome.unresolved, anim.deform_timelines.len()));
+        }
+        if !deform_tracks.is_empty() {
+            notes.push(format!("Spine FFD: {} mesh deform track(s) baked from {} deform timeline(s) into `deform` layer deformers (offsets mapped through rest bone transforms into component space)", deform_tracks.len(), anim.deform_timelines.len()));
+        }
+        if outcome.static_tracks > 0 {
+            notes.push(format!("Spine FFD: {} deform timeline(s) resolved to mesh attachments but produced no vertex displacement on the sampled {fps} fps frame grid (transient keys shorter than one frame or zero offsets)", outcome.static_tracks));
         }
     }
+    let deform_lookup: BTreeMap<(usize, String), Vec<MeshDeformKey>> = deform_tracks
+        .into_iter()
+        .map(|track| ((track.slot_index, track.attachment_name), track.keys))
+        .collect();
 
     let mut frame_keys: Vec<Vec<Option<String>>> = vec![Vec::new(); skel.slots.len()];
     for (s_idx, slot) in skel.slots.iter().enumerate() {
@@ -2421,16 +2424,8 @@ fn import_spine(
         frame_keys[s_idx] = keys;
     }
 
-    let mut draw_rank: Vec<usize> = (0..skel.slots.len()).collect();
-    if let Some(anim) = selected_anim
-        && let Some(first) = anim.draw_order.first()
-        && first.draw_order.len() == skel.slots.len()
-        && first.draw_order.iter().all(|s| *s < skel.slots.len())
-    {
-        for (rank, &s_idx) in first.draw_order.iter().enumerate() {
-            draw_rank[s_idx] = rank;
-        }
-    }
+    // Static draw order = setup slot order; dynamic draw-order keys are emitted per layer below.
+    let draw_rank: Vec<usize> = (0..skel.slots.len()).collect();
 
     let mut elements: Vec<Element> = Vec::new();
     let mut layers: Vec<Layer> = Vec::new();
@@ -2505,11 +2500,48 @@ fn import_spine(
                     continue;
                 }
             };
+            let att_alpha = match attachment {
+                SpineAttachment::Region { color, .. } => color[3],
+                SpineAttachment::Mesh(m) => m.color[3],
+                _ => 1.0,
+            };
+            // Per-frame slot alpha (attachment alpha x animated slot alpha) -> layer opacity keys.
+            let mut opacity_keys: Vec<OpacityKey> = Vec::new();
+            let mut order_keys: Vec<OrderKey> = Vec::new();
+            if selected_anim.is_some() {
+                let static_opacity = display_alpha.clamp(0.0, 1.0);
+                let effective: Vec<f32> = (0..duration_frames as usize)
+                    .map(|f| (att_alpha * slot_alpha_table[s_idx][f]).clamp(0.0, 1.0))
+                    .collect();
+                if effective.iter().any(|v| (v - static_opacity).abs() > 1e-4) {
+                    let mut prev: Option<f32> = None;
+                    for (f, &value) in effective.iter().enumerate() {
+                        if prev.is_none_or(|last| (value - last).abs() > 1e-4) {
+                            opacity_keys.push(OpacityKey { frame: f as u32, opacity: value });
+                            prev = Some(value);
+                        }
+                    }
+                }
+                let orders: Vec<i32> = (0..duration_frames as usize)
+                    .map(|f| slot_rank_table[s_idx][f] as i32 * 256 + sub_index)
+                    .collect();
+                let static_order = draw_rank[s_idx] as i32 * 256 + sub_index;
+                if orders.iter().any(|&value| value != static_order) {
+                    let mut prev: Option<i32> = None;
+                    for (f, &value) in orders.iter().enumerate() {
+                        if prev != Some(value) {
+                            order_keys.push(OrderKey { frame: f as u32, order: value });
+                            prev = Some(value);
+                        }
+                    }
+                }
+            }
+            let deform_keys = deform_lookup.get(&(s_idx, key.clone())).cloned();
 
             let mut loose_hit: Option<(u32, u32, Vec<u8>)> = None;
             let asset_id: String;
             if let Some(bundle) = &atlas_bundle {
-                let found_region = bundle.atlas.find_region(&texture_path).or_else(|| bundle.atlas.find_region(key));
+                let found_region = resolve_spine_region(&bundle.atlas, &[texture_path.as_str(), key.as_str()]);
                 if let Some((page, region)) = found_region {
                     let cache_key = (page.name.clone(), region.name.clone());
                     if let Some(existing_id) = region_asset_cache.get(&cache_key) {
@@ -2600,6 +2632,9 @@ fn import_spine(
                 display_alpha,
                 draw_rank[s_idx],
                 sub_index,
+                opacity_keys,
+                order_keys,
+                deform_keys,
             );
             source_map.insert(format!("spine:attachment:{}:{}", slot.name, key), layer_id.clone());
             source_map.entry(format!("spine:slot:{}", slot.name)).or_insert_with(|| layer_id);
@@ -2651,9 +2686,9 @@ fn import_spine(
     let placeholder_count = losses.iter().filter(|l| l.code == "placeholder-texture").count();
     if !project.components[root_index].layers.is_empty() && placeholder_count == 0 {
         achieved.push("F1");
-        let pose_approx = losses.iter().any(|l| matches!(l.code.as_str(), "spine-constraints-not-solved" | "transform-mode-inherit" | "negative-scale-reflection" | "shear-unsupported" | "non-uniform-scale"));
+        let pose_approx = losses.iter().any(|l| matches!(l.code.as_str(), "spine-path-constraints-not-solved" | "spine-physics-not-simulated" | "constraint-timeline-unmapped" | "slot-rgb-tint-ignored" | "deform-timeline-unmapped"));
         if pose_approx {
-            notes.push("F1 scope: all drawable layers have non-placeholder textures and render cleanly; pose placement uses Open2D LBS without unsolved Spine constraints/transformMode inheritance/reflection/shear (see those loss codes), so limb positions may differ from the official Spine runtime".to_owned());
+            notes.push("F1 scope: drawable layers have non-placeholder textures and render cleanly; IK/Transform constraints, transformMode inheritance, shear, per-axis/reflected scale, slot alpha, draw order and FFD deform are baked per frame, while Path/Physics constraints, RGB tint and unresolved deform timelines are not represented (see those loss codes)".to_owned());
         }
     } else if !project.components[root_index].layers.is_empty() {
         notes.push(format!("F1 static pixel restoration not claimed: {placeholder_count} layer(s) still use 1x1 magenta placeholder textures (see placeholder-texture losses); F4 roundtrip refers to the emitted Open2D project, not missing source pixels"));

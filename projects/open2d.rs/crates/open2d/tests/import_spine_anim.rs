@@ -1,0 +1,425 @@
+//! Acceptance tests for Spine constraint solving and timeline baking (A0/A1):
+//! IK + transform constraints, shear / non-uniform scale rest affines, mesh FFD
+//! deform keys, slot alpha tracks and dynamic draw order.
+
+use std::collections::BTreeMap;
+
+use open2d::import::{ImportAssetRequest, encode_base64, import_asset};
+use open2d::skeleton::evaluate_skeleton_at;
+use open2d::{Element, LayerDeformer, render_frame};
+use serde_json::{Value, json};
+
+fn make_png_page(w: u32, h: u32) -> Vec<u8> {
+    let mut rgba = vec![0_u8; (w * h * 4) as usize];
+    for y in 0..h {
+        for x in 0..w {
+            let idx = ((y * w + x) * 4) as usize;
+            if x < w / 2 {
+                rgba[idx..idx + 4].copy_from_slice(&[230, 30, 30, 255]);
+            } else {
+                rgba[idx..idx + 4].copy_from_slice(&[30, 40, 230, 255]);
+            }
+        }
+    }
+    media_codec::encode_png(w, h, &rgba).expect("encode png")
+}
+
+fn atlas_text() -> &'static str {
+    "\
+page.png
+size: 32, 32
+format: RGBA8888
+filter: Linear, Linear
+repeat: none
+pma: false
+quad
+  bounds: 0, 0, 16, 16
+meshTex
+  bounds: 16, 0, 16, 16
+quadAlt
+  bounds: 0, 0, 16, 16
+"
+}
+
+fn rig_json() -> Value {
+    json!({
+        "skeleton": { "spine": "4.1.24", "x": -100, "y": -100, "width": 200, "height": 200, "fps": 30 },
+        "bones": [
+            { "name": "root" },
+            { "name": "upper", "parent": "root", "length": 50 },
+            { "name": "lower", "parent": "upper", "x": 50, "length": 50 },
+            { "name": "target", "parent": "root", "x": 50, "y": 60 },
+            { "name": "target2", "parent": "root", "x": 25, "y": 40 },
+            { "name": "follower", "parent": "root", "x": 0, "y": 30 },
+            { "name": "sheared", "parent": "root", "x": -40, "y": 0, "shearX": 25, "scaleX": 1.5, "scaleY": 0.7 }
+        ],
+        "ik": [
+            { "name": "armIk", "order": 1, "bones": ["upper", "lower"], "target": "target", "bendPositive": true, "mix": 1 }
+        ],
+        "transform": [
+            { "name": "follow", "order": 2, "bones": ["follower"], "target": "target2", "mixRotate": 1, "mixX": 1, "mixY": 1, "mixScaleX": 0, "mixScaleY": 0, "mixShearY": 0 }
+        ],
+        "slots": [
+            { "name": "slotMesh", "bone": "upper", "attachment": "mMesh" },
+            { "name": "slotQuad", "bone": "root", "attachment": "q" },
+            { "name": "slotTop", "bone": "root", "attachment": "t", "color": "ffffffff" }
+        ],
+        "skins": [
+            {
+                "name": "default",
+                "attachments": {
+                    "slotMesh": {
+                        "mMesh": {
+                            "type": "mesh",
+                            "path": "meshTex",
+                            "width": 16,
+                            "height": 16,
+                            "vertexCount": 4,
+                            "uvs": [0, 0, 1, 0, 1, 1, 0, 1],
+                            "triangles": [0, 1, 2, 0, 2, 3],
+                            "vertices": [-8, -8, 8, -8, 8, 8, -8, 8],
+                            "hull": 4
+                        }
+                    },
+                    "slotQuad": {
+                        "q": { "type": "region", "path": "quad", "width": 16, "height": 16 },
+                        "qAlt": { "type": "region", "path": "quadAlt", "width": 16, "height": 16, "x": 20 }
+                    },
+                    "slotTop": {
+                        "t": { "type": "region", "path": "quad", "width": 16, "height": 16, "x": 0, "y": 24 }
+                    }
+                }
+            }
+        ],
+        "animations": {
+            "act": {
+                "bones": {
+                    "target": {
+                        "translate": [
+                            { "time": 0, "x": 0, "y": 0 },
+                            { "time": 0.5, "x": 40, "y": -60 }
+                        ]
+                    },
+                    "sheared": {
+                        "scale": [
+                            { "time": 0, "x": 1, "y": 1 },
+                            { "time": 0.5, "x": 2, "y": 0.5 }
+                        ],
+                        "shear": [
+                            { "time": 0, "x": 0, "y": 0 },
+                            { "time": 0.5, "x": 30, "y": 10 }
+                        ]
+                    }
+                },
+                "slots": {
+                    "slotMesh": {
+                        "alpha": [
+                            { "time": 0, "value": 1 },
+                            { "time": 0.5, "value": 0.25 }
+                        ]
+                    },
+                    "slotQuad": {
+                        "attachment": [
+                            { "time": 0, "name": "q" },
+                            { "time": 0.25, "name": "qAlt" }
+                        ]
+                    }
+                },
+                "attachments": {
+                    "default": {
+                        "slotMesh": {
+                            "mMesh": {
+                                "deform": [
+                                    { "time": 0, "offset": 4, "vertices": [0, 0] },
+                                    { "time": 0.5, "offset": 4, "vertices": [6, 4] }
+                                ]
+                            }
+                        }
+                    }
+                },
+                "drawOrder": [
+                    { "time": 0, "offsets": [{ "slot": "slotQuad", "offset": -1 }] },
+                    { "time": 0.5 }
+                ]
+            }
+        }
+    })
+}
+
+fn import_rig(val: &Value, fps: u32, frames: u32) -> open2d::import::ImportAssetResult {
+    let text = serde_json::to_string(val).unwrap();
+    let mut resources = BTreeMap::new();
+    resources.insert("rig.atlas".to_owned(), encode_base64(atlas_text().as_bytes()));
+    resources.insert("page.png".to_owned(), encode_base64(&make_png_page(32, 32)));
+    let req = ImportAssetRequest {
+        name: Some("rig.json".to_owned()),
+        bytes_base64: Some(encode_base64(text.as_bytes())),
+        resources_base64: resources,
+        animation: Some("act".to_owned()),
+        width: Some(200),
+        height: Some(200),
+        fps: Some(fps),
+        duration_frames: Some(frames),
+        ..ImportAssetRequest::default()
+    };
+    import_asset(&req).expect("spine import")
+}
+
+fn loss_codes(res: &open2d::import::ImportAssetResult) -> Vec<String> {
+    res.report.losses.iter().map(|l| l.code.clone()).collect()
+}
+
+#[test]
+fn spine_constraints_deform_alpha_and_draw_order_are_baked() {
+    let res = import_rig(&rig_json(), 30, 20);
+    let losses = loss_codes(&res);
+    for code in [
+        "spine-constraints-not-solved",
+        "transform-mode-inherit",
+        "negative-scale-reflection",
+        "shear-unsupported",
+        "non-uniform-scale",
+        "non-uniform-scale-timeline",
+        "shear-timeline",
+        "inherit-timeline",
+        "slot-color-timeline",
+        "draw-order-static",
+        "deform-timeline-unmapped",
+    ] {
+        assert!(!losses.iter().any(|l| l == code), "constant/now-supported loss `{code}` must be gone: {losses:?}");
+    }
+    let comp = &res.project.components[0];
+    let skel = comp.skeleton.as_ref().expect("skeleton");
+    assert_eq!(skel.bones.len(), 7);
+    // 20 frames baked from the 0.5s animation plus held tail.
+    assert_eq!(skel.pose_keys.len(), 20, "pose keys: {}", skel.pose_keys.len());
+    assert!(skel.pose_keys.iter().any(|k| k.name.as_deref() == Some("act")));
+
+    // Shear + non-uniform setup scale cannot be represented by Transform alone.
+    let sheared = skel.bones.iter().find(|b| b.id == "sheared").expect("sheared bone");
+    assert!(sheared.rest_affine.is_some(), "sheared rest bone carries a local affine");
+    assert!(skel.bones.iter().find(|b| b.id == "follower").expect("follower").rest_affine.is_none());
+    // Shear/scale timeline reaches the baked pose affines.
+    let late = skel.pose_keys.iter().rev().find(|k| k.frame == 18).expect("frame 18 pose key");
+    assert!(late.local_affines.contains_key("sheared"), "sheared affine at frame 18: {:?}", late.local_affines.keys().collect::<Vec<_>>());
+    let aff = late.local_affines["sheared"];
+    // Spine 4.1: scale timelines multiply setup scale, shear timelines add to setup shear.
+    // Final keys: scaleX = 1.5 * 2 = 3.0, scaleY = 0.7 * 0.5 = 0.35, shearX = 25 + 30 = 55, shearY = 0 + 10 = 10.
+    // Open2D affine is J * W * J: a = A, b = -C, c = -B, d = D with
+    // A = cos(rot+shearX)*scaleX, B = cos(rot+90+shearY)*scaleY, C = sin(rot+shearX)*scaleX, D = sin(rot+90+shearY)*scaleY.
+    let (sx_final, sy_final) = (3.0_f32, 0.35_f32);
+    let shx = 55.0_f32.to_radians();
+    let shy = 100.0_f32.to_radians();
+    let want = [
+        sx_final * shx.cos(),
+        -sx_final * shx.sin(),
+        -sy_final * shy.cos(),
+        sy_final * shy.sin(),
+    ];
+    for (i, (got, expect)) in aff[..4].iter().zip(want.iter()).enumerate() {
+        assert!((got - expect).abs() < 1e-3, "aff[{i}] = {got}, want {expect} (full {:?})", &aff[..4]);
+    }
+
+    // IK: lower tip reaches the target bone's world position on every evaluated frame.
+    let distance = |a: [f32; 2], b: [f32; 2]| ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2)).sqrt();
+    let mut tip_positions = Vec::new();
+    for frame in [0_u32, 7, 15, 19] {
+        let (_, evaluated, _) = evaluate_skeleton_at(skel, frame).expect("evaluate skeleton");
+        let upper_origin = evaluated.bone("upper").unwrap().world_affine().apply([0.0, 0.0]);
+        let target_origin = evaluated.bone("target").unwrap().world_affine().apply([0.0, 0.0]);
+        let tip = evaluated.bone("lower").unwrap().world_affine().apply([50.0, 0.0]);
+        let reach = distance(tip, upper_origin);
+        let want = distance(target_origin, upper_origin);
+        assert!((reach - want).abs() < 0.05, "frame {frame}: IK reach {reach} vs target distance {want}");
+        // Transform constraint: follower world origin tracks target2 world origin.
+        let follower_origin = evaluated.bone("follower").unwrap().world_affine().apply([0.0, 0.0]);
+        let t2 = evaluated.bone("target2").unwrap().world_affine().apply([0.0, 0.0]);
+        assert!(distance(follower_origin, t2) < 0.05, "frame {frame}: follower {follower_origin:?} vs target2 {t2:?}");
+        tip_positions.push(tip);
+    }
+    assert!(distance(tip_positions[0], tip_positions[2]) > 5.0, "IK tip moves as the target animates: {tip_positions:?}");
+    assert!(distance(tip_positions[2], tip_positions[3]) < 1e-3, "IK holds after the last target key");
+
+    // Layers: slotQuad two attachments + slotMesh + slotTop.
+    assert_eq!(comp.layers.len(), 4, "layers: {:?}", comp.layers.iter().map(|l| (&l.id, l.order)).collect::<Vec<_>>());
+    let mesh_layer = comp.layers.iter().find(|l| l.id.contains("slotMesh")).expect("mesh layer");
+    assert_eq!(mesh_layer.deformers.len(), 3, "Mesh + Deform + Skin; got {:?}", mesh_layer.deformers.len());
+    let deform_keys = match &mesh_layer.deformers[1] {
+        LayerDeformer::Deform { keys } => keys,
+        other => panic!("expected deform deformer, got {other:?}"),
+    };
+    assert!(!deform_keys.is_empty(), "mesh deform keys baked");
+    let last_deform = deform_keys.last().unwrap();
+    assert_eq!(last_deform.offsets.len(), 4);
+    // Deform offsets live in the same rest-bone working frame as the imported mesh vertices:
+    // Spine mesh-local (6, 4) y-flipped into Open2D then mapped through the slot bone's rest pose
+    // (the setup IK bends `upper`, and mesh vertices + offsets share that rest frame).
+    let upper_rest = skel.bones.iter().find(|b| b.id == "upper").unwrap().rest.to_affine();
+    let want_offset = upper_rest.apply([6.0, -4.0]);
+    let got = last_deform.offsets[2];
+    assert!((got[0] - want_offset[0]).abs() < 1e-3 && (got[1] - want_offset[1]).abs() < 1e-3, "vertex 2 offset {got:?}, want {want_offset:?}");
+
+    // Slot alpha keys on the mesh layer descend from 1.0 towards 0.25.
+    assert!(mesh_layer.opacity_keys.len() >= 2, "opacity keys: {:?}", mesh_layer.opacity_keys);
+    let first_alpha = mesh_layer.opacity_keys.first().unwrap().opacity;
+    let last_alpha = mesh_layer.opacity_keys.last().unwrap().opacity;
+    assert!((first_alpha - 1.0).abs() < 1e-3, "first alpha {first_alpha}");
+    assert!((last_alpha - 0.25).abs() < 1e-3, "last alpha {last_alpha}");
+
+    // Draw order: slotQuad moves before slotMesh at frame 0, restored at frame 15.
+    let quad_layers: Vec<_> = comp.layers.iter().filter(|l| l.name.starts_with("slotQuad")).collect();
+    assert_eq!(quad_layers.len(), 2);
+    for layer in &quad_layers {
+        assert!(!layer.order_keys.is_empty(), "quad layer carries dynamic order keys");
+        let at0 = layer.order_keys.iter().rev().find(|k| k.frame <= 0).map(|k| k.order);
+        let at15 = layer.order_keys.iter().rev().find(|k| k.frame <= 15).map(|k| k.order);
+        assert!(at0.is_some() && at15.is_some(), "order keys cover frame 0 and 15: {:?}", layer.order_keys);
+        assert_ne!(at0, at15, "draw order swaps back when the override ends");
+    }
+    let mesh_rank0 = mesh_layer.order_keys.iter().rev().find(|k| k.frame <= 0).map(|k| k.order).unwrap_or(mesh_layer.order);
+    let quad_rank0 = quad_layers[0].order_keys.iter().rev().find(|k| k.frame <= 0).unwrap().order;
+    assert!(quad_rank0 < mesh_rank0, "frame 0: slotQuad ({quad_rank0}) draws before slotMesh ({mesh_rank0})");
+    let quad_rank15 = quad_layers[0].order_keys.iter().rev().find(|k| k.frame <= 15).unwrap().order;
+    let mesh_rank15 = mesh_layer.order_keys.iter().rev().find(|k| k.frame <= 15).map(|k| k.order).unwrap_or(mesh_layer.order);
+    assert!(quad_rank15 > mesh_rank15, "frame 15: setup order restored, slotQuad ({quad_rank15}) after slotMesh ({mesh_rank15})");
+
+    // Render sanity and roundtrip pixel identity.
+    let f0 = render_frame(&res.project, 0).expect("render 0");
+    let f15 = render_frame(&res.project, 15).expect("render 15");
+    assert!(f0.pixels.chunks_exact(4).any(|p| p[3] > 200), "frame 0 paints opaque pixels");
+    let f15_translucent = f15.pixels.chunks_exact(4).any(|p| p[3] > 0 && p[3] < 255);
+    assert!(f15_translucent, "frame 15 slot alpha 0.25 yields translucent pixels from the mesh layer");
+    assert_ne!(f0.pixels, f15.pixels);
+    let reopened = open2d::Project::open(&res.project.save().unwrap()).expect("reopen");
+    assert_eq!(render_frame(&reopened, 0).unwrap().pixels, f0.pixels);
+    assert_eq!(render_frame(&reopened, 15).unwrap().pixels, f15.pixels);
+}
+
+#[test]
+fn spine_transient_deform_is_reported_as_note_not_loss() {
+    let mut val = rig_json();
+    // Displacement only exists between sampled frames 18 (0.6s) and 19 (0.6333s).
+    val["animations"]["act"]["attachments"]["default"]["slotMesh"]["mMesh"]["deform"] = json!([
+        { "time": 0.61, "offset": 4, "vertices": [9, 9] },
+        { "time": 0.62, "offset": 4, "vertices": [0, 0] }
+    ]);
+    let res = import_rig(&val, 30, 20);
+    let losses = loss_codes(&res);
+    assert!(!losses.iter().any(|l| l == "deform-timeline-unmapped"), "static deform track is not a loss: {losses:?}");
+    assert!(
+        res.report.notes.iter().any(|n| n.contains("Spine FFD") && n.contains("no vertex displacement")),
+        "notes explain the static deform track: {:?}",
+        res.report.notes
+    );
+    let comp = &res.project.components[0];
+    let mesh_layer = comp.layers.iter().find(|l| l.id.contains("slotMesh")).expect("mesh layer");
+    assert_eq!(mesh_layer.deformers.len(), 2, "no empty deform deformer is emitted");
+}
+
+// ---------------------------------------------------------------------------
+// A2: atlas region fallback resolution
+// ---------------------------------------------------------------------------
+
+fn region_rig_json() -> Value {
+    json!({
+        "skeleton": { "spine": "4.1.24", "x": 0, "y": 0, "width": 64, "height": 64, "fps": 30 },
+        "bones": [{ "name": "root" }],
+        "slots": [
+            { "name": "s1", "bone": "root", "attachment": "r1" },
+            { "name": "s2", "bone": "root", "attachment": "r2" }
+        ],
+        "skins": [{
+            "name": "default",
+            "attachments": {
+                "s1": { "r1": { "type": "region", "path": "sub/quad", "width": 16, "height": 16 } },
+                "s2": { "r2": { "type": "region", "path": "deep/meshTex", "width": 16, "height": 16 } }
+            }
+        }],
+        "animations": { "idle": {} }
+    })
+}
+
+fn import_with_atlas(val: &Value, atlas: &str, strict: bool) -> Result<open2d::import::ImportAssetResult, open2d::Open2dError> {
+    let text = serde_json::to_string(val).unwrap();
+    let mut resources = BTreeMap::new();
+    resources.insert("rig.atlas".to_owned(), encode_base64(atlas.as_bytes()));
+    resources.insert("page.png".to_owned(), encode_base64(&make_png_page(32, 32)));
+    let req = ImportAssetRequest {
+        name: Some("rig.json".to_owned()),
+        bytes_base64: Some(encode_base64(text.as_bytes())),
+        resources_base64: resources,
+        strict,
+        width: Some(64),
+        height: Some(64),
+        ..ImportAssetRequest::default()
+    };
+    import_asset(&req)
+}
+
+#[test]
+fn spine_atlas_region_fallback_matches_unique_tail_or_path_suffix() {
+    let atlas = "\
+page.png
+size: 32, 32
+format: RGBA8888
+filter: Linear, Linear
+repeat: none
+pma: false
+quad
+  bounds: 0, 0, 16, 16
+pack/deep/meshTex
+  bounds: 16, 0, 16, 16
+";
+    let res = import_with_atlas(&region_rig_json(), atlas, true).expect("strict import resolves fallback regions");
+    let losses = loss_codes(&res);
+    assert!(!losses.iter().any(|l| l == "placeholder-texture"), "fallback regions resolve, losses: {losses:?}");
+    let comp = &res.project.components[0];
+    assert_eq!(comp.layers.len(), 2);
+    // Both attachments got real 16x16 crops from the atlas page, not 1x1 placeholders.
+    let tex_assets: Vec<_> = res.project.assets.iter().filter(|a| a.id.starts_with("spine-tex-")).collect();
+    assert_eq!(tex_assets.len(), 2, "one bitmap per resolved region");
+    for asset in &tex_assets {
+        assert_eq!((asset.width, asset.height), (16, 16), "asset {} is a real crop", asset.id);
+        assert!(asset.rgba.len() == 16 * 16 * 4);
+        assert!(asset.rgba.chunks_exact(4).any(|p| p[3] == 255), "crop has opaque pixels");
+    }
+}
+
+#[test]
+fn spine_atlas_ambiguous_basename_is_not_guessed() {
+    let atlas = "\
+page.png
+size: 32, 32
+format: RGBA8888
+filter: Linear, Linear
+repeat: none
+pma: false
+a/quad
+  bounds: 0, 0, 16, 16
+b/quad
+  bounds: 16, 0, 16, 16
+pack/deep/meshTex
+  bounds: 16, 0, 16, 16
+";
+    let res = import_with_atlas(&region_rig_json(), atlas, false).expect("non-strict import continues with placeholder");
+    let losses = loss_codes(&res);
+    assert!(losses.iter().any(|l| l == "placeholder-texture"), "ambiguous `sub/quad` must not pick a/quad or b/quad: {losses:?}");
+    // s1 is placeholder (1x1) while s2 still resolves uniquely.
+    let comp = &res.project.components[0];
+    assert_eq!(comp.layers.len(), 2);
+    let s1_layer = comp.layers.iter().find(|l| l.name.starts_with("s1")).expect("s1 layer");
+    let elem_id = s1_layer.frames.iter().find_map(|f| f.clone()).expect("s1 exposure");
+    let s1_asset = comp
+        .elements
+        .iter()
+        .find_map(|e| match e {
+            Element::Bitmap { id, asset, .. } if *id == elem_id => Some(asset.clone()),
+            _ => None,
+        })
+        .expect("s1 bitmap element");
+    let asset = res.project.assets.iter().find(|a| a.id == s1_asset).expect("s1 asset");
+    assert_eq!((asset.width, asset.height), (1, 1), "ambiguous region falls back to placeholder");
+    assert!(res.project.assets.iter().any(|a| a.width == 16 && a.height == 16), "s2 still resolved");
+    // Strict mode surfaces the ambiguity as an error instead of guessing.
+    assert!(import_with_atlas(&region_rig_json(), atlas, true).is_err(), "strict import rejects ambiguous region");
+}

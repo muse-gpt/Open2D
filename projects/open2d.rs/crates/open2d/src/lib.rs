@@ -125,6 +125,7 @@ pub mod runtime;
 pub mod secondary;
 pub mod session;
 pub mod skeleton;
+mod spine_bake;
 pub mod wardrobe;
 
 pub use command::execute;

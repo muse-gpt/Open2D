@@ -220,6 +220,16 @@ pub struct MeshDef {
     pub triangles: Vec<[u32; 3]>,
 }
 
+/// One sampled vertex-offset key of a `deform` deformer step.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MeshDeformKey {
+    /// Component-local start frame; holds until the next key.
+    pub frame: u32,
+    /// One `[dx, dy]` offset per mesh vertex in the mesh's working local coordinates.
+    pub offsets: Vec<[f32; 2]>,
+}
+
 /// One ordered step of a layer deformer stack.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "kebab-case", rename_all_fields = "camelCase")]
@@ -228,6 +238,13 @@ pub enum LayerDeformer {
     Mesh {
         /// UV mesh vertices and triangles.
         mesh: MeshDef,
+    },
+    /// Keyed per-vertex offsets (vertex deformation / FFD) applied after the mesh source
+    /// and before skinning; offsets live in the mesh's current working coordinates.
+    Deform {
+        /// Keys sorted by frame; the last key with `frame <= local frame` applies.
+        #[serde(default)]
+        keys: Vec<MeshDeformKey>,
     },
     /// Linear blend skinning for every current mesh vertex against the component skeleton.
     Skin {
@@ -949,6 +966,26 @@ impl Element {
     }
 }
 
+/// One sampled layer opacity key.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OpacityKey {
+    /// Component-local start frame; holds until the next key.
+    pub frame: u32,
+    /// Layer opacity in `0..=1` from this frame on.
+    pub opacity: f32,
+}
+
+/// One sampled layer draw-order key.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OrderKey {
+    /// Component-local start frame; holds until the next key.
+    pub frame: u32,
+    /// Layer base draw order from this frame on; lower numbers draw first.
+    pub order: i32,
+}
+
 /// One layer of a component timeline.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -970,6 +1007,12 @@ pub struct Layer {
     /// Layer opacity.
     #[serde(default = "default_one")]
     pub opacity: f32,
+    /// Sampled opacity overrides; the last key with `frame <= local frame` wins, otherwise `opacity` applies.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub opacity_keys: Vec<OpacityKey>,
+    /// Sampled draw-order overrides; the last key with `frame <= local frame` wins, otherwise `order`/draw slots apply.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub order_keys: Vec<OrderKey>,
     /// Optional keyed transform tween.
     #[serde(default)]
     pub tween: Option<Tween>,
@@ -999,6 +1042,8 @@ impl Default for Layer {
             frames: Vec::new(),
             transform: Transform::default(),
             opacity: 1.0,
+            opacity_keys: Vec::new(),
+            order_keys: Vec::new(),
             tween: None,
             mask: None,
             binding: None,
@@ -1741,6 +1786,44 @@ pub fn validate_stage<S: Stage + ?Sized>(stage: &S) -> Result<(), Open2dError> {
                     component.id, layer.id, error.message()
                 ))
             })?;
+            for window in layer.opacity_keys.windows(2) {
+                if window[0].frame >= window[1].frame {
+                    return Err(Open2dError::invalid_scene(format!(
+                        "layer `{}` in `{}` opacity keys must be ordered by strictly increasing frame",
+                        layer.id, component.id
+                    )));
+                }
+            }
+            for key in &layer.opacity_keys {
+                if key.frame >= component.duration_frames {
+                    return Err(Open2dError::invalid_scene(format!(
+                        "layer `{}` in `{}` opacity key frame {} is outside duration {}",
+                        layer.id, component.id, key.frame, component.duration_frames
+                    )));
+                }
+                if !key.opacity.is_finite() || key.opacity < 0.0 || key.opacity > 1.0 {
+                    return Err(Open2dError::invalid_scene(format!(
+                        "layer `{}` in `{}` opacity key at frame {} must be within 0..=1",
+                        layer.id, component.id, key.frame
+                    )));
+                }
+            }
+            for window in layer.order_keys.windows(2) {
+                if window[0].frame >= window[1].frame {
+                    return Err(Open2dError::invalid_scene(format!(
+                        "layer `{}` in `{}` order keys must be ordered by strictly increasing frame",
+                        layer.id, component.id
+                    )));
+                }
+            }
+            for key in &layer.order_keys {
+                if key.frame >= component.duration_frames {
+                    return Err(Open2dError::invalid_scene(format!(
+                        "layer `{}` in `{}` order key frame {} is outside duration {}",
+                        layer.id, component.id, key.frame, component.duration_frames
+                    )));
+                }
+            }
             for (frame, slot) in layer.frames.iter().enumerate() {
                 if let Some(element_id) = slot
                     && component.element(element_id).is_none()

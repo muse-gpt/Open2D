@@ -431,6 +431,26 @@ fn sampled_layer_transform(layer: &Layer, local_frame: u32) -> Transform {
     }
 }
 
+fn sampled_layer_opacity(layer: &Layer, local_frame: u32) -> f32 {
+    layer
+        .opacity_keys
+        .iter()
+        .rev()
+        .find(|key| key.frame <= local_frame)
+        .map(|key| key.opacity)
+        .unwrap_or(layer.opacity)
+}
+
+fn sampled_layer_order(component: &ComponentDef, layer: &Layer, local_frame: u32) -> i32 {
+    layer
+        .order_keys
+        .iter()
+        .rev()
+        .find(|key| key.frame <= local_frame)
+        .map(|key| key.order)
+        .unwrap_or_else(|| draw_slot_order(component, &layer.id, layer.order))
+}
+
 fn find_label(region_component: &ComponentDef, root: &ComponentDef, name: &str) -> Option<u32> {
     region_component
         .labels
@@ -758,8 +778,10 @@ fn collect_component<S: Stage + ?Sized>(
             Affine2::IDENTITY
         };
         let entry_affine = stage_affine.then(&bound_affine).then(&transform.to_affine());
-        let opacity = override_entry.and_then(|entry| entry.opacity).unwrap_or(layer.opacity);
-        let base_order = draw_slot_order(component, &layer.id, layer.order);
+        let opacity = override_entry
+            .and_then(|entry| entry.opacity)
+            .unwrap_or_else(|| sampled_layer_opacity(layer, local_frame));
+        let base_order = sampled_layer_order(component, layer, local_frame);
         let resolved_nodes: Vec<ResolvedNode> = parametric_layer
             .map(|entry| {
                 entry
@@ -796,6 +818,7 @@ fn collect_component<S: Stage + ?Sized>(
                 rest_bound: rest_bound_affine,
                 posed_bound: bound_affine,
                 stage_affine: &stage_affine,
+                local_frame,
             };
             Some(resolve_layer_mesh(&evaluation)?)
         }

@@ -660,7 +660,7 @@ pub(super) fn import_scml(
                 }
             }
         }
-        pose_keys.push(SkeletonPoseKey { frame: f as u32, name: None, locals: m });
+        pose_keys.push(SkeletonPoseKey { local_affines: BTreeMap::new(), frame: f as u32, name: None, locals: m });
     }
     let rest_locals = pose_keys[0].locals.clone();
     let rest_worlds = world_matrices(&ordered_ids, &parent_map, &rest_locals);
@@ -669,10 +669,10 @@ pub(super) fn import_scml(
     for &di in &topo {
         let (_, ref oid, _) = decl_bones[di];
         let parent_open = parent_map.get(oid).cloned().flatten();
-        bone_defs.push(BoneDef { id: oid.clone(), parent: parent_open, rest: rest_locals.get(oid).copied().unwrap_or_default(), pivot: [0.0, 0.0] });
+        bone_defs.push(BoneDef { rest_affine: None, id: oid.clone(), parent: parent_open, rest: rest_locals.get(oid).copied().unwrap_or_default(), pivot: [0.0, 0.0] });
     }
     for tr in &tracks {
-        bone_defs.push(BoneDef {
+        bone_defs.push(BoneDef { rest_affine: None,
             id: tr.sprite_bone_id.clone(),
             parent: tr.parent_open.clone(),
             rest: rest_locals.get(&tr.sprite_bone_id).copied().unwrap_or_default(),
@@ -740,7 +740,7 @@ pub(super) fn import_scml(
             let alpha = if alpha_n > 0 { alpha_sum / alpha_n as f32 } else { 1.0 };
             let layer_id = format!("scml-layer-{}-{}", ti, sub);
             let elem_id = format!("scml-elem-{}-{}", ti, sub);
-            push_mesh_layer(&mut elements, &mut layers, &layer_id, &elem_id, &aid, &slot_name, &slot_keys, &key, duration_frames, &mesh_def, &weights, alpha, ti, sub as i32);
+            push_mesh_layer(&mut elements, &mut layers, &layer_id, &elem_id, &aid, &slot_name, &slot_keys, &key, duration_frames, &mesh_def, &weights, alpha, ti, sub as i32, Vec::new(), Vec::new(), None);
         }
     }
 

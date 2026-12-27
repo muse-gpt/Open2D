@@ -47,11 +47,30 @@ export interface MeshDef {
     triangles?: [number, number, number][];
 }
 
+/** One FFD (free-form deform) vertex offset keyframe, offsets are relative to the rest mesh. */
+export interface MeshDeformKey {
+    frame: number;
+    offsets: [number, number][];
+}
+
 export type LayerDeformer =
     | { kind: 'mesh'; mesh: MeshDef }
+    | { kind: 'deform'; keys: MeshDeformKey[] }
     | { kind: 'skin'; weights?: BoneWeight[][] }
     | { kind: 'parametric'; grid?: boolean; nodes?: string[] }
     | { kind: 'transform'; transform?: TransformInput; pivot?: [number, number] };
+
+/** Per-frame slot opacity override (`0..=1`), holds until the next key. */
+export interface OpacityKey {
+    frame: number;
+    opacity: number;
+}
+
+/** Per-frame layer draw order, holds until the next key. */
+export interface OrderKey {
+    frame: number;
+    order: number;
+}
 
 export type WardrobeSlot =
     | 'back-hair'
@@ -80,11 +99,15 @@ export interface WardrobeSlotDef {
     transform?: TransformInput;
 }
 
+export type AffineTuple = [number, number, number, number, number, number];
+
 export interface BoneDef {
     id: string;
     parent?: string | null;
     rest?: TransformInput;
     pivot?: [number, number];
+    /** Exact rest local affine `[a, b, c, d, tx, ty]` used when uniform `Transform` cannot represent the bone (non-uniform/reflected scale, shear, constraint offsets). */
+    restAffine?: AffineTuple | null;
 }
 
 export interface AttachPointDef {
@@ -97,6 +120,8 @@ export interface SkeletonPoseKey {
     frame: number;
     name?: string | null;
     locals?: Record<string, TransformInput>;
+    /** Exact local affine overrides per bone id for bones whose local matrix is not an approximate uniform Transform. */
+    localAffines?: Record<string, AffineTuple>;
 }
 
 export interface BoneWeight {
@@ -410,6 +435,10 @@ export interface Layer {
     frames?: Array<string | null>;
     transform?: TransformInput;
     opacity?: number;
+    /** Per-frame opacity track; when present the sampled value replaces `opacity`. */
+    opacityKeys?: OpacityKey[];
+    /** Per-frame draw order track; when present the sampled value replaces `order`. */
+    orderKeys?: OrderKey[];
     tween?: Tween | null;
     mask?: Mask | null;
     binding?: LayerBinding | null;

@@ -524,7 +524,7 @@ pub(super) fn import_ora(
             width: w as f32,
             height: h as f32,
         });
-        layers.push(Layer {
+        layers.push(Layer { opacity_keys: Vec::new(), order_keys: Vec::new(),
             id: layer_id.clone(),
             name: name.to_owned(),
             order: rank_rev as i32,

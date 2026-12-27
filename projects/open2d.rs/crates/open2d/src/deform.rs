@@ -190,6 +190,34 @@ pub fn validate_layer_deformers(component: &ComponentDef, layer: &Layer) -> Resu
                 validate_transform(transform, "transform deformer")?;
                 finite_pair(*pivot, "transform deformer pivot")?;
             }
+            LayerDeformer::Deform { keys } => {
+                for window in keys.windows(2) {
+                    if window[0].frame >= window[1].frame {
+                        return Err(Open2dError::invalid_scene(
+                            "deform deformer keys must be ordered by strictly increasing frame",
+                        ));
+                    }
+                }
+                for key in keys {
+                    if key.frame >= component.duration_frames {
+                        return Err(Open2dError::invalid_scene(format!(
+                            "deform deformer key frame {} is outside duration {}",
+                            key.frame, component.duration_frames
+                        )));
+                    }
+                    if key.offsets.len() != mesh.vertices.len() {
+                        return Err(Open2dError::invalid_scene(format!(
+                            "deform deformer key at frame {} has {} offsets but the mesh has {} vertices",
+                            key.frame,
+                            key.offsets.len(),
+                            mesh.vertices.len()
+                        )));
+                    }
+                    for (vertex_index, offset) in key.offsets.iter().enumerate() {
+                        finite_pair(*offset, &format!("deform deformer key {} vertex {vertex_index} offset", key.frame))?;
+                    }
+                }
+            }
         }
     }
     Ok(())
@@ -213,6 +241,8 @@ pub(crate) struct MeshEvaluation<'a> {
     pub rest_bound: Affine2,
     pub posed_bound: Affine2,
     pub stage_affine: &'a Affine2,
+    /// Component-local frame used to sample the `deform` deformer keys.
+    pub local_frame: u32,
 }
 
 /// Evaluates the ordered deformer stack into stage-space vertices with UVs.
@@ -238,6 +268,21 @@ pub(crate) fn resolve_layer_mesh(input: &MeshEvaluation<'_>) -> Result<ResolvedU
                 let affine = deformer_affine(*transform, *pivot);
                 for point in &mut points {
                     *point = affine.apply(*point);
+                }
+            }
+            LayerDeformer::Deform { keys } => {
+                if let Some(key) = keys.iter().rev().find(|key| key.frame <= input.local_frame) {
+                    if key.offsets.len() != points.len() {
+                        return Err(Open2dError::invalid_scene(format!(
+                            "deform deformer has {} offsets but the mesh has {} vertices",
+                            key.offsets.len(),
+                            points.len()
+                        )));
+                    }
+                    for (point, offset) in points.iter_mut().zip(key.offsets.iter()) {
+                        point[0] += offset[0];
+                        point[1] += offset[1];
+                    }
                 }
             }
             LayerDeformer::Skin { weights } => {

@@ -266,7 +266,7 @@ pub(super) fn import_dragonbones(
         let id = sanitize_id(&format!("db-bone-{i}-{}", bone_names[i]));
         let parent_id = parent_raw[i].map(|p| bone_ids[p].clone());
         let local = Transform { x: lx, y: ly, rotation: rot, scale: uniform_scale(scx, scy) };
-        bone_defs.push(BoneDef { id: id.clone(), parent: parent_id, rest: local, pivot: [0.0, 0.0] });
+        bone_defs.push(BoneDef { rest_affine: None, id: id.clone(), parent: parent_id, rest: local, pivot: [0.0, 0.0] });
         bone_ids.push(id);
     }
     if inherit_approx {
@@ -548,7 +548,7 @@ pub(super) fn import_dragonbones(
             let layer_id = format!("db-layer-{si}-{di}");
             push_mesh_layer(
                 &mut elements, &mut layers, &layer_id, &elem_id, &asset_id, &sname, &slot_keys[si],
-                &key, duration_frames, &mesh_def, &weights, 1.0, si, di as i32,
+                &key, duration_frames, &mesh_def, &weights, 1.0, si, di as i32, Vec::new(), Vec::new(), None,
             );
             source_map.entry(format!("dragonbones:slot:{sname}")).or_insert(layer_id.clone());
             source_map.insert(format!("dragonbones:display:{sname}:{di}"), layer_id);
@@ -670,7 +670,7 @@ pub(super) fn import_dragonbones(
                     scale: rest.scale * uniform_scale(scx, scy),
                 });
             }
-            pose_keys.push(SkeletonPoseKey {
+            pose_keys.push(SkeletonPoseKey { local_affines: BTreeMap::new(),
                 frame: f,
                 name: if f == 0 { Some(v_str(anim, "name", "animation").to_owned()) } else { None },
                 locals,

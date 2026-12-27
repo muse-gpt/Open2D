@@ -51,6 +51,19 @@ fn validate_transform(transform: &Transform, label: &str) -> Result<(), Open2dEr
     Ok(())
 }
 
+fn validate_affine(matrix: [f32; 6], label: &str) -> Result<(), Open2dError> {
+    for (index, value) in matrix.iter().enumerate() {
+        finite(*value, &format!("{label} affine[{index}]"))?;
+    }
+    let determinant = matrix[0] * matrix[3] - matrix[1] * matrix[2];
+    if !determinant.is_finite() || determinant.abs() < EPSILON * EPSILON {
+        return Err(Open2dError::invalid_scene(format!(
+            "{label} matrix is not invertible: determinant {determinant}"
+        )));
+    }
+    Ok(())
+}
+
 /// One bone in a 2D skeleton: stable id, parent, rest local transform and
 /// pivot in bone-art coordinates.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -67,6 +80,10 @@ pub struct BoneDef {
     /// Joint pivot in bone-art coordinates.
     #[serde(default)]
     pub pivot: [f32; 2],
+    /// Exact rest local affine `[a, b, c, d, tx, ty]` used when the rest placement needs
+    /// per-axis scale, shear or reflection that `rest` cannot express; takes precedence over `rest`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rest_affine: Option<[f32; 6]>,
 }
 
 /// Rigid attach point defined on one bone.
@@ -89,6 +106,10 @@ pub struct SkeletonPose {
     /// Local transform overrides; unspecified bones use their rest transform.
     #[serde(default)]
     pub locals: BTreeMap<String, Transform>,
+    /// Exact local affine `[a, b, c, d, tx, ty]` overrides (per-axis scale, shear, reflection);
+    /// when a bone has an entry here it takes precedence over `locals` and the rest transform.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub local_affines: BTreeMap<String, [f32; 6]>,
 }
 
 /// One discrete pose key sampled in component-local frames.
@@ -103,6 +124,9 @@ pub struct SkeletonPoseKey {
     /// Local bone transform overrides for the pose.
     #[serde(default)]
     pub locals: BTreeMap<String, Transform>,
+    /// Exact local affine overrides for bones whose pose cannot be expressed by `locals`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub local_affines: BTreeMap<String, [f32; 6]>,
 }
 
 /// One bone contribution of a weighted vertex.
@@ -407,6 +431,9 @@ fn validate_bone_graph(skeleton: &SkeletonDef) -> Result<Vec<String>, Open2dErro
             return Err(Open2dError::invalid_scene(format!("duplicate bone id `{}`", bone.id)));
         }
         validate_transform(&bone.rest, &format!("bone `{}` rest", bone.id))?;
+        if let Some(matrix) = bone.rest_affine {
+            validate_affine(matrix, &format!("bone `{}` rest", bone.id))?;
+        }
         finite(bone.pivot[0], &format!("bone `{}` pivot x", bone.id))?;
         finite(bone.pivot[1], &format!("bone `{}` pivot y", bone.id))?;
     }
@@ -511,6 +538,15 @@ pub fn validate_skeleton(skeleton: &SkeletonDef, duration_frames: u32) -> Result
             }
             validate_transform(transform, &format!("pose bone `{bone_id}`"))?;
         }
+        for (bone_id, matrix) in &key.local_affines {
+            if !bone_ids.contains(bone_id.as_str()) {
+                return Err(Open2dError::invalid_scene(format!(
+                    "skeleton pose key at frame {} references unknown bone `{bone_id}`",
+                    key.frame
+                )));
+            }
+            validate_affine(*matrix, &format!("pose bone `{bone_id}`"))?;
+        }
     }
     Ok(())
 }
@@ -522,6 +558,12 @@ fn validate_pose(skeleton: &SkeletonDef, pose: &SkeletonPose) -> Result<(), Open
             return Err(Open2dError::invalid_scene(format!("pose references unknown bone `{bone_id}`")));
         }
         validate_transform(transform, &format!("pose bone `{bone_id}`"))?;
+    }
+    for (bone_id, matrix) in &pose.local_affines {
+        if !bone_ids.contains(bone_id.as_str()) {
+            return Err(Open2dError::invalid_scene(format!("pose references unknown bone `{bone_id}`")));
+        }
+        validate_affine(*matrix, &format!("pose bone `{bone_id}`"))?;
     }
     Ok(())
 }
@@ -559,14 +601,30 @@ pub fn evaluate_skeleton(
     let mut worlds: BTreeMap<&str, Affine2> = BTreeMap::new();
     for id in &order {
         let def = defs[id.as_str()];
-        let local = pose.and_then(|pose| pose.locals.get(&def.id)).copied().unwrap_or(def.rest);
+        let local_affine = match pose {
+            Some(pose) => {
+                if let Some(matrix) = pose.local_affines.get(&def.id) {
+                    matrix_affine(*matrix)
+                }
+                else if let Some(transform) = pose.locals.get(&def.id) {
+                    transform.to_affine()
+                }
+                else if let Some(matrix) = def.rest_affine {
+                    matrix_affine(matrix)
+                }
+                else {
+                    def.rest.to_affine()
+                }
+            }
+            None => def.rest_affine.map(matrix_affine).unwrap_or_else(|| def.rest.to_affine()),
+        };
         let parent_world = match &def.parent {
             Some(parent) => *worlds
                 .get(parent.as_str())
                 .ok_or_else(|| Open2dError::internal(format!("bone `{id}` evaluated before parent `{parent}`")))?,
             None => Affine2::IDENTITY,
         };
-        let world = parent_world.then(&local.to_affine());
+        let world = parent_world.then(&local_affine);
         worlds.insert(id.as_str(), world);
     }
     let mut bones = Vec::with_capacity(skeleton.bones.len());
@@ -602,7 +660,10 @@ pub fn evaluate_skeleton_at(
         .filter(|key| key.frame <= frame)
         .max_by_key(|key| key.frame)
         .cloned();
-    let pose = SkeletonPose { locals: key.as_ref().map(|key| key.locals.clone()).unwrap_or_default() };
+    let pose = SkeletonPose {
+        locals: key.as_ref().map(|key| key.locals.clone()).unwrap_or_default(),
+        local_affines: key.as_ref().map(|key| key.local_affines.clone()).unwrap_or_default(),
+    };
     let mut evaluated = evaluate_skeleton(skeleton, Some(&pose))?;
     evaluated.pose = key.as_ref().and_then(|key| key.name.clone());
     evaluated.pose_frame = key.as_ref().map(|key| key.frame);
@@ -689,6 +750,11 @@ pub fn mirror_transform(transform: Transform) -> Transform {
     }
 }
 
+/// Mirrors a local affine `[a, b, c, d, tx, ty]` across the vertical axis.
+pub fn mirror_affine(matrix: [f32; 6]) -> [f32; 6] {
+    [matrix[0], -matrix[1], -matrix[2], matrix[3], -matrix[4], matrix[5]]
+}
+
 /// Mirrors a pose across the vertical axis, swapping left/right bone ids.
 pub fn mirror_pose(pose: &SkeletonPose) -> SkeletonPose {
     SkeletonPose {
@@ -696,6 +762,11 @@ pub fn mirror_pose(pose: &SkeletonPose) -> SkeletonPose {
             .locals
             .iter()
             .map(|(bone, transform)| (mirror_id(bone), mirror_transform(*transform)))
+            .collect(),
+        local_affines: pose
+            .local_affines
+            .iter()
+            .map(|(bone, matrix)| (mirror_id(bone), mirror_affine(*matrix)))
             .collect(),
     }
 }
@@ -732,6 +803,7 @@ pub fn mirror_skeleton(skeleton: &SkeletonDef) -> Result<SkeletonDef, Open2dErro
                 parent: bone.parent.as_deref().map(mirror_id),
                 rest: mirror_transform(bone.rest),
                 pivot: [-bone.pivot[0], bone.pivot[1]],
+                rest_affine: bone.rest_affine.map(mirror_affine),
             })
             .collect(),
         attach_points: skeleton
@@ -749,7 +821,12 @@ pub fn mirror_skeleton(skeleton: &SkeletonDef) -> Result<SkeletonDef, Open2dErro
             .map(|key| SkeletonPoseKey {
                 frame: key.frame,
                 name: key.name.clone(),
-                locals: mirror_pose(&SkeletonPose { locals: key.locals.clone() }).locals,
+                locals: mirror_pose(&SkeletonPose { locals: key.locals.clone(), local_affines: BTreeMap::new() }).locals,
+                local_affines: key
+                    .local_affines
+                    .iter()
+                    .map(|(bone, matrix)| (mirror_id(bone), mirror_affine(*matrix)))
+                    .collect(),
             })
             .collect(),
         weights: skeleton.weights.as_ref().map(mirror_weights),

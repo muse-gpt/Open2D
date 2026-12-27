@@ -432,7 +432,7 @@ pub(super) fn import_texture_atlas_data(
             width: cw as f32,
             height: ch as f32,
         });
-        layers.push(Layer {
+        layers.push(Layer { opacity_keys: Vec::new(), order_keys: Vec::new(),
             id: layer_id.clone(),
             name: spec.name.clone(),
             order: idx as i32,
