@@ -579,6 +579,29 @@ test('Spine Editor .spine project pairs with companion runtime export and ZIP me
     assert.ok(resProjectAtlas.report.notes.some(n => n.includes('beside the `.spine` project')));
     assert.deepEqual(resProjectAtlas.project.renderPng(15), res.project.renderPng(15));
 
+    // Deeper bounded export layouts: three-level child export and two-level sibling wrapper.
+    const deepChildResources = {
+        'export/mobile/hero/hero.json': b64(Buffer.from(rig)),
+        'export/mobile/hero/rig_sheet.atlas': b64(Buffer.from(atlas)),
+        'export/mobile/hero/page.png': b64(page),
+    };
+    const resDeepChild = Project.importAsset({ name: 'hero.spine', bytesBase64: b64(Buffer.from(spine)), resourcesBase64: deepChildResources, strict: true });
+    assert.equal(resDeepChild.report.format, 'spine-project');
+    assert.equal(resDeepChild.report.achievedLevel, 'F4');
+    assert.ok(resDeepChild.report.dependencies.some(d => d.kind === 'spine-companion-export' && d.path === 'export/mobile/hero/hero.json'));
+    assert.deepEqual(resDeepChild.project.renderPng(15), res.project.renderPng(15));
+
+    const deepSiblingResources = {
+        'characters/exports/mobile/hero/hero.json': b64(Buffer.from(rig)),
+        'characters/exports/mobile/hero/rig_sheet.atlas': b64(Buffer.from(atlas)),
+        'characters/exports/mobile/hero/page.png': b64(page),
+    };
+    const resDeepSibling = Project.importAsset({ name: 'characters/hero/hero.spine', bytesBase64: b64(Buffer.from(spine)), resourcesBase64: deepSiblingResources, strict: true });
+    assert.equal(resDeepSibling.report.format, 'spine-project');
+    assert.equal(resDeepSibling.report.achievedLevel, 'F4');
+    assert.ok(resDeepSibling.report.dependencies.some(d => d.kind === 'spine-companion-export' && d.path === '../exports/mobile/hero/hero.json'));
+    assert.deepEqual(resDeepSibling.project.renderPng(15), res.project.renderPng(15));
+
     const renamedResources = {
         'export/Character.json': b64(Buffer.from(rig)),
         'export/notes.json': b64(Buffer.from('{"note":"not a spine export"}')),

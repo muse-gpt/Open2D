@@ -3432,11 +3432,11 @@ fn spine_project_companion_scopes(main_dir: &str, loader: &ResourceLoader) -> Ve
     }
     // Spine Editor projects often keep the `.spine` author file at the project root while exporting
     // runtime files into a child directory such as `export/`. Search only bounded descendant folders
-    // (2 levels) and only accept a same-stem export there; richer current/ancestor fallbacks stay first.
+    // (3 levels) and only accept a same-stem export there; richer current/ancestor fallbacks stay first.
     let mut queue: std::collections::VecDeque<(String, String, usize)> =
         std::collections::VecDeque::from([(current.clone(), String::new(), 0usize)]);
     while let Some((base_dir, label_prefix, depth)) = queue.pop_front() {
-        if depth >= 2 {
+        if depth >= 3 {
             continue;
         }
         for child in loader.list_child_dirs(&base_dir) {
@@ -3475,14 +3475,25 @@ fn spine_project_companion_scopes(main_dir: &str, loader: &ResourceLoader) -> Ve
                 label_prefix: prefix.clone(),
                 disk_root: None,
             });
-            // Export roots often wrap each exported character in its own subfolder:
-            // `exports/hero/hero.skel` next to `project/hero/hero.spine`. Inspect one nested level.
-            for nested in loader.list_child_dirs(&base_dir) {
-                scopes.push(SpineProjectCompanionScope {
-                    base_dir: format!("{base_dir}/{nested}"),
-                    label_prefix: format!("{prefix}{nested}/"),
-                    disk_root: None,
-                });
+            // Export roots often wrap each exported character in nested folders:
+            // `exports/hero/hero.skel` or `exports/mobile/hero/hero.skel` next to `project/hero/hero.spine`.
+            // Inspect up to two nested levels inside the sibling root.
+            let mut nested_queue: std::collections::VecDeque<(String, String, usize)> =
+                std::collections::VecDeque::from([(base_dir, prefix, 0usize)]);
+            while let Some((nested_base, nested_prefix, nested_depth)) = nested_queue.pop_front() {
+                if nested_depth >= 2 {
+                    continue;
+                }
+                for nested in loader.list_child_dirs(&nested_base) {
+                    let child_base = format!("{nested_base}/{nested}");
+                    let child_prefix = format!("{nested_prefix}{nested}/");
+                    scopes.push(SpineProjectCompanionScope {
+                        base_dir: child_base.clone(),
+                        label_prefix: child_prefix.clone(),
+                        disk_root: None,
+                    });
+                    nested_queue.push_back((child_base, child_prefix, nested_depth + 1));
+                }
             }
         }
         branch = ancestor.rsplit('/').next().unwrap_or("").to_owned();
@@ -3508,13 +3519,24 @@ fn spine_project_companion_scopes(main_dir: &str, loader: &ResourceLoader) -> Ve
                     label_prefix: prefix.clone(),
                     disk_root: Some(sibling_root.clone()),
                 });
-                // One bounded nested level inside the sibling export folder (`exports/hero/hero.skel`).
-                for nested in list_disk_child_dirs(&sibling_root) {
-                    scopes.push(SpineProjectCompanionScope {
-                        base_dir: String::new(),
-                        label_prefix: format!("{prefix}{nested}/"),
-                        disk_root: Some(sibling_root.join(&nested)),
-                    });
+                // Up to two bounded nested levels inside the sibling export folder
+                // (`exports/mobile/hero/hero.skel` next to `project/hero/hero.spine`).
+                let mut nested_queue: std::collections::VecDeque<(PathBuf, String, usize)> =
+                    std::collections::VecDeque::from([(sibling_root.clone(), prefix.clone(), 0usize)]);
+                while let Some((nested_root, nested_prefix, nested_depth)) = nested_queue.pop_front() {
+                    if nested_depth >= 2 {
+                        continue;
+                    }
+                    for nested in list_disk_child_dirs(&nested_root) {
+                        let child_root = nested_root.join(&nested);
+                        let child_prefix = format!("{nested_prefix}{nested}/");
+                        scopes.push(SpineProjectCompanionScope {
+                            base_dir: String::new(),
+                            label_prefix: child_prefix.clone(),
+                            disk_root: Some(child_root.clone()),
+                        });
+                        nested_queue.push_back((child_root, child_prefix, nested_depth + 1));
+                    }
                 }
             }
             branch_name = dir.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();

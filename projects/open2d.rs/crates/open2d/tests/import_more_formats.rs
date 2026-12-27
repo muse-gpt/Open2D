@@ -915,6 +915,101 @@ fn spine_project_resolves_project_side_atlas_when_export_folder_has_none() {
 }
 
 #[test]
+fn spine_project_searches_deeper_bounded_export_subfolders() {
+    let page = make_rgba_png(32, 32, |_, _| [30, 90, 230, 255]);
+    let atlas_text = "page.png\nsize: 32,32\nformat: RGBA8888\nfilter: Linear,Linear\nrepeat: none\npartA\n  xy: 4, 4\n  size: 24, 24\n  orig: 24, 24\n  offset: 0, 0\n  index: -1\n";
+    let spine = spine_project_fixture("3.8.7", "hero");
+    let rig = spine_fixture_json();
+
+    // Child export nested three levels below the `.spine`: `export/mobile/hero/hero.json`.
+    let child_resources: BTreeMap<String, String> = BTreeMap::from([
+        ("export/mobile/hero/hero.json".to_owned(), encode_base64(rig.as_bytes())),
+        ("export/mobile/hero/rig_sheet.atlas".to_owned(), encode_base64(atlas_text.as_bytes())),
+        ("export/mobile/hero/page.png".to_owned(), encode_base64(&page)),
+    ]);
+    let by_child = import_asset(&ImportAssetRequest {
+        name: Some("hero.spine".to_owned()),
+        bytes_base64: Some(encode_base64(&spine)),
+        resources_base64: child_resources,
+        strict: true,
+        ..ImportAssetRequest::default()
+    })
+    .expect("three-level child export folder resolves companion");
+    assert_eq!(by_child.report.format, "spine-project");
+    assert_eq!(by_child.report.achieved_level, "F4");
+    assert!(
+        by_child.report.dependencies.iter().any(|d| d.kind == "spine-companion-export" && d.path == "export/mobile/hero/hero.json"),
+        "{:?}",
+        by_child.report.dependencies
+    );
+    assert!(by_child.report.notes.iter().any(|n| n.contains("child export folder (`export/mobile/hero/hero.json`)")), "{:?}", by_child.report.notes);
+    let f15 = render_frame(&by_child.project, 15).unwrap();
+    assert!(f15.pixels.chunks_exact(4).any(|p| p[2] > 180 && p[0] < 80 && p[3] > 0), "blue atlas page painted from deep child export");
+    assert_ne!(render_frame(&by_child.project, 0).unwrap().pixels, f15.pixels);
+
+    // Sibling export root nested two levels: `characters/exports/mobile/hero/hero.json`.
+    let sibling_resources: BTreeMap<String, String> = BTreeMap::from([
+        ("characters/exports/mobile/hero/hero.json".to_owned(), encode_base64(rig.as_bytes())),
+        ("characters/exports/mobile/hero/rig_sheet.atlas".to_owned(), encode_base64(atlas_text.as_bytes())),
+        ("characters/exports/mobile/hero/page.png".to_owned(), encode_base64(&page)),
+    ]);
+    let by_sibling = import_asset(&ImportAssetRequest {
+        name: Some("characters/hero/hero.spine".to_owned()),
+        bytes_base64: Some(encode_base64(&spine)),
+        resources_base64: sibling_resources,
+        strict: true,
+        ..ImportAssetRequest::default()
+    })
+    .expect("two-level nested sibling export subfolder resolves companion");
+    assert_eq!(by_sibling.report.format, "spine-project");
+    assert_eq!(by_sibling.report.achieved_level, "F4");
+    assert!(
+        by_sibling.report.dependencies.iter().any(|d| d.kind == "spine-companion-export" && d.path == "../exports/mobile/hero/hero.json"),
+        "{:?}",
+        by_sibling.report.dependencies
+    );
+    assert!(by_sibling.report.notes.iter().any(|n| n.contains("sibling export folder (`../exports/mobile/hero/hero.json`)")), "{:?}", by_sibling.report.notes);
+    assert_eq!(render_frame(&by_sibling.project, 15).unwrap().pixels, f15.pixels);
+
+    let zip_bytes = make_zip(vec![
+        ZipEntry::deflated("pack/characters/hero/hero.spine", spine.clone()),
+        ZipEntry::deflated("pack/characters/exports/mobile/hero/hero.json", rig.as_bytes().to_vec()),
+        ZipEntry::deflated("pack/characters/exports/mobile/hero/rig_sheet.atlas", atlas_text.as_bytes().to_vec()),
+        ZipEntry::deflated("pack/characters/exports/mobile/hero/page.png", page.clone()),
+    ]);
+    let by_zip = import_asset(&ImportAssetRequest {
+        name: Some("pack.zip".to_owned()),
+        bytes_base64: Some(encode_base64(&zip_bytes)),
+        entry: Some("pack/characters/hero/hero.spine".to_owned()),
+        strict: true,
+        ..ImportAssetRequest::default()
+    })
+    .expect("ZIP two-level nested sibling export resolves companion");
+    assert_eq!(by_zip.report.achieved_level, "F4");
+    assert!(by_zip.report.dependencies.iter().any(|d| d.kind == "spine-companion-export" && d.path == "../exports/mobile/hero/hero.json"));
+    assert_eq!(render_frame(&by_zip.project, 15).unwrap().pixels, f15.pixels);
+
+    let dir = temp_dir("spine-project-deeper-export");
+    std::fs::create_dir_all(dir.join("characters").join("hero")).unwrap();
+    std::fs::create_dir_all(dir.join("characters").join("exports").join("mobile").join("hero")).unwrap();
+    std::fs::write(dir.join("characters").join("hero").join("hero.spine"), &spine).unwrap();
+    let export_dir = dir.join("characters").join("exports").join("mobile").join("hero");
+    std::fs::write(export_dir.join("hero.json"), rig.as_bytes()).unwrap();
+    std::fs::write(export_dir.join("rig_sheet.atlas"), atlas_text.as_bytes()).unwrap();
+    std::fs::write(export_dir.join("page.png"), &page).unwrap();
+    let by_path = import_asset(&ImportAssetRequest {
+        path: Some(dir.join("characters").join("hero").join("hero.spine").to_string_lossy().into_owned()),
+        strict: true,
+        ..ImportAssetRequest::default()
+    })
+    .expect("disk two-level nested sibling export resolves companion");
+    assert_eq!(by_path.report.achieved_level, "F4");
+    assert!(by_path.report.dependencies.iter().any(|d| d.kind == "spine-companion-export" && d.path == "../exports/mobile/hero/hero.json"));
+    assert_eq!(render_frame(&by_path.project, 15).unwrap().pixels, f15.pixels);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn spine_project_unique_export_fallback_covers_renamed_child_export_and_rejects_ambiguity() {
     let page = make_rgba_png(32, 32, |_, _| [30, 90, 230, 255]);
     let atlas_text = "page.png\nsize: 32,32\nformat: RGBA8888\nfilter: Linear,Linear\nrepeat: none\npartA\n  xy: 4, 4\n  size: 24, 24\n  orig: 24, 24\n  offset: 0, 0\n  index: -1\n";
