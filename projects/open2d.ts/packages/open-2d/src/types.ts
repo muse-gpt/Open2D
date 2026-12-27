@@ -434,6 +434,9 @@ export interface BitmapAsset {
     rgba: number[];
 }
 
+/** Layer compositing blend modes supported by the CPU renderer. */
+export type LayerBlend = 'normal' | 'add' | 'multiply' | 'screen';
+
 export interface Layer {
     id: string;
     name?: string;
@@ -443,6 +446,8 @@ export interface Layer {
     opacity?: number;
     /** Per-frame opacity track; when present the sampled value replaces `opacity`. */
     opacityKeys?: OpacityKey[];
+    /** Layer blend mode; `add` accumulates light, `multiply`/`screen` use canvas blend formulas. */
+    blend?: LayerBlend;
     /** Per-frame draw order track; when present the sampled value replaces `order`. */
     orderKeys?: OrderKey[];
     /** Static RGB multiply tint (`1` leaves the layer unchanged). */
@@ -618,6 +623,7 @@ export interface DrawLayer {
     rotation: number;
     scale: number;
     opacity: number;
+    blend: LayerBlend;
     tint: [number, number, number];
     mask: Mask | null;
     slot: WardrobeSlot | null;

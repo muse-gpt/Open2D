@@ -1566,6 +1566,7 @@ pub(super) fn import_lottie_value(
             transform: Transform::default(),
             opacity: 1.0,
             opacity_keys: Vec::new(),
+            blend: "normal".to_owned(),
             order_keys: Vec::new(),
             tint: [1.0, 1.0, 1.0],
             tint_keys: Vec::new(),

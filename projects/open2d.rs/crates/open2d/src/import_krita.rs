@@ -537,6 +537,7 @@ fn fallback_merged(
     source_map.insert("krita:merged-preview".to_owned(), "kra-layer-merged".to_owned());
     project.components[root_index].layers.push(Layer {
         opacity_keys: Vec::new(),
+        blend: "normal".to_owned(),
         order_keys: Vec::new(),
         tint: [1.0, 1.0, 1.0],
         tint_keys: Vec::new(),
@@ -776,6 +777,7 @@ pub(super) fn import_krita(
         }
         layers.push(Layer {
             opacity_keys: Vec::new(),
+            blend: "normal".to_owned(),
             order_keys: Vec::new(),
             tint: [1.0, 1.0, 1.0],
             tint_keys: Vec::new(),

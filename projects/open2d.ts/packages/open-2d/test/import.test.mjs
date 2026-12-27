@@ -465,8 +465,8 @@ test('Spine Editor .spine project pairs with companion runtime export and ZIP me
     const rig = JSON.stringify({
         skeleton: { spine: '4.1.0', x: -20, y: -20, width: 40, height: 40, images: '' },
         bones: [{ name: 'root' }, { name: 'arm', parent: 'root' }],
-        slots: [{ name: 'slotA', bone: 'arm', attachment: 'quadA' }],
-        skins: [{ name: 'default', attachments: { slotA: { quadA: { type: 'region', width: 24, height: 24, path: 'partA' } } } }],
+        slots: [{ name: 'slotA', bone: 'arm', attachment: 'quadA' }, { name: 'slotBlend', bone: 'root', attachment: 'quadA', blend: 'additive' }],
+        skins: [{ name: 'default', attachments: { slotA: { quadA: { type: 'region', width: 24, height: 24, path: 'partA' } }, slotBlend: { quadA: { type: 'region', width: 24, height: 24, path: 'partA' } } } }],
         animations: { idle: { bones: { arm: { rotate: [{ time: 0, value: 0 }, { time: 1, value: 45 }] } } } },
     });
     const atlas = 'page.png\nsize: 32,32\nformat: RGBA8888\nfilter: Linear,Linear\nrepeat: none\npartA\n  xy: 4, 4\n  size: 24, 24\n  orig: 24, 24\n  offset: 0, 0\n  index: -1\n';
@@ -480,6 +480,8 @@ test('Spine Editor .spine project pairs with companion runtime export and ZIP me
     assert.equal(res.report.achievedLevel, 'F4');
     assert.ok(res.report.dependencies.some(d => d.kind === 'spine-companion-export' && d.path === 'hero.json'));
     assert.ok(res.report.notes.some(n => n.includes('companion runtime export `hero.json`') && n.includes('private `.spine` payload')));
+    assert.ok(res.report.notes.some(n => n.includes('Spine slot blend modes') && n.includes('1 layer(s) use add/multiply/screen')));
+    assert.equal(res.project.frameTable(0).layers.find(l => l.layer === 'spine-slotBlend-quadA').blend, 'add');
     assert.notDeepEqual(res.project.renderPng(0), res.project.renderPng(15));
     assert.deepEqual(Project.open(res.project.save()).renderPng(15), res.project.renderPng(15));
 

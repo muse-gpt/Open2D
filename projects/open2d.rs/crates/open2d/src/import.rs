@@ -2032,7 +2032,7 @@ fn import_psd(bytes: &[u8], name: &str, probe: &ProbeReport, request: &ImportAss
             width: layer.width as f32,
             height: layer.height as f32,
         });
-        project.components[root_index].layers.push(Layer { opacity_keys: Vec::new(), order_keys: Vec::new(), tint: [1.0, 1.0, 1.0], tint_keys: Vec::new(),
+        project.components[root_index].layers.push(Layer { opacity_keys: Vec::new(), blend: "normal".to_owned(), order_keys: Vec::new(), tint: [1.0, 1.0, 1.0], tint_keys: Vec::new(),
             id: layer_id,
             name: layer.name.clone(),
             order: order_counter,
@@ -2099,7 +2099,7 @@ fn import_still_image(bytes: &[u8], name: &str, probe: &ProbeReport, request: &I
         width: w as f32,
         height: h as f32,
     });
-    project.components[root_index].layers.push(Layer { opacity_keys: Vec::new(), order_keys: Vec::new(), tint: [1.0, 1.0, 1.0], tint_keys: Vec::new(),
+    project.components[root_index].layers.push(Layer { opacity_keys: Vec::new(), blend: "normal".to_owned(), order_keys: Vec::new(), tint: [1.0, 1.0, 1.0], tint_keys: Vec::new(),
         id: "img-layer-0".to_owned(),
         name: name.to_owned(),
         order: 0,
@@ -2240,7 +2240,7 @@ fn try_import_png_sequence(
     let frames: Vec<Option<String>> = (0..duration_frames)
         .map(|f| Some(elem_ids[(f as usize) % n_frames].clone()))
         .collect();
-    let layer = Layer { opacity_keys: Vec::new(), order_keys: Vec::new(), tint: [1.0, 1.0, 1.0], tint_keys: Vec::new(),
+    let layer = Layer { opacity_keys: Vec::new(), blend: "normal".to_owned(), order_keys: Vec::new(), tint: [1.0, 1.0, 1.0], tint_keys: Vec::new(),
         id: "seq-layer-0".to_owned(),
         name: format!("{prefix}sequence ({} frames)", n_frames),
         order: 0,
@@ -2379,7 +2379,7 @@ fn import_standalone_atlas(
                 width: region.width as f32,
                 height: region.height as f32,
             });
-            project.components[root_index].layers.push(Layer { opacity_keys: Vec::new(), order_keys: Vec::new(), tint: [1.0, 1.0, 1.0], tint_keys: Vec::new(),
+            project.components[root_index].layers.push(Layer { opacity_keys: Vec::new(), blend: "normal".to_owned(), order_keys: Vec::new(), tint: [1.0, 1.0, 1.0], tint_keys: Vec::new(),
                 id: layer_id.clone(),
                 name: region.name.clone(),
                 order: idx as i32,
@@ -2790,6 +2790,7 @@ fn push_mesh_layer(
     draw_rank: usize,
     sub_index: i32,
     opacity_keys: Vec<OpacityKey>,
+    blend: String,
     order_keys: Vec<OrderKey>,
     tint: [f32; 3],
     tint_keys: Vec<TintKey>,
@@ -2832,6 +2833,7 @@ fn push_mesh_layer(
         transform: Transform::default(),
         opacity: alpha,
         opacity_keys,
+        blend,
         order_keys,
         tint,
         tint_keys,
@@ -3273,9 +3275,22 @@ fn import_spine(
     let mut elements: Vec<Element> = Vec::new();
     let mut layers: Vec<Layer> = Vec::new();
     let mut tex_counter = 0usize;
+    let mut non_normal_blend_layers = 0usize;
+    let mut unsupported_blend_slots = 0usize;
 
     for s_idx in 0..skel.slots.len() {
         let slot = &skel.slots[s_idx];
+        let slot_blend = match slot.blend_mode.trim().to_ascii_lowercase().as_str() {
+            "" | "normal" => "normal".to_owned(),
+            "additive" | "add" => "add".to_owned(),
+            "multiply" => "multiply".to_owned(),
+            "screen" => "screen".to_owned(),
+            other => {
+                unsupported_blend_slots += 1;
+                add_loss(&mut losses, "blend-mode-normalized", "Spine slot blend mode", &slot.name, format!("Slot blend mode `{other}` is not mapped to an Open2D layer blend; composited as normal source-over"));
+                "normal".to_owned()
+            }
+        };
         let mut unique_keys: Vec<String> = Vec::new();
         for k in frame_keys[s_idx].iter().flatten() {
             if !unique_keys.contains(k) {
@@ -3533,17 +3548,24 @@ fn import_spine(
                 draw_rank[s_idx],
                 sub_index,
                 opacity_keys,
+                slot_blend.clone(),
                 order_keys,
                 display_tint,
                 tint_keys,
                 deform_keys,
             );
+            if slot_blend != "normal" {
+                non_normal_blend_layers += 1;
+            }
             source_map.insert(format!("spine:attachment:{}:{}", slot.name, key), layer_id.clone());
             source_map.entry(format!("spine:slot:{}", slot.name)).or_insert_with(|| layer_id);
             sub_index += 1;
         }
     }
 
+    if non_normal_blend_layers > 0 || unsupported_blend_slots > 0 {
+        notes.push(format!("Spine slot blend modes: {non_normal_blend_layers} layer(s) use add/multiply/screen compositing; {} unsupported slot blend(s) normalized to normal", unsupported_blend_slots));
+    }
     let mut events = Vec::new();
     let mut events_truncated = 0usize;
     if let Some(anim) = selected_anim {

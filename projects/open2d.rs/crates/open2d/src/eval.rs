@@ -103,6 +103,9 @@ pub struct DrawLayer {
     pub scale: f32,
     /// Layer opacity in `0..=1`.
     pub opacity: f32,
+    /// Layer blend mode (`normal`, `add`, `multiply`, `screen`).
+    #[serde(default = "default_blend")]
+    pub blend: String,
     /// Multiplicative RGB tint (`1.0` leaves colors unchanged).
     #[serde(default = "default_tint")]
     pub tint: [f32; 3],
@@ -448,6 +451,10 @@ fn default_tint() -> [f32; 3] {
     [1.0, 1.0, 1.0]
 }
 
+fn default_blend() -> String {
+    "normal".to_owned()
+}
+
 fn sampled_layer_tint(layer: &Layer, local_frame: u32) -> [f32; 3] {
     layer
         .tint_keys
@@ -580,6 +587,7 @@ fn direct_draw_info(
         rotation,
         scale,
         opacity,
+        blend: layer.blend.clone(),
         tint,
         mask,
         slot: None,
@@ -1079,6 +1087,7 @@ fn collect_component<S: Stage + ?Sized>(
                         rotation,
                         scale,
                         opacity: 1.0,
+                        blend: "normal".to_owned(),
                         tint: [1.0, 1.0, 1.0],
                         mask: piece.mask.clone(),
                         slot: Some(def.slot),
@@ -1130,6 +1139,7 @@ fn collect_component<S: Stage + ?Sized>(
                 rotation,
                 scale,
                 opacity: 1.0,
+                blend: "normal".to_owned(),
                 tint: [1.0, 1.0, 1.0],
                 mask: None,
                 slot: Some(def.slot),

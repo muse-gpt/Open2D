@@ -430,6 +430,7 @@ pub(super) fn import_aseprite_json(
         (Layer, bool) = (
         Layer {
             opacity_keys: Vec::new(),
+            blend: "normal".to_owned(),
             order_keys: Vec::new(),
             tint: [1.0, 1.0, 1.0],
             tint_keys: Vec::new(),

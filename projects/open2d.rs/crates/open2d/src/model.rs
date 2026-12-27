@@ -28,6 +28,15 @@ fn default_tint() -> [f32; 3] {
     [1.0, 1.0, 1.0]
 }
 
+fn default_blend() -> String {
+    "normal".to_owned()
+}
+
+/// Blend modes supported for layer compositing; `add` maps to additive light accumulation.
+pub fn is_supported_layer_blend(blend: &str) -> bool {
+    matches!(blend, "normal" | "add" | "multiply" | "screen")
+}
+
 fn default_true() -> bool {
     true
 }
@@ -1024,6 +1033,9 @@ pub struct Layer {
     /// Sampled opacity overrides; the last key with `frame <= local frame` wins, otherwise `opacity` applies.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub opacity_keys: Vec<OpacityKey>,
+    /// Layer blend mode: `normal`, `add`, `multiply` or `screen`.
+    #[serde(default = "default_blend")]
+    pub blend: String,
     /// Sampled draw-order overrides; the last key with `frame <= local frame` wins, otherwise `order`/draw slots apply.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub order_keys: Vec<OrderKey>,
@@ -1063,6 +1075,7 @@ impl Default for Layer {
             transform: Transform::default(),
             opacity: 1.0,
             opacity_keys: Vec::new(),
+            blend: default_blend(),
             order_keys: Vec::new(),
             tint: default_tint(),
             tint_keys: Vec::new(),
@@ -1845,6 +1858,12 @@ pub fn validate_stage<S: Stage + ?Sized>(stage: &S) -> Result<(), Open2dError> {
                         layer.id, component.id, key.frame, component.duration_frames
                     )));
                 }
+            }
+            if !is_supported_layer_blend(&layer.blend) {
+                return Err(Open2dError::invalid_scene(format!(
+                    "layer `{}` in `{}` has unsupported blend mode `{}`",
+                    layer.id, component.id, layer.blend
+                )));
             }
             if layer.tint.iter().any(|channel| !channel.is_finite() || *channel < 0.0 || *channel > 1.0) {
                 return Err(Open2dError::invalid_scene(format!(

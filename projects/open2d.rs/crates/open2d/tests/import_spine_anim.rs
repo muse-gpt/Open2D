@@ -516,3 +516,91 @@ pack/deep/meshTex
     // Strict mode surfaces the ambiguity as an error instead of guessing.
     assert!(import_with_atlas(&region_rig_json(), atlas, true).is_err(), "strict import rejects ambiguous region");
 }
+
+#[test]
+fn spine_slot_blend_modes_are_baked_and_rendered() {
+    let val = json!({
+        "skeleton": { "spine": "4.1.24", "x": -32, "y": -32, "width": 64, "height": 64, "fps": 30 },
+        "bones": [{ "name": "root" }],
+        "slots": [
+            { "name": "base", "bone": "root", "attachment": "q" },
+            { "name": "glow", "bone": "root", "attachment": "m", "blend": "additive" }
+        ],
+        "skins": [{
+            "name": "default",
+            "attachments": {
+                "base": { "q": { "type": "region", "path": "quad", "width": 16, "height": 16 } },
+                "glow": { "m": { "type": "region", "path": "meshTex", "width": 16, "height": 16 } }
+            }
+        }],
+        "animations": { "idle": {} }
+    });
+    let text = serde_json::to_string(&val).unwrap();
+    let mut resources = BTreeMap::new();
+    resources.insert("rig.atlas".to_owned(), encode_base64(atlas_text().as_bytes()));
+    resources.insert("page.png".to_owned(), encode_base64(&make_png_page(32, 32)));
+    let req = ImportAssetRequest {
+        name: Some("blend.json".to_owned()),
+        bytes_base64: Some(encode_base64(text.as_bytes())),
+        resources_base64: resources,
+        width: Some(64),
+        height: Some(64),
+        strict: true,
+        ..ImportAssetRequest::default()
+    };
+    let res = import_asset(&req).expect("blend spine import");
+    let losses = loss_codes(&res);
+    assert!(!losses.iter().any(|l| l == "blend-mode-normalized"), "supported additive blend is not a loss: {losses:?}");
+    let comp = &res.project.components[0];
+    let base = comp.layers.iter().find(|l| l.id == "spine-base-q").expect("base layer");
+    let glow = comp.layers.iter().find(|l| l.id == "spine-glow-m").expect("glow layer");
+    assert_eq!(base.blend, "normal");
+    assert_eq!(glow.blend, "add");
+    assert!(res.report.notes.iter().any(|n| n.contains("Spine slot blend modes") && n.contains("1 layer(s) use add/multiply/screen")));
+
+    let table = open2d::evaluate(&res.project, 0).expect("evaluate blend frame");
+    assert_eq!(table.layers.iter().find(|d| d.layer == "spine-glow-m").unwrap().blend, "add");
+
+    let frame = render_frame(&res.project, 0).expect("render blend frame");
+    let pixel = |x: u32, y: u32| {
+        let i = ((y * frame.width + x) * 4) as usize;
+        [frame.pixels[i], frame.pixels[i + 1], frame.pixels[i + 2], frame.pixels[i + 3]]
+    };
+    let center = pixel(32, 32);
+    assert_eq!(center, [255, 70, 255, 255], "red base + blue additive light sums to magenta at the overlap");
+    assert_eq!(pixel(2, 2), [0, 0, 0, 0], "outside the quad stays transparent");
+
+    let reopened = open2d::Project::open(&res.project.save().unwrap()).expect("reopen blend project");
+    assert_eq!(render_frame(&reopened, 0).unwrap().pixels, frame.pixels);
+}
+
+#[test]
+fn spine_unknown_slot_blend_is_reported_as_loss() {
+    let val = json!({
+        "skeleton": { "spine": "4.1.24", "x": -32, "y": -32, "width": 64, "height": 64, "fps": 30 },
+        "bones": [{ "name": "root" }],
+        "slots": [{ "name": "s", "bone": "root", "attachment": "q", "blend": "subtract" }],
+        "skins": [{
+            "name": "default",
+            "attachments": { "s": { "q": { "type": "region", "path": "quad", "width": 16, "height": 16 } } }
+        }],
+        "animations": { "idle": {} }
+    });
+    let text = serde_json::to_string(&val).unwrap();
+    let mut resources = BTreeMap::new();
+    resources.insert("rig.atlas".to_owned(), encode_base64(atlas_text().as_bytes()));
+    resources.insert("page.png".to_owned(), encode_base64(&make_png_page(32, 32)));
+    let req = ImportAssetRequest {
+        name: Some("blend-unknown.json".to_owned()),
+        bytes_base64: Some(encode_base64(text.as_bytes())),
+        resources_base64: resources,
+        width: Some(64),
+        height: Some(64),
+        strict: false,
+        ..ImportAssetRequest::default()
+    };
+    let res = import_asset(&req).expect("non-strict import continues");
+    let losses = loss_codes(&res);
+    assert!(losses.iter().any(|l| l == "blend-mode-normalized"), "unknown blend reported: {losses:?}");
+    assert_eq!(res.project.components[0].layers[0].blend, "normal");
+}

@@ -18,7 +18,7 @@
 //! table; a plain layer keeps the old layer-clip path.
 
 use geometry::{Affine2, Rgba};
-use media_canvas::LayerStack;
+use media_canvas::{BlendMode, LayerStack};
 pub use media_image::Frame;
 use media_image::{Bitmap, Fit};
 use media_raster::{AlphaMatte, Paint};
@@ -585,6 +585,12 @@ pub fn render_frame_with<S: Stage + ?Sized>(
         apply_layer_tint(layer_frame, draw.info.tint);
         if let Some(entry) = stack.layer_entry(index) {
             entry.opacity = draw.info.opacity.clamp(0.0, 1.0);
+            entry.blend = match draw.info.blend.as_str() {
+                "add" => BlendMode::Add,
+                "multiply" => BlendMode::Multiply,
+                "screen" => BlendMode::Screen,
+                _ => BlendMode::Normal,
+            };
         }
         if draw.info.mask.is_some() {
             let mut matte = Frame::new(width, height);
