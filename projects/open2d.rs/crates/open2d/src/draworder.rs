@@ -159,6 +159,91 @@ fn find_cycle(remaining: &BTreeSet<usize>, edges: &[BTreeSet<usize>], order: &[u
     remaining.iter().copied().collect()
 }
 
+/// One declared draw-order edge active over a half-open frame interval.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OrderEdge {
+    /// Stable constraint id.
+    pub id: String,
+    /// Draw key that must be drawn first (behind).
+    pub before: String,
+    /// Draw key that must be drawn after `before` (in front).
+    pub after: String,
+    /// Inclusive start frame.
+    pub start: u32,
+    /// Exclusive end frame.
+    pub end: u32,
+}
+
+/// Interval-aware analysis of a component's draw-order constraints.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OrderAnalysis {
+    /// Declared edges, each with its active half-open interval. No derived or
+    /// transitive edges are added.
+    pub edges: Vec<OrderEdge>,
+    /// Half-open frame ranges where the active constraints form a cycle.
+    pub cyclic_ranges: Vec<[u32; 2]>,
+    /// Half-open frame ranges that resolve without a cycle.
+    pub resolved_ranges: Vec<[u32; 2]>,
+}
+
+fn merge_ranges(frames: &[u32]) -> Vec<[u32; 2]> {
+    let mut sorted: Vec<u32> = frames.to_vec();
+    sorted.sort_unstable();
+    sorted.dedup();
+    let mut ranges = Vec::new();
+    let Some(mut start) = sorted.first().copied() else { return ranges };
+    let mut end = start + 1;
+    for &frame in sorted.iter().skip(1) {
+        if frame == end {
+            end = frame + 1;
+        } else {
+            ranges.push([start, end]);
+            start = frame;
+            end = frame + 1;
+        }
+    }
+    ranges.push([start, end]);
+    ranges
+}
+
+/// Sweeps the timeline and reports the declared edges, their intervals, and the
+/// frame ranges where the active constraints resolve or form a cycle. Only the
+/// declared constraints appear as edges; transitive precedence is not
+/// materialized.
+pub fn analyze_draw_order(
+    nodes: &[DrawNode],
+    constraints: &[DrawOrderConstraint],
+    duration: u32,
+) -> OrderAnalysis {
+    let edges = constraints
+        .iter()
+        .map(|constraint| OrderEdge {
+            id: constraint.id.clone(),
+            before: constraint.before.clone(),
+            after: constraint.after.clone(),
+            start: constraint.start,
+            end: constraint.end.min(duration),
+        })
+        .collect();
+    let mut cyclic = Vec::new();
+    let mut resolved = Vec::new();
+    for frame in 0..duration {
+        match resolve_draw_order(nodes, constraints, frame) {
+            Ok(_) => resolved.push(frame),
+            Err(error) if error.code() == "draw_order_cycle" => cyclic.push(frame),
+            // Other validation errors are owned by `validate_stage`; this sweep
+            // only classifies cycle vs non-cycle per frame.
+            Err(_) => resolved.push(frame),
+        }
+    }
+    OrderAnalysis {
+        edges,
+        cyclic_ranges: merge_ranges(&cyclic),
+        resolved_ranges: merge_ranges(&resolved),
+    }
+}
+
 /// Resolves draw order for one frame by topological sort.
 ///
 /// Explicit active constraints add precedence edges. Unconstrained nodes fall

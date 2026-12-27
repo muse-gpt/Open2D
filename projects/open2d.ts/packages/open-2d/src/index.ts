@@ -10,8 +10,10 @@ import type {
     Element,
     EmittedEvent,
     EvalOverrides,
+    ExplainSource,
     FixReport,
     FrameLabel,
+    FrameOutfitView,
     FrameTable,
     HitRegion,
     HitResult,
@@ -19,17 +21,27 @@ import type {
     LayerDeformer,
     Mask,
     MeshDef,
+    ObservationTicket,
     OutfitView,
+    PlanReport,
+    AudioTrack,
+    PatchExplain,
+    PatchPlan,
+    PatchScope,
     ProjectCreateOptions,
     ProjectData,
     ProjectSummary,
     PublishLoss,
     PublishOptions,
     PublishReport,
+    ReadScope,
+    ResidentSessionInfo,
+    Rgba,
     RuntimeInfo,
     RuntimePackageData,
     RuntimeStateData,
     SecondaryTrack,
+    SelectionEntry,
     SessionData,
     SessionInfo,
     TimelineEvent,
@@ -61,6 +73,10 @@ interface RenderAnswer {
 function decodeRender(json: string): Uint8Array {
     const answer = JSON.parse(json) as RenderAnswer;
     return new Uint8Array(Buffer.from(answer.pngBase64, 'base64'));
+}
+
+function decodeBase64(text: string): Uint8Array {
+    return new Uint8Array(Buffer.from(text, 'base64'));
 }
 
 /** Library version of the loaded native binding. */
@@ -515,9 +531,29 @@ export class Session {
 
     /** Sets or clears the selection. */
     select(instance: string | null): this {
-        const result = call<{ session: SessionData }>({ cmd: 'session.select', session: this.state, instance });
+        const result = call<{ session: SessionData; entry: SelectionEntry }>({
+            cmd: 'session.select',
+            session: this.state,
+            instance,
+        });
         this.state = result.session;
         return this;
+    }
+
+    /** Sets or clears the selection and returns the resolved selection entry. */
+    selectEntry(instance: string | null): SelectionEntry {
+        const result = call<{ session: SessionData; entry: SelectionEntry }>({
+            cmd: 'session.select',
+            session: this.state,
+            instance,
+        });
+        this.state = result.session;
+        return result.entry;
+    }
+
+    /** Lists every selectable element with its role and current base wardrobe pieces. */
+    listSelection(): SelectionEntry[] {
+        return call<{ entries: SelectionEntry[] }>({ cmd: 'session.listSelection', session: this.state }).entries;
     }
 
     /** Replaces the session project while keeping playhead, selection and pending work. */
@@ -532,9 +568,52 @@ export class Session {
         return call<{ outfit: OutfitView }>({ cmd: 'wardrobe.outfit', project: this.state.project, instance }).outfit;
     }
 
-    /** Evaluates the frame table at the current playhead. */
-    evaluate(): FrameTable {
-        return call<{ table: FrameTable }>({ cmd: 'session.evaluate', session: this.state }).table;
+    /** Base versus frame-effective outfit for one role instance at one root frame. */
+    frameOutfit(instance: string, frame?: number): FrameOutfitView {
+        return call<{ outfit: FrameOutfitView }>({
+            cmd: 'session.frameOutfit',
+            session: this.state,
+            instance,
+            ...(frame === undefined ? {} : { frame }),
+        }).outfit;
+    }
+
+    /** Evaluates the frame table at the given root frame under the committed or draft scope. */
+    evaluate(frame?: number, scope: ReadScope = 'committed'): FrameTable {
+        return call<{ table: FrameTable }>({
+            cmd: 'session.evaluate',
+            session: this.state,
+            scope,
+            ...(frame === undefined ? {} : { frame }),
+        }).table;
+    }
+
+    /** Evaluates the frame table at the given root frame under the committed or draft scope. */
+    frameTable(frame: number, scope: ReadScope = 'committed'): FrameTable {
+        return this.evaluate(frame, scope);
+    }
+
+    /** Hit tests one stage point at one root frame under the committed or draft scope. */
+    hitTest(frame: number, x: number, y: number, scope: ReadScope = 'committed'): HitResult | null {
+        return call<{ hit: HitResult | null }>({
+            cmd: 'session.hitTest',
+            session: this.state,
+            scope,
+            frame,
+            x,
+            y,
+        }).hit;
+    }
+
+    /** Renders one root frame under the committed or draft scope to PNG bytes. */
+    renderPng(frame: number, scope: ReadScope = 'committed'): Uint8Array {
+        const result = call<{ pngBase64: string }>({
+            cmd: 'session.renderPng',
+            session: this.state,
+            scope,
+            frame,
+        });
+        return decodeBase64(result.pngBase64);
     }
 
     /** Starts a wardrobe transaction for one role instance. */
@@ -631,31 +710,34 @@ export class Session {
     }
 
     /** Reports valid and invalid frame ranges of one hand-fix stroke on an instance. */
-    handFixReport(instance: string, fix: string): FixReport {
+    handFixReport(instance: string, fix: string, scope: ReadScope = 'committed'): FixReport {
         return call<{ report: FixReport }>({
             cmd: 'session.handFixReport',
             session: this.state,
             instance,
             fix,
+            scope,
         }).report;
     }
 
     /** Cancels the pending transaction and restores the previous outfit. */
-    cancelWardrobe(): OutfitView {
+    cancelWardrobe(token?: number): OutfitView {
         const result = call<{ session: SessionData; outfit: OutfitView }>({
             cmd: 'session.cancelWardrobe',
             session: this.state,
+            ...(token === undefined ? {} : { token }),
         });
         this.state = result.session;
         return result.outfit;
     }
 
     /** Commits the pending transaction; a stale revision rolls it back. */
-    commitWardrobe(): OutfitView {
+    commitWardrobe(token?: number): OutfitView {
         try {
             const result = call<{ session: SessionData; outfit: OutfitView }>({
                 cmd: 'session.commitWardrobe',
                 session: this.state,
+                ...(token === undefined ? {} : { token }),
             });
             this.state = result.session;
             return result.outfit;
@@ -672,5 +754,234 @@ export class Session {
             }
             throw error;
         }
+    }
+}
+
+/**
+ * Resident session backed by the Rust session store. The SDK holds only the
+ * handle and current generation; the authoritative project, history and frames
+ * live in Rust. No second writable history or cached image is kept on the TS side.
+ */
+export class ResidentSession {
+    readonly handle: number;
+    generation: number;
+
+    private constructor(handle: number, generation: number) {
+        this.handle = handle;
+        this.generation = generation;
+    }
+
+    /** Opens a resident session around a project. */
+    static open(project: Project, options: { playhead?: number; selection?: string | null } = {}): ResidentSession {
+        const result = call<{ handle: number; generation: number }>({
+            cmd: 'resident.open',
+            project: project.data,
+            playhead: options.playhead ?? 0,
+            selection: options.selection ?? null,
+        });
+        return new ResidentSession(result.handle, result.generation);
+    }
+
+    private resident(): Record<string, unknown> {
+        return { handle: this.handle, generation: this.generation };
+    }
+
+    private applyGeneration(result: { generation: number }): void {
+        this.generation = result.generation;
+    }
+
+    /** Resident session identity snapshot. */
+    info(): ResidentSessionInfo {
+        return call<ResidentSessionInfo>({ cmd: 'resident.info', ...this.resident() });
+    }
+
+    /** Closes the resident session; a stale generation rejects with no side effect. */
+    close(): void {
+        call<{ closed: boolean }>({ cmd: 'resident.close', ...this.resident() });
+    }
+
+    /** Explains one selected instance: source, time mapping and effective outfit. */
+    explain(instance: string, frame?: number): ExplainSource {
+        return call<{ explain: ExplainSource }>({
+            cmd: 'resident.explain',
+            ...this.resident(),
+            instance,
+            ...(frame === undefined ? {} : { frame }),
+        }).explain;
+    }
+
+    /** Plans the pending batch: references, recompute, value changes and visible changes. */
+    plan(instance: string): PlanReport {
+        return call<{ plan: PlanReport }>({ cmd: 'resident.plan', ...this.resident(), instance }).plan;
+    }
+
+    /** Issues an independent committed or draft observation ticket. */
+    ticket(scope: ReadScope, frame: number): ObservationTicket {
+        return call<{ ticket: ObservationTicket }>({
+            cmd: 'resident.ticket',
+            ...this.resident(),
+            scope,
+            frame,
+        }).ticket;
+    }
+
+    /** Reads the frame table authorized by an observation ticket. */
+    observeTable(ticket: ObservationTicket): FrameTable {
+        return call<{ table: FrameTable }>({ cmd: 'resident.observe', ticket, kind: 'table' }).table;
+    }
+
+    /** Hit tests one stage point authorized by an observation ticket. */
+    observeHit(ticket: ObservationTicket, x: number, y: number): HitResult | null {
+        return call<{ hit: HitResult | null }>({ cmd: 'resident.observe', ticket, kind: 'hit', x, y }).hit;
+    }
+
+    /** Starts a wardrobe transaction on the resident session. */
+    beginWardrobe(instance: string): OutfitView {
+        const result = call<{ generation: number; outfit: OutfitView }>({
+            cmd: 'resident.begin',
+            ...this.resident(),
+            instance,
+        });
+        this.applyGeneration(result);
+        return result.outfit;
+    }
+
+    /** Equips an item on the pending draft. */
+    equip(slot: WardrobeSlot, item: string): OutfitView {
+        const result = call<{ generation: number; outfit: OutfitView }>({
+            cmd: 'resident.equip',
+            ...this.resident(),
+            slot,
+            item,
+        });
+        this.applyGeneration(result);
+        return result.outfit;
+    }
+
+    /** Sets one slot from a discrete start frame on the pending draft. */
+    equipAt(frame: number, slot: WardrobeSlot, item: string, end?: number | null): OutfitView {
+        const result = call<{ generation: number; outfit: OutfitView }>({
+            cmd: 'resident.equipAt',
+            ...this.resident(),
+            frame,
+            slot,
+            item,
+            end: end ?? null,
+        });
+        this.applyGeneration(result);
+        return result.outfit;
+    }
+
+    /** Previews the pending draft without writing history. */
+    preview(): WardrobePreview {
+        return call<{ preview: WardrobePreview }>({ cmd: 'resident.preview', ...this.resident() }).preview;
+    }
+
+    /** Cancels the pending transaction. */
+    cancelWardrobe(): OutfitView {
+        const result = call<{ generation: number; outfit: OutfitView }>({
+            cmd: 'resident.cancel',
+            ...this.resident(),
+        });
+        this.applyGeneration(result);
+        return result.outfit;
+    }
+
+    /** Commits the pending transaction; the generation advances once on success. */
+    commitWardrobe(): OutfitView {
+        const result = call<{ generation: number; revision: number; outfit: OutfitView }>({
+            cmd: 'resident.commit',
+            ...this.resident(),
+        });
+        this.applyGeneration(result);
+        return result.outfit;
+    }
+
+    /** Undoes the last committed transaction. */
+    undo(): void {
+        const result = call<{ generation: number }>({ cmd: 'resident.undo', ...this.resident() });
+        this.applyGeneration(result);
+    }
+
+    /** Re-applies the last undone transaction. */
+    redo(): void {
+        const result = call<{ generation: number }>({ cmd: 'resident.redo', ...this.resident() });
+        this.applyGeneration(result);
+    }
+
+    /** Starts a single-exposure patch transaction bound to a shared base reference. */
+    beginPatch(
+        instance: string,
+        start: number,
+        end: number,
+        baseRef: string,
+        scope: PatchScope = 'thisInstance',
+    ): void {
+        const result = call<{ generation: number }>({
+            cmd: 'resident.beginPatch',
+            ...this.resident(),
+            instance,
+            start,
+            end,
+            baseRef,
+            scope,
+        });
+        this.applyGeneration(result);
+    }
+
+    /** Sets the marker on the pending patch draft. */
+    setPatchMarker(rect: [number, number, number, number], color: Rgba): void {
+        const result = call<{ generation: number }>({
+            cmd: 'resident.setPatchMarker',
+            ...this.resident(),
+            rect,
+            color,
+        });
+        this.applyGeneration(result);
+    }
+
+    /** Previews the pending patch without writing history. */
+    patchPreview(): PatchPlan {
+        return call<{ plan: PatchPlan }>({ cmd: 'resident.patchPreview', ...this.resident() }).plan;
+    }
+
+    /** Commits the pending patch; the generation advances once on success. */
+    commitPatch(token?: number): PatchPlan {
+        const result = call<{ generation: number; revision: number; plan: PatchPlan }>({
+            cmd: 'resident.commitPatch',
+            ...this.resident(),
+            ...(token === undefined ? {} : { token }),
+        });
+        this.applyGeneration(result);
+        return result.plan;
+    }
+
+    /** Cancels the pending patch transaction. */
+    cancelPatch(token?: number): void {
+        const result = call<{ generation: number }>({
+            cmd: 'resident.cancelPatch',
+            ...this.resident(),
+            ...(token === undefined ? {} : { token }),
+        });
+        this.applyGeneration(result);
+    }
+
+    /** Explains the active patch on an instance at a frame: source, base, mapping and marker. */
+    patchExplain(instance: string, frame: number): PatchExplain {
+        return call<{ explain: PatchExplain }>({
+            cmd: 'resident.patchExplain',
+            ...this.resident(),
+            instance,
+            frame,
+        }).explain;
+    }
+
+    /** Audio track with absolute sample endpoints and events; preserved when an exposure is split. */
+    audioTrack(sampleRate = 48_000): AudioTrack {
+        return call<{ track: AudioTrack }>({
+            cmd: 'resident.audioTrack',
+            ...this.resident(),
+            sampleRate,
+        }).track;
     }
 }

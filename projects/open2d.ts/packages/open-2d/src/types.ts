@@ -750,7 +750,49 @@ export interface OutfitView {
     keys?: OutfitKey[];
 }
 
+/** Read scope separating the stored committed project from the pending draft. */
+export type ReadScope = 'committed' | 'draft';
+
+/** Where one per-slot frame-effective outfit value came from. */
+export interface OutfitSlotSource {
+    kind: 'default' | 'assignment' | 'key';
+    frame?: number | null;
+    end?: number | null;
+    range?: [number, number] | null;
+}
+
+/** Base outfit versus the outfit parsed at one local frame, with sources and intervals. */
+export interface FrameOutfitView {
+    instance: string;
+    rootFrame: number;
+    localFrame: number;
+    offset: number;
+    base: Partial<Record<WardrobeSlot, string | null>>;
+    frameEffective: Partial<Record<WardrobeSlot, string | null>>;
+    sources: Partial<Record<WardrobeSlot, OutfitSlotSource>>;
+    keys?: OutfitKey[];
+}
+
+/** One selectable element's wardrobe summary entry. */
+export interface SelectionSlotEntry {
+    slot: WardrobeSlot;
+    order: number;
+    item?: string | null;
+}
+
+/** One selectable element path with its role and wardrobe summary. */
+export interface SelectionEntry {
+    path: string;
+    parentComponent: string;
+    elementId: string;
+    component?: string | null;
+    isRole: boolean;
+    slots: SelectionSlotEntry[];
+}
+
 export interface WardrobeTransaction {
+    /** Monotonic token issued when the transaction began; stale tokens are rejected. */
+    token?: number;
     instance: string;
     baseRevision: number;
     previous: WardrobeState | null;
@@ -773,4 +815,133 @@ export interface SessionInfo {
     pending: boolean;
     canUndo?: boolean;
     canRedo?: boolean;
+}
+
+/**
+ * Authoritative read ticket issued against one resident session generation.
+ * Committed and draft reads carry independent tickets; a stale handle, old
+ * generation, mismatched scope or revision is rejected with no side effect.
+ */
+export interface ObservationTicket {
+    handle: number;
+    generation: number;
+    scope: ReadScope;
+    revision: number;
+    frame: number;
+    playhead: number;
+}
+
+/** Per-slot source of a frame-effective value. */
+export interface ExplainSlotSource {
+    kind: string;
+    frame?: number | null;
+    end?: number | null;
+    range?: [number, number] | null;
+}
+
+/** Explanation of one selected instance: source, time mapping, effective outfit and fixes. */
+export interface ExplainSource {
+    instance: string;
+    component: string;
+    rootFrame: number;
+    localFrame: number;
+    offset: number;
+    base: Record<string, string | null>;
+    frameEffective: Record<string, string | null>;
+    sources: Record<string, ExplainSlotSource>;
+    fixes: FixReport[];
+}
+
+/** One slot whose effective value changes over a half-open frame span. */
+export interface PlanSlotChange {
+    slot: WardrobeSlot;
+    before: string | null;
+    after: string | null;
+    frames: [number, number];
+}
+
+/**
+ * Structured impact report for a pending batch. References, recompute frames,
+ * actual value changes and visible changes are reported as separate readings;
+ * a reference count is never presented as a changed-image count.
+ */
+export interface PlanReport {
+    instance: string;
+    references: string[];
+    recomputeFrames: [number, number][];
+    changedValues: PlanSlotChange[];
+    visibleChanges: [number, number][];
+    blocked: WardrobePreviewIssue[];
+}
+
+/** Scope a single-exposure patch applies at. */
+export type PatchScope = 'thisInstance' | 'thisExposure' | 'sharedBase' | 'allReferences';
+
+/** One solid rectangle marker contributed by a patch. */
+export interface PatchMarker {
+    rect: [number, number, number, number];
+    color: Rgba;
+}
+
+/** One slot value contributed by a patch over a half-open frame span. */
+export interface PatchChange {
+    instance: string;
+    baseRef: string;
+    marker: PatchMarker;
+    frames: [number, number];
+}
+
+/**
+ * Structured impact report for a pending patch batch. References, recompute
+ * frames, actual value changes and visible changes are separate readings; a
+ * reference count is never presented as a changed-image count.
+ */
+export interface PatchPlan {
+    instance: string;
+    baseRef: string;
+    references: string[];
+    recomputeFrames: [number, number][];
+    changedValues: PatchChange[];
+    visibleChanges: [number, number][];
+    occupancy: Record<string, number[]>;
+    blocked: WardrobePreviewIssue[];
+}
+
+/** Read-back explanation of a patch: source, shared base, time mapping and marker. */
+export interface PatchExplain {
+    instance: string;
+    baseRef: string;
+    rootFrame: number;
+    localFrame: number;
+    interval: [number, number];
+    scope: PatchScope;
+    marker: PatchMarker;
+    frameSample: number;
+}
+
+/** One timeline event anchored at an absolute sample position. */
+export interface TrackEvent {
+    sample: number;
+    label: string;
+}
+
+/** Audio track carrying absolute sample endpoints and events; splitting an exposure into a patch must not move these. */
+export interface AudioTrack {
+    sampleRate: number;
+    fps: number;
+    startSample: number;
+    endSample: number;
+    events: TrackEvent[];
+}
+
+/** Lightweight resident session identity returned by the resident store. */
+export interface ResidentSessionInfo {
+    handle: number;
+    generation: number;
+    revision: number;
+    playhead: number;
+    selection: string | null;
+    pending: boolean;
+    count: number;
+    nextHandle: number;
 }

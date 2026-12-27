@@ -1,6 +1,7 @@
 //! JSON command surface shared by native hosts and tests.
 
 use std::collections::BTreeMap;
+use std::sync::{Mutex, OnceLock};
 
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -14,7 +15,7 @@ use crate::model::{
 };
 use crate::publish::PublishOptions;
 use crate::runtime::{RuntimeState, validate_package};
-use crate::session::{Session, instance_outfit};
+use crate::session::{ReadScope, Session, SessionStore, instance_outfit, list_selection};
 
 fn req_str<'a>(value: &'a Value, key: &str) -> Result<&'a str, Open2dError> {
     value
@@ -47,11 +48,89 @@ fn opt_u32(value: &Value, key: &str) -> Result<Option<u32>, Open2dError> {
     }
 }
 
+fn opt_u64(value: &Value, key: &str) -> Result<Option<u64>, Open2dError> {
+    match value.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(entry) => entry
+            .as_u64()
+            .map(Some)
+            .ok_or_else(|| Open2dError::invalid_input(format!("field `{key}` must be an integer"))),
+    }
+}
+
+fn req_u64(value: &Value, key: &str) -> Result<u64, Open2dError> {
+    value
+        .get(key)
+        .and_then(Value::as_u64)
+        .ok_or_else(|| Open2dError::invalid_input(format!("missing integer field `{key}`")))
+}
+
 fn req_f64(value: &Value, key: &str) -> Result<f64, Open2dError> {
     value
         .get(key)
         .and_then(Value::as_f64)
         .ok_or_else(|| Open2dError::invalid_input(format!("missing numeric field `{key}`")))
+}
+
+fn req_f32_array4(value: &Value, key: &str) -> Result<[f32; 4], Open2dError> {
+    let array = value
+        .get(key)
+        .and_then(Value::as_array)
+        .ok_or_else(|| Open2dError::invalid_input(format!("missing array field `{key}`")))?;
+    if array.len() != 4 {
+        return Err(Open2dError::invalid_input(format!("field `{key}` must have 4 elements")));
+    }
+    let mut out = [0.0_f32; 4];
+    for (index, entry) in array.iter().enumerate() {
+        out[index] = entry
+            .as_f64()
+            .map(|number| number as f32)
+            .ok_or_else(|| Open2dError::invalid_input(format!("field `{key}` element {index} must be numeric")))?;
+    }
+    Ok(out)
+}
+
+fn req_u8_array4(value: &Value, key: &str) -> Result<[u8; 4], Open2dError> {
+    let array = value
+        .get(key)
+        .and_then(Value::as_array)
+        .ok_or_else(|| Open2dError::invalid_input(format!("missing array field `{key}`")))?;
+    if array.len() != 4 {
+        return Err(Open2dError::invalid_input(format!("field `{key}` must have 4 elements")));
+    }
+    let mut out = [0_u8; 4];
+    for (index, entry) in array.iter().enumerate() {
+        out[index] = entry
+            .as_u64()
+            .and_then(|number| u8::try_from(number).ok())
+            .ok_or_else(|| Open2dError::invalid_input(format!("field `{key}` element {index} must be a u8")))?;
+    }
+    Ok(out)
+}
+
+/// Minimal standard base64 encoder for PNG answer payloads.
+fn base64_encode(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((triple >> 6) & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(triple & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
 }
 
 fn parse_field<T: DeserializeOwned>(value: &Value, key: &str) -> Result<T, Open2dError> {
@@ -128,6 +207,26 @@ fn session_field(request: &Value) -> Result<Session, Open2dError> {
         .get("session")
         .ok_or_else(|| Open2dError::invalid_input("missing field `session`"))?;
     serde_json::from_value(entry.clone()).map_err(|error| Open2dError::invalid_input(format!("field `session`: {error}")))
+}
+
+/// Process-global resident session registry, the single authoritative owner
+/// of sessions opened through the resident command surface.
+fn resident_store() -> &'static Mutex<SessionStore> {
+    static STORE: OnceLock<Mutex<SessionStore>> = OnceLock::new();
+    STORE.get_or_init(|| Mutex::new(SessionStore::default()))
+}
+
+fn resident_handle(request: &Value) -> Result<(u64, u64), Open2dError> {
+    let handle = req_u64(request, "handle")?;
+    let generation = req_u64(request, "generation")?;
+    Ok((handle, generation))
+}
+
+fn ticket_field(request: &Value) -> Result<crate::session::ObservationTicket, Open2dError> {
+    let entry = request
+        .get("ticket")
+        .ok_or_else(|| Open2dError::invalid_input("missing field `ticket`"))?;
+    serde_json::from_value(entry.clone()).map_err(|error| Open2dError::invalid_input(format!("field `ticket`: {error}")))
 }
 
 fn summary(project: &Project) -> Value {
@@ -601,8 +700,38 @@ pub fn execute(request_json: &str) -> Result<String, Open2dError> {
         }
         "session.select" => {
             let mut session = session_field(&request)?;
-            session.select(opt_str(&request, "instance").map(str::to_owned));
-            json!({ "session": session })
+            let requested = match request.get("instance") {
+                None | Some(Value::Null) => None,
+                Some(_) => Some(req_str(&request, "instance")?.to_owned()),
+            };
+            let entry = session.select(requested)?;
+            json!({ "session": session, "entry": entry })
+        }
+        "session.listSelection" => {
+            let session = session_field(&request)?;
+            json!({ "entries": list_selection(&session.project) })
+        }
+        "session.frameOutfit" => {
+            let session = session_field(&request)?;
+            let instance = req_str(&request, "instance")?;
+            let frame = opt_u32(&request, "frame")?.unwrap_or(session.playhead.max(0.0).floor() as u32);
+            json!({ "outfit": session.frame_outfit_at(instance, frame)? })
+        }
+        "session.hitTest" => {
+            let session = session_field(&request)?;
+            let scope = ReadScope::from_option(opt_str(&request, "scope"))?;
+            let frame = req_u32(&request, "frame")?;
+            let x = req_f64(&request, "x")? as f32;
+            let y = req_f64(&request, "y")? as f32;
+            json!({ "hit": session.hit_test_scope(scope, frame, x, y)? })
+        }
+        "session.renderPng" => {
+            let session = session_field(&request)?;
+            let scope = ReadScope::from_option(opt_str(&request, "scope"))?;
+            let frame = req_u32(&request, "frame")?;
+            let png = session.render_png_scope(scope, frame)?;
+            let base64 = base64_encode(&png);
+            json!({ "pngBase64": base64 })
         }
         "session.setProject" => {
             let mut session = session_field(&request)?;
@@ -664,21 +793,26 @@ pub fn execute(request_json: &str) -> Result<String, Open2dError> {
             let session = session_field(&request)?;
             let instance = req_str(&request, "instance")?;
             let fix = req_str(&request, "fix")?;
-            json!({ "report": session.hand_fix_report(instance, fix)? })
+            let scope = ReadScope::from_option(opt_str(&request, "scope"))?;
+            json!({ "report": session.hand_fix_report_scope(instance, fix, scope)? })
         }
         "session.cancelWardrobe" => {
             let mut session = session_field(&request)?;
-            let outfit = session.cancel_wardrobe()?;
+            let token = opt_u64(&request, "token")?;
+            let outfit = session.cancel_wardrobe_token(token)?;
             json!({ "session": session, "outfit": outfit })
         }
         "session.commitWardrobe" => {
             let mut session = session_field(&request)?;
-            let outfit = session.commit_wardrobe()?;
+            let token = opt_u64(&request, "token")?;
+            let outfit = session.commit_wardrobe_token(token)?;
             json!({ "session": session, "outfit": outfit })
         }
         "session.evaluate" => {
             let session = session_field(&request)?;
-            json!({ "table": session.frame_table()? })
+            let scope = ReadScope::from_option(opt_str(&request, "scope"))?;
+            let frame = opt_u32(&request, "frame")?.unwrap_or(session.playhead.max(0.0).floor() as u32);
+            json!({ "table": session.frame_table_scope(scope, frame)? })
         }
         "session.info" => {
             let session = session_field(&request)?;
@@ -699,6 +833,200 @@ pub fn execute(request_json: &str) -> Result<String, Open2dError> {
             let project = project_field(&request)?;
             let instance = req_str(&request, "instance")?;
             json!({ "outfit": instance_outfit(&project, instance)? })
+        }
+        "resident.open" => {
+            let project = project_field(&request)?;
+            let playhead = match request.get("playhead") {
+                None | Some(Value::Null) => 0.0,
+                Some(_) => req_f64(&request, "playhead")?,
+            };
+            let selection = opt_str(&request, "selection").map(str::to_owned);
+            let mut store = resident_store().lock().map_err(|error| Open2dError::internal(format!("resident store lock: {error}")))?;
+            let handle = store.open(project, playhead, selection)?;
+            let session = store.get(handle, 1)?;
+            json!({ "handle": handle, "generation": session.generation, "revision": session.project.revision })
+        }
+        "resident.close" => {
+            let (handle, generation) = resident_handle(&request)?;
+            let mut store = resident_store().lock().map_err(|error| Open2dError::internal(format!("resident store lock: {error}")))?;
+            store.close(handle, generation)?;
+            json!({ "closed": true, "count": store.len(), "nextHandle": store.next_handle() })
+        }
+        "resident.info" => {
+            let (handle, generation) = resident_handle(&request)?;
+            let store = resident_store().lock().map_err(|error| Open2dError::internal(format!("resident store lock: {error}")))?;
+            let session = store.get(handle, generation)?;
+            json!({
+                "handle": session.handle,
+                "generation": session.generation,
+                "revision": session.project.revision,
+                "playhead": session.playhead,
+                "selection": session.selection,
+                "pending": session.pending.is_some(),
+                "count": store.len(),
+                "nextHandle": store.next_handle(),
+            })
+        }
+        "resident.explain" => {
+            let (handle, generation) = resident_handle(&request)?;
+            let instance = req_str(&request, "instance")?;
+            let frame = opt_u32(&request, "frame")?.unwrap_or(0);
+            let store = resident_store().lock().map_err(|error| Open2dError::internal(format!("resident store lock: {error}")))?;
+            json!({ "explain": store.explain(handle, generation, instance, frame)? })
+        }
+        "resident.plan" => {
+            let (handle, generation) = resident_handle(&request)?;
+            let instance = req_str(&request, "instance")?;
+            let store = resident_store().lock().map_err(|error| Open2dError::internal(format!("resident store lock: {error}")))?;
+            json!({ "plan": store.plan(handle, generation, instance)? })
+        }
+        "resident.ticket" => {
+            let (handle, generation) = resident_handle(&request)?;
+            let scope = ReadScope::from_option(opt_str(&request, "scope"))?;
+            let frame = req_u32(&request, "frame")?;
+            let store = resident_store().lock().map_err(|error| Open2dError::internal(format!("resident store lock: {error}")))?;
+            json!({ "ticket": store.issue_ticket(handle, generation, scope, frame)? })
+        }
+        "resident.begin" => {
+            let (handle, generation) = resident_handle(&request)?;
+            let instance = req_str(&request, "instance")?;
+            let mut store = resident_store().lock().map_err(|error| Open2dError::internal(format!("resident store lock: {error}")))?;
+            let session = store.get_mut(handle, generation)?;
+            let outfit = session.begin_wardrobe(instance)?;
+            json!({ "generation": session.generation, "outfit": outfit })
+        }
+        "resident.equip" => {
+            let (handle, generation) = resident_handle(&request)?;
+            let slot = WardrobeSlot::parse(req_str(&request, "slot")?)?;
+            let item = req_str(&request, "item")?;
+            let mut store = resident_store().lock().map_err(|error| Open2dError::internal(format!("resident store lock: {error}")))?;
+            let session = store.get_mut(handle, generation)?;
+            let outfit = session.equip(slot, item)?;
+            json!({ "generation": session.generation, "outfit": outfit })
+        }
+        "resident.equipAt" => {
+            let (handle, generation) = resident_handle(&request)?;
+            let slot = WardrobeSlot::parse(req_str(&request, "slot")?)?;
+            let item = req_str(&request, "item")?;
+            let frame = req_u32(&request, "frame")?;
+            let end = opt_u32(&request, "end")?;
+            let mut store = resident_store().lock().map_err(|error| Open2dError::internal(format!("resident store lock: {error}")))?;
+            let session = store.get_mut(handle, generation)?;
+            let outfit = session.equip_at(frame, end, slot, item)?;
+            json!({ "generation": session.generation, "outfit": outfit })
+        }
+        "resident.preview" => {
+            let (handle, generation) = resident_handle(&request)?;
+            let store = resident_store().lock().map_err(|error| Open2dError::internal(format!("resident store lock: {error}")))?;
+            let session = store.get(handle, generation)?;
+            json!({ "preview": session.preview_wardrobe()? })
+        }
+        "resident.cancel" => {
+            let (handle, generation) = resident_handle(&request)?;
+            let token = opt_u64(&request, "token")?;
+            let mut store = resident_store().lock().map_err(|error| Open2dError::internal(format!("resident store lock: {error}")))?;
+            let session = store.get_mut(handle, generation)?;
+            let outfit = session.cancel_wardrobe_token(token)?;
+            json!({ "generation": session.generation, "outfit": outfit })
+        }
+        "resident.commit" => {
+            let (handle, generation) = resident_handle(&request)?;
+            let token = opt_u64(&request, "token")?;
+            let mut store = resident_store().lock().map_err(|error| Open2dError::internal(format!("resident store lock: {error}")))?;
+            let session = store.get_mut(handle, generation)?;
+            let outfit = session.commit_wardrobe_token(token)?;
+            json!({ "generation": session.generation, "revision": session.project.revision, "outfit": outfit })
+        }
+        "resident.undo" => {
+            let (handle, generation) = resident_handle(&request)?;
+            let mut store = resident_store().lock().map_err(|error| Open2dError::internal(format!("resident store lock: {error}")))?;
+            let session = store.get_mut(handle, generation)?;
+            session.undo()?;
+            json!({ "generation": session.generation, "revision": session.project.revision })
+        }
+        "resident.redo" => {
+            let (handle, generation) = resident_handle(&request)?;
+            let mut store = resident_store().lock().map_err(|error| Open2dError::internal(format!("resident store lock: {error}")))?;
+            let session = store.get_mut(handle, generation)?;
+            session.redo()?;
+            json!({ "generation": session.generation, "revision": session.project.revision })
+        }
+        "resident.beginPatch" => {
+            let (handle, generation) = resident_handle(&request)?;
+            let instance = req_str(&request, "instance")?;
+            let start = req_u32(&request, "start")?;
+            let end = req_u32(&request, "end")?;
+            let base_ref = req_str(&request, "baseRef")?;
+            let scope = crate::patch::PatchScope::from_option(opt_str(&request, "scope"))?;
+            let mut store = resident_store().lock().map_err(|error| Open2dError::internal(format!("resident store lock: {error}")))?;
+            let session = store.get_mut(handle, generation)?;
+            session.begin_patch(instance, start, end, base_ref, scope)?;
+            json!({ "generation": session.generation, "token": session.pending_patch.as_ref().map(|txn| txn.token) })
+        }
+        "resident.setPatchMarker" => {
+            let (handle, generation) = resident_handle(&request)?;
+            let rect = req_f32_array4(&request, "rect")?;
+            let color = req_u8_array4(&request, "color")?;
+            let mut store = resident_store().lock().map_err(|error| Open2dError::internal(format!("resident store lock: {error}")))?;
+            let session = store.get_mut(handle, generation)?;
+            session.set_patch_marker(rect, color)?;
+            json!({ "generation": session.generation })
+        }
+        "resident.patchPreview" => {
+            let (handle, generation) = resident_handle(&request)?;
+            let store = resident_store().lock().map_err(|error| Open2dError::internal(format!("resident store lock: {error}")))?;
+            let session = store.get(handle, generation)?;
+            json!({ "plan": session.patch_preview()? })
+        }
+        "resident.commitPatch" => {
+            let (handle, generation) = resident_handle(&request)?;
+            let token = opt_u64(&request, "token")?;
+            let mut store = resident_store().lock().map_err(|error| Open2dError::internal(format!("resident store lock: {error}")))?;
+            let session = store.get_mut(handle, generation)?;
+            let plan = session.commit_patch_token(token)?;
+            json!({ "generation": session.generation, "revision": session.project.revision, "plan": plan })
+        }
+        "resident.cancelPatch" => {
+            let (handle, generation) = resident_handle(&request)?;
+            let token = opt_u64(&request, "token")?;
+            let mut store = resident_store().lock().map_err(|error| Open2dError::internal(format!("resident store lock: {error}")))?;
+            let session = store.get_mut(handle, generation)?;
+            session.cancel_patch_token(token)?;
+            json!({ "generation": session.generation })
+        }
+        "resident.patchExplain" => {
+            let (handle, generation) = resident_handle(&request)?;
+            let instance = req_str(&request, "instance")?;
+            let frame = req_u32(&request, "frame")?;
+            let store = resident_store().lock().map_err(|error| Open2dError::internal(format!("resident store lock: {error}")))?;
+            let session = store.get(handle, generation)?;
+            json!({ "explain": session.patch_explain(instance, frame)? })
+        }
+        "resident.audioTrack" => {
+            let (handle, generation) = resident_handle(&request)?;
+            let sample_rate = opt_u32(&request, "sampleRate")?.unwrap_or(48_000);
+            let store = resident_store().lock().map_err(|error| Open2dError::internal(format!("resident store lock: {error}")))?;
+            let session = store.get(handle, generation)?;
+            json!({ "track": session.audio_track(sample_rate) })
+        }
+        "resident.observe" => {
+            let ticket = ticket_field(&request)?;
+            let kind = req_str(&request, "kind")?;
+            let store = resident_store().lock().map_err(|error| Open2dError::internal(format!("resident store lock: {error}")))?;
+            match kind {
+                "table" => json!({ "table": store.observe_table(&ticket)? }),
+                "hit" => {
+                    let x = req_f64(&request, "x")? as f32;
+                    let y = req_f64(&request, "y")? as f32;
+                    json!({ "hit": store.observe_hit(&ticket, x, y)? })
+                }
+                "fix" => {
+                    let instance = req_str(&request, "instance")?;
+                    let fix = req_str(&request, "fix")?;
+                    json!({ "report": store.observe_fix(&ticket, instance, fix)? })
+                }
+                other => return Err(Open2dError::invalid_input(format!("unknown observe kind `{other}`"))),
+            }
         }
         other => return Err(Open2dError::invalid_input(format!("unknown command `{other}`"))),
     };

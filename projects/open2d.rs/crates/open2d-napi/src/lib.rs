@@ -11,7 +11,12 @@ use serde_json::{Value, json};
 use wae::{Error, Result, function, object, register_module};
 
 fn map_error(error: Open2dError) -> Error {
-    Error::new(error.to_string()).code(error.code())
+    let mut mapped = Error::new(error.to_string()).code(error.code());
+    let candidates = error.candidates();
+    if !candidates.is_empty() {
+        mapped = mapped.detail(json!({ "candidates": candidates }));
+    }
+    mapped
 }
 
 fn parse_value(text: &str) -> Result<Value> {
