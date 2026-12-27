@@ -116,6 +116,9 @@ pub enum ClipSpace {
 /// A resolved mesh means the window follows the piece; a plain layer keeps the
 /// old layer-clip behaviour so existing projects are not globally rewritten.
 fn clip_space(info: &DrawLayer) -> ClipSpace {
+    if info.mask_space == "stage" {
+        return ClipSpace::StageFixed;
+    }
     if info.uv_mesh.is_some() || info.mesh.is_some() {
         ClipSpace::ClipFollowing
     }

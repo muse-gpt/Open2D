@@ -32,6 +32,15 @@ fn default_blend() -> String {
     "normal".to_owned()
 }
 
+fn default_mask_space() -> String {
+    "layer".to_owned()
+}
+
+/// Mask spaces supported for layer clipping windows; `stage` keeps points in final stage pixels.
+pub fn is_supported_mask_space(space: &str) -> bool {
+    matches!(space, "layer" | "stage")
+}
+
 /// Blend modes supported for layer compositing; `add` maps to additive light accumulation.
 pub fn is_supported_layer_blend(blend: &str) -> bool {
     matches!(blend, "normal" | "add" | "multiply" | "screen")
@@ -1009,6 +1018,16 @@ pub struct TintKey {
     pub tint: [f32; 3],
 }
 
+/// One sampled stage-space polygon mask key; holds until the next key.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MaskKey {
+    /// Component-local start frame; holds until the next key.
+    pub frame: u32,
+    /// Closed polygon vertices in stage pixels (used when `maskSpace` is `stage`).
+    pub points: Vec<[f32; 2]>,
+}
+
 /// One layer of a component timeline.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1048,9 +1067,15 @@ pub struct Layer {
     /// Optional keyed transform tween.
     #[serde(default)]
     pub tween: Option<Tween>,
-    /// Optional layer mask in layer-local coordinates.
+    /// Optional layer mask in layer-local coordinates, or in stage pixels when `mask_space` is `stage`.
     #[serde(default)]
     pub mask: Option<Mask>,
+    /// Coordinate space of `mask`: `layer` (default) or `stage` (final stage pixels).
+    #[serde(default = "default_mask_space")]
+    pub mask_space: String,
+    /// Sampled stage-space polygon mask overrides; the last key with `frame <= local frame` wins.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mask_keys: Vec<MaskKey>,
     /// Optional skeleton binding; the layer transform is applied inside the binding frame.
     #[serde(default)]
     pub binding: Option<LayerBinding>,
@@ -1081,6 +1106,8 @@ impl Default for Layer {
             tint_keys: Vec::new(),
             tween: None,
             mask: None,
+            mask_space: default_mask_space(),
+            mask_keys: Vec::new(),
             binding: None,
             visible: true,
             deformers: Vec::new(),
@@ -1915,6 +1942,40 @@ pub fn validate_stage<S: Stage + ?Sized>(stage: &S) -> Result<(), Open2dError> {
                             layer.id, component.id
                         )));
                     }
+                }
+            }
+            if !is_supported_mask_space(&layer.mask_space) {
+                return Err(Open2dError::invalid_scene(format!(
+                    "layer `{}` in `{}` has unsupported mask space `{}`",
+                    layer.id, component.id, layer.mask_space
+                )));
+            }
+            for window in layer.mask_keys.windows(2) {
+                if window[0].frame >= window[1].frame {
+                    return Err(Open2dError::invalid_scene(format!(
+                        "layer `{}` in `{}` mask keys must be ordered by strictly increasing frame",
+                        layer.id, component.id
+                    )));
+                }
+            }
+            for key in &layer.mask_keys {
+                if key.frame >= component.duration_frames {
+                    return Err(Open2dError::invalid_scene(format!(
+                        "layer `{}` in `{}` mask key frame {} is outside duration {}",
+                        layer.id, component.id, key.frame, component.duration_frames
+                    )));
+                }
+                if key.points.len() < 3 || key.points.iter().flatten().any(|value| !value.is_finite()) {
+                    return Err(Open2dError::invalid_scene(format!(
+                        "layer `{}` in `{}` mask key at frame {} must hold at least 3 finite polygon vertices",
+                        layer.id, component.id, key.frame
+                    )));
+                }
+                if layer.mask_space != "stage" {
+                    return Err(Open2dError::invalid_scene(format!(
+                        "layer `{}` in `{}` mask keys require maskSpace `stage`",
+                        layer.id, component.id
+                    )));
                 }
             }
         }

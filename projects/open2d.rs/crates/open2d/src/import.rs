@@ -23,7 +23,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::model::{
-    BitmapAsset, Element, Layer, LayerDeformer, MeshDef, MeshDeformKey, MeshVertex, OpacityKey, OrderKey, ParametricDef,
+    BitmapAsset, Element, Layer, LayerDeformer, Mask, MaskKey, MeshDef, MeshDeformKey, MeshVertex, OpacityKey, OrderKey, ParametricDef,
     ParameterDef, ParameterTrack, ParameterTrackKey, Project, ProjectCreateOptions, TintKey, TimelineEvent,
     TrackInterpolation, Transform,
 };
@@ -2041,6 +2041,8 @@ fn import_psd(bytes: &[u8], name: &str, probe: &ProbeReport, request: &ImportAss
             opacity,
             tween: None,
             mask: None,
+            mask_space: "layer".to_owned(),
+            mask_keys: Vec::new(),
             binding: None,
             visible,
             deformers: Vec::new(),
@@ -2108,6 +2110,8 @@ fn import_still_image(bytes: &[u8], name: &str, probe: &ProbeReport, request: &I
         opacity: 1.0,
         tween: None,
         mask: None,
+        mask_space: "layer".to_owned(),
+        mask_keys: Vec::new(),
         binding: None,
         visible: true,
         deformers: Vec::new(),
@@ -2249,6 +2253,8 @@ fn try_import_png_sequence(
         opacity: 1.0,
         tween: None,
         mask: None,
+        mask_space: "layer".to_owned(),
+        mask_keys: Vec::new(),
         binding: None,
         visible: true,
         deformers: Vec::new(),
@@ -2388,6 +2394,8 @@ fn import_standalone_atlas(
                 opacity: 1.0,
                 tween: None,
                 mask: None,
+                mask_space: "layer".to_owned(),
+                mask_keys: Vec::new(),
                 binding: None,
                 visible: true,
                 deformers: Vec::new(),
@@ -2839,6 +2847,8 @@ fn push_mesh_layer(
         tint_keys,
         tween: None,
         mask: None,
+        mask_space: "layer".to_owned(),
+        mask_keys: Vec::new(),
         binding: None,
         visible: true,
         deformers,
@@ -2947,6 +2957,65 @@ fn mesh_geometry_and_weights(
         add_loss(losses, "spine-mesh-degenerate-triangles", "Spine Mesh triangles", &format!("{slot_name}/{}", m.name), format!("Pruned {pruned} degenerate/out-of-bounds triangle(s) out of {raw_tri_count}; retained {} valid triangles", triangles.len()));
     }
     Some((MeshDef { vertices, triangles }, weights))
+}
+
+/// Evaluates one Spine clipping attachment polygon in Open2D stage coordinates for a frame.
+/// Unweighted vertices bind to the clipping slot bone; weighted vertices use official LBS weights.
+fn clipping_polygon_open(
+    vertices: &data_text_spine::model::SpineVertices,
+    slot_bone: usize,
+    frame_world: &[Affine2],
+) -> Option<Vec<[f32; 2]>> {
+    let mut points = Vec::with_capacity(vertices.vertex_count);
+    if !vertices.weighted {
+        let xy = vertices.unweighted_xy();
+        if xy.len() < vertices.vertex_count {
+            return None;
+        }
+        let slot_world = frame_world.get(slot_bone)?;
+        for item in xy.iter().take(vertices.vertex_count) {
+            points.push(slot_world.apply([item[0], -item[1]]));
+        }
+    } else {
+        let mut b_cursor = 0usize;
+        let mut f_cursor = 0usize;
+        for _ in 0..vertices.vertex_count {
+            let bone_count = *vertices.bones.get(b_cursor)?;
+            b_cursor += 1;
+            let mut acc = [0.0_f32, 0.0_f32];
+            let mut total_w = 0.0_f32;
+            for _ in 0..bone_count {
+                let bi = *vertices.bones.get(b_cursor)?;
+                b_cursor += 1;
+                let px = *vertices.vertices.get(f_cursor)?;
+                let py = *vertices.vertices.get(f_cursor + 1)?;
+                let w = *vertices.vertices.get(f_cursor + 2)?;
+                f_cursor += 3;
+                if !w.is_finite() || w <= 0.0 {
+                    continue;
+                }
+                let world_pt = frame_world.get(bi)?.apply([px, -py]);
+                acc[0] += world_pt[0] * w;
+                acc[1] += world_pt[1] * w;
+                total_w += w;
+            }
+            if total_w <= 1e-8 {
+                return None;
+            }
+            points.push([acc[0] / total_w, acc[1] / total_w]);
+        }
+    }
+    if points.len() < 3 || points.iter().flatten().any(|value| !value.is_finite()) {
+        return None;
+    }
+    Some(points)
+}
+
+fn clipping_polygon_differs(a: &[[f32; 2]], b: &[[f32; 2]]) -> bool {
+    a.len() != b.len()
+        || a.iter()
+            .zip(b)
+            .any(|(p, q)| (p[0] - q[0]).abs() > 1e-3 || (p[1] - q[1]).abs() > 1e-3)
 }
 
 /// Attempts to recover attachment pixels from a standalone region PNG when the atlas page or
@@ -3163,6 +3232,7 @@ fn import_spine(
         .collect();
     let mut pose_keys: Vec<SkeletonPoseKey> = Vec::new();
     let mut deform_tracks: Vec<BakedDeformTrack> = Vec::new();
+    let mut frame_worlds_open: Vec<Vec<Affine2>> = vec![rest_world.clone(); duration_frames as usize];
     if let Some(anim) = selected_anim {
         if !anim.path_timelines.is_empty() || !anim.physics_timelines.is_empty() {
             add_loss(&mut losses, "constraint-timeline-unmapped", "Spine constraint timelines", &anim.name, format!("path={} physics={} timeline(s) not evaluated on Open2D skeleton (IK/Transform timelines are baked)", anim.path_timelines.len(), anim.physics_timelines.len()));
@@ -3177,6 +3247,10 @@ fn import_spine(
         for frame in 0..duration_frames {
             let time = frame as f32 / fps as f32;
             let worlds = runtime.frame_worlds(anim, time);
+            frame_worlds_open[frame as usize] = worlds
+                .iter()
+                .map(|world| spine_bake::world_to_open(world, origin))
+                .collect();
             let BakedPose { locals, local_affines } = runtime.bake_current_pose(&worlds, origin, &bone_ids);
             pose_keys.push(SkeletonPoseKey {
                 frame,
@@ -3274,6 +3348,7 @@ fn import_spine(
 
     let mut elements: Vec<Element> = Vec::new();
     let mut layers: Vec<Layer> = Vec::new();
+    let mut spine_layer_slots: Vec<(usize, String, usize)> = Vec::new();
     let mut tex_counter = 0usize;
     let mut non_normal_blend_layers = 0usize;
     let mut unsupported_blend_slots = 0usize;
@@ -3356,15 +3431,21 @@ fn import_spine(
                         None => continue,
                     }
                 }
+                SpineAttachment::Clipping { end_slot, vertices, .. } => {
+                    if end_slot.is_some_and(|end| end > s_idx && end < skel.slots.len()) && vertices.vertex_count >= 3 {
+                        continue;
+                    }
+                    add_loss(&mut losses, "spine-clipping-invalid", "Spine clipping attachment", &format!("{} / {key}", slot.name), "Clipping attachment has no valid end slot or fewer than 3 vertices; skipped");
+                    continue;
+                }
                 other => {
                     let kind = match other {
                         SpineAttachment::BoundingBox { .. } => "bounding-box",
                         SpineAttachment::Path { .. } => "path",
                         SpineAttachment::Point { .. } => "point",
-                        SpineAttachment::Clipping { .. } => "clipping",
                         _ => "other",
                     };
-                    add_loss(&mut losses, "spine-non-renderable-attachment", "Spine non-mesh attachment", &format!("{} / {key}", slot.name), format!("Attachment type `{kind}` is collision/path/point/clip metadata and not a drawable bitmap in Spine either; skipped visual layer"));
+                    add_loss(&mut losses, "spine-non-renderable-attachment", "Spine non-mesh attachment", &format!("{} / {key}", slot.name), format!("Attachment type `{kind}` is collision/bounds/path/point metadata and not a drawable bitmap in Spine either; skipped visual layer"));
                     continue;
                 }
             };
@@ -3557,9 +3638,95 @@ fn import_spine(
             if slot_blend != "normal" {
                 non_normal_blend_layers += 1;
             }
+            if let Some(layer_idx) = layers.len().checked_sub(1) {
+                spine_layer_slots.push((s_idx, key.clone(), layer_idx));
+            }
             source_map.insert(format!("spine:attachment:{}:{}", slot.name, key), layer_id.clone());
             source_map.entry(format!("spine:slot:{}", slot.name)).or_insert_with(|| layer_id);
             sub_index += 1;
+        }
+    }
+
+    // Bake active Spine clipping attachments into per-frame stage-space polygon masks on every
+    // layer whose slot falls inside a clipping range. Clipping slot itself draws nothing.
+    if !spine_layer_slots.is_empty() && !skel.slots.is_empty() {
+        let mut frame_clips: Vec<Vec<(usize, usize, Vec<[f32; 2]>)>> = vec![Vec::new(); duration_frames as usize];
+        let mut clipping_slot_keys: BTreeSet<(usize, String)> = BTreeSet::new();
+        let selected_skin = selected_skin_idx.map(|si| &skel.skins[si]);
+        for s_idx in 0..slot_count {
+            for f in 0..duration_frames as usize {
+                let Some(key) = frame_keys[s_idx][f].as_deref() else { continue };
+                let attachment = match selected_skin {
+                    Some(skin) => skin.find(s_idx, key).or_else(|| {
+                        if animated_attachment_keys.contains(&(s_idx, key.to_owned())) {
+                            find_attachment_in_skins(&skel, s_idx, key)
+                        } else {
+                            None
+                        }
+                    }),
+                    None => find_attachment_in_skins(&skel, s_idx, key),
+                };
+                if let Some(SpineAttachment::Clipping { end_slot: Some(end), vertices, .. }) = attachment
+                    && *end > s_idx
+                    && *end < slot_count
+                    && let Some(points) = clipping_polygon_open(vertices, skel.slots[s_idx].bone, &frame_worlds_open[f])
+                {
+                    frame_clips[f].push((s_idx, *end, points));
+                    clipping_slot_keys.insert((s_idx, key.to_owned()));
+                }
+            }
+        }
+        let stage_full_polygon: Vec<[f32; 2]> = vec![
+            [-1.0, -1.0],
+            [width as f32 + 1.0, -1.0],
+            [width as f32 + 1.0, height as f32 + 1.0],
+            [-1.0, height as f32 + 1.0],
+        ];
+        let mut clipped_layer_count = 0usize;
+        for (s_idx, _key, layer_idx) in spine_layer_slots {
+            let mut frame_masks: Vec<Option<Vec<[f32; 2]>>> = Vec::with_capacity(duration_frames as usize);
+            let mut any_clipped = false;
+            for f in 0..duration_frames as usize {
+                let active = frame_clips[f]
+                    .iter()
+                    .filter(|(clip_slot, end_slot, _)| *clip_slot < s_idx && s_idx <= *end_slot)
+                    .max_by_key(|(clip_slot, _, _)| *clip_slot);
+                if active.is_some() {
+                    any_clipped = true;
+                }
+                frame_masks.push(active.map(|(_, _, points)| points.clone()));
+            }
+            if !any_clipped {
+                continue;
+            }
+            clipped_layer_count += 1;
+            let first = frame_masks[0].clone().unwrap_or_else(|| stage_full_polygon.clone());
+            let needs_keys = frame_masks.iter().any(|mask| {
+                let points = mask.clone().unwrap_or_else(|| stage_full_polygon.clone());
+                clipping_polygon_differs(&points, &first)
+            });
+            let mut mask_keys: Vec<MaskKey> = Vec::new();
+            if needs_keys {
+                let mut prev: Option<Vec<[f32; 2]>> = None;
+                for (f, mask) in frame_masks.iter().enumerate() {
+                    let points = mask.clone().unwrap_or_else(|| stage_full_polygon.clone());
+                    if prev.as_ref().is_none_or(|last| clipping_polygon_differs(last, &points)) {
+                        mask_keys.push(MaskKey { frame: f as u32, points: points.clone() });
+                        prev = Some(points);
+                    }
+                }
+            }
+            let layer = &mut layers[layer_idx];
+            layer.mask = Some(Mask::Polygon { points: first });
+            layer.mask_space = "stage".to_owned();
+            layer.mask_keys = mask_keys;
+        }
+        if clipped_layer_count > 0 || !clipping_slot_keys.is_empty() {
+            notes.push(format!(
+                "Spine clipping: {} active clipping attachment(s) baked into stage-space polygon masks on {} layer(s)",
+                clipping_slot_keys.len(),
+                clipped_layer_count
+            ));
         }
     }
 

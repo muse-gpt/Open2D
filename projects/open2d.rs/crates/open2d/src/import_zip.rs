@@ -533,6 +533,8 @@ pub(super) fn import_ora(
             opacity: group_op.clamp(0.0, 1.0),
             tween: None,
             mask: None,
+            mask_space: "layer".to_owned(),
+            mask_keys: Vec::new(),
             binding: None,
             visible: *group_vis,
             deformers: Vec::new(),

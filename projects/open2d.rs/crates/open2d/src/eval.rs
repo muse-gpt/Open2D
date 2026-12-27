@@ -111,6 +111,9 @@ pub struct DrawLayer {
     pub tint: [f32; 3],
     /// Effective layer or piece mask, if any.
     pub mask: Option<Mask>,
+    /// Coordinate space of `mask`: `layer` or `stage`.
+    #[serde(default = "default_mask_space")]
+    pub mask_space: String,
     /// Wardrobe slot when the drawable comes from an outfit item.
     pub slot: Option<WardrobeSlot>,
     /// Wardrobe item id when the drawable comes from an outfit item.
@@ -455,6 +458,10 @@ fn default_blend() -> String {
     "normal".to_owned()
 }
 
+fn default_mask_space() -> String {
+    "layer".to_owned()
+}
+
 fn sampled_layer_tint(layer: &Layer, local_frame: u32) -> [f32; 3] {
     layer
         .tint_keys
@@ -463,6 +470,13 @@ fn sampled_layer_tint(layer: &Layer, local_frame: u32) -> [f32; 3] {
         .find(|key| key.frame <= local_frame)
         .map(|key| key.tint)
         .unwrap_or(layer.tint)
+}
+
+fn sampled_layer_mask(layer: &Layer, local_frame: u32) -> Option<Mask> {
+    if let Some(key) = layer.mask_keys.iter().rev().find(|key| key.frame <= local_frame) {
+        return Some(Mask::Polygon { points: key.points.clone() });
+    }
+    layer.mask.clone()
 }
 
 fn sampled_layer_order(component: &ComponentDef, layer: &Layer, local_frame: u32) -> i32 {
@@ -590,6 +604,7 @@ fn direct_draw_info(
         blend: layer.blend.clone(),
         tint,
         mask,
+        mask_space: layer.mask_space.clone(),
         slot: None,
         item: None,
         instance_path: instance_path.map(str::to_owned),
@@ -868,7 +883,7 @@ fn collect_component<S: Stage + ?Sized>(
                     &entry_affine,
                     opacity,
                     tint,
-                    layer.mask.clone(),
+                    sampled_layer_mask(layer, local_frame),
                 );
                 info.nodes = resolved_nodes;
                 info.mesh = resolved_mesh;
@@ -887,7 +902,7 @@ fn collect_component<S: Stage + ?Sized>(
                     &entry_affine,
                     opacity,
                     tint,
-                    layer.mask.clone(),
+                    sampled_layer_mask(layer, local_frame),
                 );
                 info.nodes = resolved_nodes;
                 info.mesh = resolved_mesh;
@@ -1090,6 +1105,7 @@ fn collect_component<S: Stage + ?Sized>(
                         blend: "normal".to_owned(),
                         tint: [1.0, 1.0, 1.0],
                         mask: piece.mask.clone(),
+                        mask_space: "layer".to_owned(),
                         slot: Some(def.slot),
                         item: Some(item_id.clone()),
                         instance_path: instance_path.map(str::to_owned),
@@ -1142,6 +1158,7 @@ fn collect_component<S: Stage + ?Sized>(
                 blend: "normal".to_owned(),
                 tint: [1.0, 1.0, 1.0],
                 mask: None,
+                mask_space: "layer".to_owned(),
                 slot: Some(def.slot),
                 item: Some(item_id.clone()),
                 instance_path: instance_path.map(str::to_owned),
@@ -1439,3 +1456,4 @@ fn evaluate_hit<S: Stage + ?Sized>(
     }
     Ok(None)
 }
+

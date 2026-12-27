@@ -1572,6 +1572,8 @@ pub(super) fn import_lottie_value(
             tint_keys: Vec::new(),
             tween: None,
             mask: None,
+            mask_space: "layer".to_owned(),
+            mask_keys: Vec::new(),
             binding: None,
             visible: true,
             deformers: Vec::new(),

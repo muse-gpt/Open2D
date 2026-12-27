@@ -604,3 +604,87 @@ fn spine_unknown_slot_blend_is_reported_as_loss() {
     assert!(losses.iter().any(|l| l == "blend-mode-normalized"), "unknown blend reported: {losses:?}");
     assert_eq!(res.project.components[0].layers[0].blend, "normal");
 }
+
+#[test]
+fn spine_clipping_attachment_is_baked_as_stage_mask_and_rendered() {
+    let val = json!({
+        "skeleton": { "spine": "4.2.10", "x": -32, "y": -32, "width": 64, "height": 64, "fps": 30 },
+        "bones": [
+            { "name": "root" },
+            { "name": "clipBone", "parent": "root" }
+        ],
+        "slots": [
+            { "name": "clip", "bone": "clipBone", "attachment": "shape" },
+            { "name": "base", "bone": "root", "attachment": "q" }
+        ],
+        "skins": [{
+            "name": "default",
+            "attachments": {
+                "clip": { "shape": {
+                    "type": "clipping", "end": "base", "vertexCount": 4,
+                    "vertices": [-2, -2, 2, -2, 2, 2, -2, 2]
+                } },
+                "base": { "q": { "type": "region", "path": "quad", "width": 16, "height": 16 } }
+            }
+        }],
+        "animations": {
+            "slide": {
+                "bones": { "clipBone": { "translate": [
+                    { "time": 0, "x": 0, "y": 0 },
+                    { "time": 1, "x": 4, "y": 0 }
+                ] } }
+            }
+        }
+    });
+    let text = serde_json::to_string(&val).unwrap();
+    let mut resources = BTreeMap::new();
+    resources.insert("clip.atlas".to_owned(), encode_base64(atlas_text().as_bytes()));
+    resources.insert("page.png".to_owned(), encode_base64(&make_png_page(32, 32)));
+    let req = ImportAssetRequest {
+        name: Some("clip.json".to_owned()),
+        bytes_base64: Some(encode_base64(text.as_bytes())),
+        resources_base64: resources,
+        width: Some(64),
+        height: Some(64),
+        strict: true,
+        ..ImportAssetRequest::default()
+    };
+    let res = import_asset(&req).expect("clipping spine import");
+    let losses = loss_codes(&res);
+    assert!(
+        !losses.iter().any(|l| l == "spine-non-renderable-attachment" || l == "spine-clipping-invalid"),
+        "active clipping is masked, not a skipped non-renderable loss: {losses:?}"
+    );
+    assert!(res.report.notes.iter().any(|n| n.contains("Spine clipping") && n.contains("1 active clipping attachment(s)") && n.contains("1 layer(s)")));
+    let comp = &res.project.components[0];
+    let base = comp.layers.iter().find(|l| l.id == "spine-base-q").expect("base layer");
+    assert_eq!(base.mask_space, "stage");
+    assert!(base.mask_keys.len() >= 2, "animated clipping polygon emits a mask track");
+    let frame0_pts = &base.mask_keys.first().unwrap().points;
+    let last_pts = &base.mask_keys.last().unwrap().points;
+    let min_x = |pts: &[[f32; 2]]| pts.iter().map(|p| p[0]).fold(f32::INFINITY, f32::min);
+    let max_x = |pts: &[[f32; 2]]| pts.iter().map(|p| p[0]).fold(f32::NEG_INFINITY, f32::max);
+    assert!((min_x(frame0_pts) - 30.0).abs() < 0.01 && (max_x(frame0_pts) - 34.0).abs() < 0.01, "frame 0 clip x range {frame0_pts:?}");
+    assert!((min_x(last_pts) - 34.0).abs() < 0.01 && (max_x(last_pts) - 38.0).abs() < 0.01, "last frame clip x range {last_pts:?}");
+    let table0 = open2d::evaluate(&res.project, 0).expect("evaluate clip frame 0");
+    let draw0 = table0.layers.iter().find(|d| d.layer == "spine-base-q").expect("base draw");
+    assert_eq!(draw0.mask_space, "stage");
+    assert!(matches!(draw0.mask, Some(open2d::Mask::Polygon { .. })));
+
+    let alpha = |project: &open2d::Project, frame: u32, x: u32, y: u32| {
+        let rendered = render_frame(project, frame).expect("render clip frame");
+        let i = ((y * rendered.width + x) * 4 + 3) as usize;
+        rendered.pixels[i]
+    };
+    assert_eq!(alpha(&res.project, 0, 31, 31), 255, "inside frame-0 clip polygon stays visible");
+    assert_eq!(alpha(&res.project, 0, 35, 31), 0, "outside frame-0 clip polygon is masked");
+    assert_eq!(alpha(&res.project, 30, 31, 31), 0, "clip moved right by frame 30");
+    assert_eq!(alpha(&res.project, 30, 35, 31), 255, "frame-30 clip polygon reveals the right window");
+
+    let reopened = open2d::Project::open(&res.project.save().unwrap()).expect("reopen clipping project");
+    assert_eq!(
+        render_frame(&reopened, 30).unwrap().pixels,
+        render_frame(&res.project, 30).unwrap().pixels,
+        "stage mask keys survive save/reopen"
+    );
+}

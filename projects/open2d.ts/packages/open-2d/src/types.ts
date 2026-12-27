@@ -437,6 +437,15 @@ export interface BitmapAsset {
 /** Layer compositing blend modes supported by the CPU renderer. */
 export type LayerBlend = 'normal' | 'add' | 'multiply' | 'screen';
 
+/** Coordinate space of a layer mask (stage keeps polygon points in final stage pixels). */
+export type MaskSpace = 'layer' | 'stage';
+
+/** Per-frame stage-space polygon mask key; holds until the next key. */
+export interface MaskKey {
+    frame: number;
+    points: [number, number][];
+}
+
 export interface Layer {
     id: string;
     name?: string;
@@ -456,6 +465,10 @@ export interface Layer {
     tintKeys?: TintKey[];
     tween?: Tween | null;
     mask?: Mask | null;
+    /** Mask coordinate space; defaults to layer. */
+    maskSpace?: MaskSpace;
+    /** Per-frame stage-space polygon mask track; when present the sampled polygon replaces mask. */
+    maskKeys?: MaskKey[];
     binding?: LayerBinding | null;
     visible?: boolean;
     deformers?: LayerDeformer[];
@@ -626,6 +639,7 @@ export interface DrawLayer {
     blend: LayerBlend;
     tint: [number, number, number];
     mask: Mask | null;
+    maskSpace: MaskSpace;
     slot: WardrobeSlot | null;
     item: string | null;
     instancePath: string | null;
@@ -1075,3 +1089,4 @@ export interface ImportReport {
     verifiedRoundtrip: boolean;
     notes: string[];
 }
+

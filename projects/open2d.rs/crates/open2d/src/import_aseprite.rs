@@ -956,6 +956,8 @@ pub(super) fn import_aseprite(
             opacity: effective_opacity(li),
             tween: None,
             mask: None,
+            mask_space: "layer".to_owned(),
+            mask_keys: Vec::new(),
             binding: None,
             visible,
             deformers: Vec::new(),

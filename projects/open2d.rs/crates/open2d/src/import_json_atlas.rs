@@ -441,6 +441,8 @@ pub(super) fn import_texture_atlas_data(
             opacity: 1.0,
             tween: None,
             mask: None,
+            mask_space: "layer".to_owned(),
+            mask_keys: Vec::new(),
             binding: None,
             visible: true,
             deformers: Vec::new(),

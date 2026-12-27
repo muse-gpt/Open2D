@@ -492,6 +492,8 @@ pub(super) fn import_svg(
                     opacity: item.opacity,
                     tween: None,
                     mask: None,
+                    mask_space: "layer".to_owned(),
+                    mask_keys: Vec::new(),
                     binding: None,
                     visible: true,
                     deformers: Vec::new(),

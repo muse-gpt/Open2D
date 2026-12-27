@@ -162,6 +162,44 @@ test('Spine JSON + atlas + PNG page imports editable rig with F4 and strict fail
     assert.throws(() => Project.importAsset({ name: 'hero.json', bytesBase64: b64(Buffer.from(spine)), resourcesBase64: incomplete, strict: true }));
 });
 
+test('Spine clipping attachment bakes a stage-space polygon mask track through TS API', () => {
+    const rgba = new Uint8Array(32 * 32 * 4);
+    for (let i = 0; i < 32 * 32; i++) { rgba[i * 4] = 30; rgba[i * 4 + 1] = 180; rgba[i * 4 + 2] = 240; rgba[i * 4 + 3] = 255; }
+    const page = encodePng(32, 32, rgba);
+    const atlas = ['page.png', 'size: 32, 32', 'format: RGBA8888', 'pma: false', 'body', '  bounds: 0, 0, 32, 32', ''].join('\n');
+    const spine = JSON.stringify({
+        skeleton: { spine: '4.2.10', width: 64, height: 64 },
+        bones: [{ name: 'root' }],
+        slots: [{ name: 'clip', bone: 'root', attachment: 'shape' }, { name: 'body', bone: 'root', attachment: 'part' }],
+        skins: [{
+            name: 'default',
+            attachments: {
+                clip: { shape: { type: 'clipping', end: 'body', vertexCount: 4, vertices: [-2, -2, 2, -2, 2, 2, -2, 2] } },
+                body: { part: { type: 'region', path: 'body', width: 32, height: 32 } },
+            },
+        }],
+        animations: { idle: { bones: { root: { translate: [{ time: 0, x: 0, y: 0 }, { time: 1, x: 8, y: 0 }] } } } },
+    });
+    const resourcesBase64 = { 'clip.atlas': b64(Buffer.from(atlas)), 'page.png': b64(page) };
+    const { project, report } = Project.importAsset({
+        name: 'clip.json', bytesBase64: b64(Buffer.from(spine)), resourcesBase64,
+        animation: 'idle', width: 128, height: 128, durationFrames: 24, strict: true,
+    });
+    assert.equal(report.format, 'spine-json');
+    assert.equal(report.achievedLevel, 'F4');
+    assert.ok(report.notes.some(n => n.includes('Spine clipping') && n.includes('stage-space polygon masks on 1 layer(s)')));
+    assert.ok(!report.losses.some(l => l.code === 'spine-non-renderable-attachment'));
+    const layer = project.data.components[0].layers.find(l => l.id === 'spine-body-part');
+    assert.equal(layer.maskSpace, 'stage');
+    assert.equal(layer.mask.kind, 'polygon');
+    assert.ok(layer.maskKeys.length >= 2, 'bone-driven clipping polygon sampled over frames');
+    assert.notDeepEqual(layer.maskKeys[0].points, layer.maskKeys[layer.maskKeys.length - 1].points);
+    const draw = project.frameTable(0).layers.find(l => l.layer === 'spine-body-part');
+    assert.equal(draw.maskSpace, 'stage');
+    assert.equal(draw.mask.kind, 'polygon');
+    assert.deepEqual(Project.open(project.save()).renderPng(5), project.renderPng(5));
+});
+
 test('Live2D motion3 parameter tracks and .moc3 F0-only honesty through TS API', () => {
     const motion = JSON.stringify({
         Version: 3, Meta: { Duration: 1, Fps: 30 },
