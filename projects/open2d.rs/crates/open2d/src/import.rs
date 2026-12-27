@@ -410,6 +410,64 @@ impl ResourceLoader {
         None
     }
 
+    /// Resolves `rel` under `base_rel`, preferring an exact path and then a unique ASCII
+    /// case-insensitive match in in-memory resources, disk, or ZIP members. Spine exports made on
+    /// Windows commonly mix letter case between the export stem, `.atlas`, and atlas page PNGs
+    /// (`C072_00.SKEL` / `c072_00.png`), while ZIP member names remain case-sensitive. Ambiguous
+    /// case-fold duplicates are rejected rather than guessed.
+    fn read_rel_casefold(&self, base_rel: &str, rel: &str) -> Option<(String, Vec<u8>)> {
+        if let Some(hit) = self.read_rel(base_rel, rel) {
+            return Some(hit);
+        }
+        let norm = resolve_under(base_rel, rel)?;
+        let wanted = norm.to_ascii_lowercase();
+        let resource_hits: Vec<&String> = self.resources.keys().filter(|k| k.to_ascii_lowercase() == wanted).collect();
+        if resource_hits.len() == 1 {
+            let key = resource_hits[0];
+            return self.resources.get(key).cloned().map(|bytes| (key.clone(), bytes));
+        }
+        if !resource_hits.is_empty() {
+            return None;
+        }
+        if let Some(root) = &self.root {
+            let (parent, file) = norm.rsplit_once('/').unwrap_or(("", norm.as_str()));
+            let dir = if parent.is_empty() { root.clone() } else { root.join(parent) };
+            if let Ok(entries) = std::fs::read_dir(&dir) {
+                let mut hits = Vec::new();
+                for entry in entries.flatten() {
+                    if entry.file_type().map(|ft| ft.is_file()).unwrap_or(false)
+                        && entry.file_name().to_string_lossy().eq_ignore_ascii_case(file)
+                    {
+                        hits.push(entry.path());
+                    }
+                }
+                if hits.len() == 1
+                    && let Ok(bytes) = std::fs::read(&hits[0])
+                {
+                    let hit_rel = hits[0]
+                        .strip_prefix(root)
+                        .ok()
+                        .map(|p| p.to_string_lossy().replace('\\', "/"))
+                        .unwrap_or(norm.clone());
+                    return Some((hit_rel, bytes));
+                }
+                if !hits.is_empty() {
+                    return None;
+                }
+            }
+        }
+        if let Some(zip) = &self.zip {
+            let mut keys: Vec<String> = zip.norm_keys().into_iter().filter(|k| k.to_ascii_lowercase() == wanted).collect();
+            if keys.len() == 1 {
+                let key = keys.remove(0);
+                if let Some(hit) = zip.read_exact_norm(&key) {
+                    return Some(hit);
+                }
+            }
+        }
+        None
+    }
+
     fn exists_rel(&self, base_rel: &str, rel: &str) -> bool {
         self.read_rel(base_rel, rel).is_some()
     }
@@ -439,7 +497,28 @@ impl ResourceLoader {
         if let Some(parent) = root.parent()
             && parent.parent().is_some()
         {
-            return find_named_under_dir(parent, bare, 2);
+            if let Some(hit) = find_named_under_dir(parent, bare, 2) {
+                return Some(hit);
+            }
+        }
+        // Case-insensitive basename fallback for Windows-authored packages opened from ZIP or
+        // in-memory resources (`C072_00.PNG` referenced as `c072_00.png`). Unique match only.
+        let mut folded = self
+            .resources
+            .iter()
+            .filter(|(k, _)| k.rsplit('/').next().is_some_and(|name| name.eq_ignore_ascii_case(bare)));
+        if let Some((key, bytes)) = folded.next() {
+            return folded.next().is_none().then(|| (key.clone(), bytes.clone()));
+        }
+        if let Some(zip) = &self.zip {
+            let keys: Vec<String> = zip
+                .norm_keys()
+                .into_iter()
+                .filter(|k| k.rsplit('/').next().is_some_and(|name| name.eq_ignore_ascii_case(bare)))
+                .collect();
+            if keys.len() == 1 {
+                return zip.read_exact_norm(&keys[0]);
+            }
         }
         None
     }
@@ -673,10 +752,14 @@ fn main_dir_rel(name: &str) -> String {
 fn replace_extension(name: &str, new_ext: &str) -> String {
     let dir = name.rsplit_once('/').map(|(d, _)| format!("{d}/")).unwrap_or_default();
     let base = name.rsplit_once('/').map(|(_, b)| b).unwrap_or(name);
-    let stem = base.strip_suffix(".bytes").unwrap_or(base);
-    let stem = stem.strip_suffix(".txt").unwrap_or(stem);
-    let stem = stem.strip_suffix(".json").unwrap_or(stem);
-    let stem = stem.strip_suffix(".skel").unwrap_or(stem);
+    let mut stem = base;
+    loop {
+        let lower = stem.to_ascii_lowercase();
+        let Some(suffix) = [".bytes", ".txt", ".json", ".skel"].into_iter().find(|suffix| lower.ends_with(suffix)) else {
+            break;
+        };
+        stem = &stem[..stem.len() - suffix.len()];
+    }
     format!("{dir}{stem}.{new_ext}")
 }
 
@@ -2099,12 +2182,12 @@ fn load_atlas_page_bytes(loader: &ResourceLoader, atlas_dir: &str, page_name: &s
     }
     dirs.push(String::new());
     for dir in &dirs {
-        if let Some(hit) = loader.read_rel(dir, page_name) {
+        if let Some(hit) = loader.read_rel_casefold(dir, page_name) {
             return Some(hit);
         }
     }
     for dir in &dirs {
-        if let Some(hit) = loader.read_rel(dir, tail) {
+        if let Some(hit) = loader.read_rel_casefold(dir, tail) {
             return Some(hit);
         }
     }
@@ -2118,6 +2201,17 @@ fn load_atlas_page_bytes(loader: &ResourceLoader, atlas_dir: &str, page_name: &s
 struct LoadedAtlas {
     atlas: SpineAtlas,
     page_textures: BTreeMap<String, (u32, u32, Vec<u8>)>,
+}
+
+fn spine_atlas_candidate_display(candidate: &str, key: &str) -> String {
+    let actual = key.rsplit('/').next().unwrap_or(key);
+    if candidate == actual {
+        return candidate.to_owned();
+    }
+    match candidate.rsplit_once('/') {
+        Some((dir, _)) => format!("{dir}/{actual}"),
+        None => actual.to_owned(),
+    }
 }
 
 fn load_spine_atlas(
@@ -2149,8 +2243,9 @@ fn load_spine_atlas(
     let mut unique_sibling_atlas = false;
     let mut project_fallback_atlas = false;
     for candidate in &candidates {
-        if let Some((key, bytes)) = loader.read_rel(main_dir, candidate) {
-            found = Some((candidate.clone(), key, bytes));
+        if let Some((key, bytes)) = loader.read_rel_casefold(main_dir, candidate) {
+            let display = spine_atlas_candidate_display(candidate, &key);
+            found = Some((display, key, bytes));
             break;
         }
     }
@@ -2187,8 +2282,9 @@ fn load_spine_atlas(
                 continue;
             }
             for candidate in &candidates {
-                if let Some((key, bytes)) = loader.read_rel(fallback_dir, candidate) {
-                    found = Some((candidate.clone(), key, bytes));
+                if let Some((key, bytes)) = loader.read_rel_casefold(fallback_dir, candidate) {
+                    let display = spine_atlas_candidate_display(candidate, &key);
+                    found = Some((display, key, bytes));
                     project_fallback_atlas = true;
                     break;
                 }

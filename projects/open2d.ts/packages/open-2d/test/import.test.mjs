@@ -666,5 +666,34 @@ test('Spine Editor .spine project pairs with companion runtime export and ZIP me
     assert.ok(nested.report.dependencies.some(d => d.kind === 'spine-companion-export' && d.path === '../hero.json'));
     assert.deepEqual(nested.project.renderPng(15), res.project.renderPng(15));
 
+    // Windows-authored exports may mix letter case across skeleton, atlas and page names.
+    const mixedCaseResources = {
+        'HERO.JSON': b64(Buffer.from(rig)),
+        'HERO.ATLAS': b64(Buffer.from(atlas)),
+        'PAGE.PNG': b64(page),
+        'EXTRA.ATLAS': b64(Buffer.from(atlas)),
+    };
+    const resMixedCase = Project.importAsset({ name: 'hero.spine', bytesBase64: b64(Buffer.from(spine)), resourcesBase64: mixedCaseResources, strict: true });
+    assert.equal(resMixedCase.report.format, 'spine-project');
+    assert.equal(resMixedCase.report.achievedLevel, 'F4');
+    assert.ok(resMixedCase.report.dependencies.some(d => d.kind === 'spine-companion-export' && d.path === 'HERO.JSON'));
+    assert.ok(resMixedCase.report.dependencies.some(d => d.kind === 'spine-atlas' && d.path === 'HERO.ATLAS'));
+    assert.ok(resMixedCase.report.dependencies.some(d => d.kind === 'texture-page' && d.path === 'PAGE.PNG'));
+    assert.deepEqual(resMixedCase.project.renderPng(15), res.project.renderPng(15));
+
+    const mixedCaseBundle = buildStoreZip([
+        ['pack/hero.spine', spine],
+        ['pack/HERO.JSON', Buffer.from(rig)],
+        ['pack/HERO.ATLAS', Buffer.from(atlas)],
+        ['pack/PAGE.PNG', page],
+        ['pack/EXTRA.ATLAS', Buffer.from(atlas)],
+    ]);
+    const mixedCaseZip = Project.importAsset({ name: 'mixed-case.zip', bytesBase64: b64(mixedCaseBundle), entry: 'pack/hero.spine', strict: true });
+    assert.equal(mixedCaseZip.report.format, 'spine-project');
+    assert.equal(mixedCaseZip.report.achievedLevel, 'F4');
+    assert.ok(mixedCaseZip.report.dependencies.some(d => d.kind === 'spine-atlas' && d.path === 'HERO.ATLAS'));
+    assert.ok(mixedCaseZip.report.dependencies.some(d => d.kind === 'texture-page' && d.path === 'pack/PAGE.PNG'));
+    assert.deepEqual(mixedCaseZip.project.renderPng(15), res.project.renderPng(15));
+
     assert.throws(() => Project.importAsset({ name: 'hero.spine', bytesBase64: b64(Buffer.from(spine)), strict: true }));
 });

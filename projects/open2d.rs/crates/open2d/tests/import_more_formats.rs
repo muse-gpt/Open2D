@@ -1092,6 +1092,76 @@ fn spine_project_pairs_renamed_file_via_spine_header_skeleton_name() {
 }
 
 #[test]
+fn spine_project_resolves_mixed_case_export_atlas_and_page_in_resources_and_zip() {
+    let page = make_rgba_png(32, 32, |_, _| [30, 90, 230, 255]);
+    let atlas_text = "page.png\nsize: 32,32\nformat: RGBA8888\nfilter: Linear,Linear\nrepeat: none\npartA\n  xy: 4, 4\n  size: 24, 24\n  orig: 24, 24\n  offset: 0, 0\n  index: -1\n";
+    let spine = spine_project_fixture("3.8.7", "hero");
+    let rig = spine_fixture_json();
+    // Windows-authored exports often carry uppercase export/atlas/page names while the atlas text
+    // still references lowercase pages. A second unrelated atlas blocks the unique-atlas fallback,
+    // so the name-derived atlas must resolve case-insensitively to HERO.ATLAS (not by uniqueness).
+    let resources: BTreeMap<String, String> = BTreeMap::from([
+        ("HERO.JSON".to_owned(), encode_base64(rig.as_bytes())),
+        ("HERO.ATLAS".to_owned(), encode_base64(atlas_text.as_bytes())),
+        ("PAGE.PNG".to_owned(), encode_base64(&page)),
+        ("EXTRA.ATLAS".to_owned(), encode_base64(atlas_text.as_bytes())),
+    ]);
+    let by_resources = import_asset(&ImportAssetRequest {
+        name: Some("hero.spine".to_owned()),
+        bytes_base64: Some(encode_base64(&spine)),
+        resources_base64: resources,
+        strict: true,
+        ..ImportAssetRequest::default()
+    })
+    .expect("mixed-case export, atlas and page resolve from in-memory resources");
+    assert_eq!(by_resources.report.format, "spine-project");
+    assert_eq!(by_resources.report.achieved_level, "F4");
+    assert!(
+        by_resources.report.dependencies.iter().any(|d| d.kind == "spine-companion-export" && d.path == "HERO.JSON"),
+        "{:?}",
+        by_resources.report.dependencies
+    );
+    assert!(
+        by_resources.report.dependencies.iter().any(|d| d.kind == "spine-atlas" && d.path == "HERO.ATLAS"),
+        "{:?}",
+        by_resources.report.dependencies
+    );
+    assert!(
+        by_resources.report.dependencies.iter().any(|d| d.kind == "texture-page" && d.path == "PAGE.PNG"),
+        "{:?}",
+        by_resources.report.dependencies
+    );
+    let f15 = render_frame(&by_resources.project, 15).unwrap();
+    assert!(f15.pixels.chunks_exact(4).any(|p| p[2] > 180 && p[0] < 80 && p[3] > 0), "blue atlas page painted from uppercase PAGE.PNG");
+    assert_ne!(render_frame(&by_resources.project, 0).unwrap().pixels, f15.pixels);
+
+    let zip_bytes = make_zip(vec![
+        ZipEntry::deflated("pack/hero.spine", spine.clone()),
+        ZipEntry::deflated("pack/HERO.JSON", rig.as_bytes().to_vec()),
+        ZipEntry::deflated("pack/HERO.ATLAS", atlas_text.as_bytes().to_vec()),
+        ZipEntry::deflated("pack/PAGE.PNG", page.clone()),
+        ZipEntry::deflated("pack/EXTRA.ATLAS", atlas_text.as_bytes().to_vec()),
+    ]);
+    let by_zip = import_asset(&ImportAssetRequest {
+        name: Some("pack.zip".to_owned()),
+        bytes_base64: Some(encode_base64(&zip_bytes)),
+        entry: Some("pack/hero.spine".to_owned()),
+        strict: true,
+        ..ImportAssetRequest::default()
+    })
+    .expect("mixed-case export, atlas and page resolve from case-sensitive ZIP members");
+    assert_eq!(by_zip.report.achieved_level, "F4");
+    assert!(
+        by_zip.report.dependencies.iter().any(|d| d.kind == "spine-companion-export" && d.path == "HERO.JSON"),
+        "{:?}",
+        by_zip.report.dependencies
+    );
+    assert!(by_zip.report.dependencies.iter().any(|d| d.kind == "spine-atlas" && d.path == "HERO.ATLAS"), "{:?}", by_zip.report.dependencies);
+    assert!(by_zip.report.dependencies.iter().any(|d| d.kind == "texture-page" && d.path == "pack/PAGE.PNG"), "{:?}", by_zip.report.dependencies);
+    assert_eq!(render_frame(&by_zip.project, 15).unwrap().pixels, f15.pixels);
+}
+
+#[test]
 fn spine_project_unique_export_fallback_covers_renamed_child_export_and_rejects_ambiguity() {
     let page = make_rgba_png(32, 32, |_, _| [30, 90, 230, 255]);
     let atlas_text = "page.png\nsize: 32,32\nformat: RGBA8888\nfilter: Linear,Linear\nrepeat: none\npartA\n  xy: 4, 4\n  size: 24, 24\n  orig: 24, 24\n  offset: 0, 0\n  index: -1\n";
