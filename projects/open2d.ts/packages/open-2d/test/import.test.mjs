@@ -203,6 +203,34 @@ test('Spine twoColor timeline bakes light and dark endpoints through TS API', ()
     assert.deepEqual(Project.open(project.save()).renderPng(12), project.renderPng(12));
 });
 
+test('Spine region attachment maps bitmap top to quad top in TS API', () => {
+    const rgba = new Uint8Array(32 * 32 * 4);
+    for (let y = 0; y < 32; y++) {
+        for (let x = 0; x < 32; x++) {
+            const i = (y * 32 + x) * 4;
+            if (x < 16 && y < 16) { rgba.set(y < 8 ? [230, 30, 30, 255] : [30, 40, 230, 255], i); }
+        }
+    }
+    const page = encodePng(32, 32, rgba);
+    const atlas = ['page.png', 'size: 32, 32', 'format: RGBA8888', 'pma: false', 'part', '  bounds: 0, 0, 16, 16', ''].join('\n');
+    const spine = JSON.stringify({
+        skeleton: { spine: '4.2.43', width: 64, height: 64 },
+        bones: [{ name: 'root' }],
+        slots: [{ name: 's0', bone: 'root', attachment: 'part' }],
+        skins: [{ name: 'default', attachments: { s0: { part: { type: 'region', path: 'part', width: 16, height: 16 } } } }],
+        animations: { idle: {} },
+    });
+    const { project, report } = Project.importAsset({
+        name: 'region-uv.json', bytesBase64: b64(Buffer.from(spine)),
+        resourcesBase64: { 'region-uv.atlas': b64(Buffer.from(atlas)), 'page.png': b64(page) },
+        animation: 'idle', width: 64, height: 64, durationFrames: 1, strict: true,
+    });
+    assert.equal(report.format, 'spine-json');
+    const mesh = project.data.components[0].layers[0].deformers[0].mesh;
+    assert.deepEqual(mesh.vertices.map(v => v.uv), [[0, 1], [1, 1], [1, 0], [0, 0]]);
+    assert.ok(project.renderPng(0).length > 60);
+});
+
 test('Spine clipping attachment bakes a stage-space polygon mask track through TS API', () => {
     const rgba = new Uint8Array(32 * 32 * 4);
     for (let i = 0; i < 32 * 32; i++) { rgba[i * 4] = 30; rgba[i * 4 + 1] = 180; rgba[i * 4 + 2] = 240; rgba[i * 4 + 3] = 255; }

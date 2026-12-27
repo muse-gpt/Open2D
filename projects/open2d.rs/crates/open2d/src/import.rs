@@ -3430,9 +3430,13 @@ fn import_spine(
                         rest_pts.push(rest_world[slot.bone].apply([lx, -ly]));
                     }
                     let mesh = MeshDef {
+                        // BitmapAsset/UV meshes use top-left UV origin (v = 0 is the top row),
+                        // while Spine region quad vertices are ordered bottom-left -> bottom-right
+                        // -> top-right -> top-left in component space (y down). Map the bottom edge
+                        // to v = 1 so region art is not rendered upside down.
                         vertices: rest_pts
                             .into_iter()
-                            .zip([[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]])
+                            .zip([[0.0, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 0.0]])
                             .map(|(rest, uv)| MeshVertex { rest, uv })
                             .collect(),
                         triangles: vec![[0, 1, 2], [0, 2, 3]],

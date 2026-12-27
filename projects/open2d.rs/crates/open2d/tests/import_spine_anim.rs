@@ -827,3 +827,70 @@ fn spine_clipping_deform_timeline_moves_weighted_polygon_vertices() {
     let reopened = open2d::Project::open(&res.project.save().unwrap()).expect("reopen clipping deform project");
     assert_eq!(render_frame(&reopened, 20).unwrap().pixels, render_frame(&res.project, 20).unwrap().pixels);
 }
+
+#[test]
+fn spine_region_uv_origin_maps_texture_top_to_quad_top_and_renders_upright() {
+    // The region's 16x16 atlas crop has red on top, blue on bottom (page is 32x32).
+    let mut rgba = vec![0_u8; 32 * 32 * 4];
+    for y in 0..32_u32 {
+        for x in 0..32_u32 {
+            let idx = ((y * 32 + x) * 4) as usize;
+            let color = if x < 16 && y < 16 {
+                if y < 8 { [230, 30, 30, 255] } else { [30, 40, 230, 255] }
+            } else {
+                [0, 0, 0, 0]
+            };
+            rgba[idx..idx + 4].copy_from_slice(&color);
+        }
+    }
+    let val = json!({
+        "skeleton": { "spine": "4.1.24", "x": -32, "y": -32, "width": 64, "height": 64, "fps": 30 },
+        "bones": [{ "name": "root" }],
+        "slots": [{ "name": "s", "bone": "root", "attachment": "q" }],
+        "skins": [{ "name": "default", "attachments": { "s": { "q": { "type": "region", "path": "quad", "width": 16, "height": 16 } } } }],
+        "animations": { "act": {} }
+    });
+    let text = serde_json::to_string(&val).unwrap();
+    let mut resources = BTreeMap::new();
+    resources.insert("rig.atlas".to_owned(), encode_base64(atlas_text().as_bytes()));
+    resources.insert("page.png".to_owned(), encode_base64(&data_binary_png::encode_png(32, 32, &rgba).unwrap()));
+    let req = ImportAssetRequest {
+        name: Some("region-uv.json".to_owned()),
+        bytes_base64: Some(encode_base64(text.as_bytes())),
+        resources_base64: resources,
+        animation: Some("act".to_owned()),
+        width: Some(64),
+        height: Some(64),
+        fps: Some(30),
+        duration_frames: Some(1),
+        strict: true,
+        ..ImportAssetRequest::default()
+    };
+    let res = import_asset(&req).expect("region UV spine import");
+    let layer = res.project.components[0].layers.iter().find(|l| l.id == "spine-s-q").expect("region layer");
+    let mesh = layer.deformers.iter().find_map(|d| match d { LayerDeformer::Mesh { mesh, .. } => Some(mesh), _ => None }).expect("region mesh");
+    assert_eq!(mesh.vertices.iter().map(|v| v.uv).collect::<Vec<_>>(), vec![[0.0, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 0.0]], "bottom edge maps to v=1, top edge to v=0");
+    let frame = render_frame(&res.project, 0).expect("render region frame");
+    let mut min_x = u32::MAX;
+    let mut max_x = 0_u32;
+    let mut min_y = u32::MAX;
+    let mut max_y = 0_u32;
+    for (i, p) in frame.pixels.chunks_exact(4).enumerate() {
+        if p[3] == 255 {
+            let x = i as u32 % frame.width;
+            let y = i as u32 / frame.width;
+            min_x = min_x.min(x);
+            max_x = max_x.max(x);
+            min_y = min_y.min(y);
+            max_y = max_y.max(y);
+        }
+    }
+    assert!(min_x <= max_x && min_y <= max_y, "region renders opaque pixels");
+    let center_x = (min_x + max_x) / 2;
+    let pixel = |x: u32, y: u32| {
+        let i = ((y * frame.width + x) * 4) as usize;
+        [frame.pixels[i], frame.pixels[i + 1], frame.pixels[i + 2], frame.pixels[i + 3]]
+    };
+    assert_eq!(pixel(center_x, min_y + 2), [230, 30, 30, 255], "top of the quad samples the red top of the region texture");
+    assert_eq!(pixel(center_x, max_y - 2), [30, 40, 230, 255], "bottom of the quad samples the blue bottom of the region texture");
+}
