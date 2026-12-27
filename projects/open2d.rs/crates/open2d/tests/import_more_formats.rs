@@ -386,6 +386,106 @@ fn spine_editor_project_probe_and_f0_import_are_metadata_only() {
 }
 
 #[test]
+fn spine_project_imports_sibling_runtime_export_and_renders_animation() {
+    let page = make_rgba_png(32, 32, |_, _| [20, 220, 40, 255]);
+    let atlas_text = "page.png\nsize: 32,32\nformat: RGBA8888\nfilter: Linear,Linear\nrepeat: none\npartA\n  xy: 4, 4\n  size: 24, 24\n  orig: 24, 24\n  offset: 0, 0\n  index: -1\n";
+    let spine = spine_project_fixture("3.8.7", "hero");
+    let rig = spine_fixture_json();
+    let resources: BTreeMap<String, String> = BTreeMap::from([
+        ("hero.json".to_owned(), encode_base64(rig.as_bytes())),
+        ("hero.atlas".to_owned(), encode_base64(atlas_text.as_bytes())),
+        ("page.png".to_owned(), encode_base64(&page)),
+    ]);
+    let res = import_asset(&ImportAssetRequest {
+        name: Some("hero.spine".to_owned()),
+        bytes_base64: Some(encode_base64(&spine)),
+        resources_base64: resources.clone(),
+        strict: true,
+        ..ImportAssetRequest::default()
+    }).expect("companion runtime export beside .spine imports and renders");
+    assert_eq!(res.report.format, "spine-project");
+    assert_eq!(res.report.format_version, "3.8.7");
+    assert_eq!(res.report.achieved_level, "F4");
+    assert_eq!(res.project.name, "hero.spine");
+    assert!(res.report.dependencies.iter().any(|d| d.kind == "spine-companion-export" && d.path == "hero.json" && d.detail.contains("spine-json")), "{:?}", res.report.dependencies);
+    assert!(res.report.notes.iter().any(|n| n.contains("companion runtime export `hero.json`") && n.contains("Spine 4.1.0")), "{:?}", res.report.notes);
+    assert!(res.report.notes.iter().any(|n| n.contains("private `.spine` payload")), "{:?}", res.report.notes);
+    let f0 = render_frame(&res.project, 0).unwrap();
+    let f15 = render_frame(&res.project, 15).unwrap();
+    assert!(f0.pixels.chunks_exact(4).any(|p| p[3] > 0), "frame 0 paints pixels");
+    assert_ne!(f0.pixels, f15.pixels, "rotation animation changes pixels");
+    assert!(f0.pixels.chunks_exact(4).any(|p| p[1] > 150 && p[0] < 80), "green atlas texture rendered");
+    let reopened = Project::open(&res.project.save().unwrap()).unwrap();
+    assert_eq!(render_frame(&reopened, 15).unwrap().pixels, f15.pixels, "project roundtrip preserves render");
+
+    // Filesystem path: user selects the `.spine` file while runtime export sits beside it.
+    let dir = temp_dir("spine-project-path");
+    std::fs::write(dir.join("hero.spine"), &spine).unwrap();
+    std::fs::write(dir.join("hero.json"), rig.as_bytes()).unwrap();
+    std::fs::write(dir.join("hero.atlas"), atlas_text.as_bytes()).unwrap();
+    std::fs::write(dir.join("page.png"), &page).unwrap();
+    let by_path = import_asset(&ImportAssetRequest {
+        path: Some(dir.join("hero.spine").to_string_lossy().into_owned()),
+        strict: true,
+        ..ImportAssetRequest::default()
+    }).expect("path-selected .spine resolves sibling export");
+    assert_eq!(by_path.report.format, "spine-project");
+    assert_eq!(by_path.report.achieved_level, "F4");
+    assert_eq!(render_frame(&by_path.project, 15).unwrap().pixels, f15.pixels);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn spine_project_zip_entry_resolves_archived_companions_and_reports_malformed_export() {
+    let page = make_rgba_png(32, 32, |_, _| [220, 40, 180, 255]);
+    let atlas_text = "page.png\nsize: 32,32\nformat: RGBA8888\nfilter: Linear,Linear\nrepeat: none\npartA\n  xy: 4, 4\n  size: 24, 24\n  orig: 24, 24\n  offset: 0, 0\n  index: -1\n";
+    let spine = spine_project_fixture("3.8.7", "hero");
+    let rig = spine_fixture_json();
+    let zip_bytes = make_zip(vec![
+        ZipEntry::deflated("pack/hero.spine", spine.clone()),
+        ZipEntry::deflated("pack/hero.json", rig.as_bytes().to_vec()),
+        ZipEntry::deflated("pack/hero.atlas", atlas_text.as_bytes().to_vec()),
+        ZipEntry::deflated("pack/page.png", page.clone()),
+    ]);
+    let by_entry = import_asset(&ImportAssetRequest {
+        name: Some("pack.zip".to_owned()),
+        bytes_base64: Some(encode_base64(&zip_bytes)),
+        entry: Some("pack/hero.spine".to_owned()),
+        strict: true,
+        ..ImportAssetRequest::default()
+    }).expect("ZIP member .spine pairs with sibling export members");
+    assert_eq!(by_entry.report.format, "spine-project");
+    assert_eq!(by_entry.report.achieved_level, "F4");
+    assert_eq!(by_entry.project.name, "hero.spine");
+    let frame = render_frame(&by_entry.project, 0).unwrap();
+    assert!(frame.pixels.chunks_exact(4).any(|p| p[3] > 0), "ZIP-archived project paints pixels");
+
+    // Same-stem companion exists but is not a valid Spine export: strict refuses with diagnostics.
+    let bad_resources: BTreeMap<String, String> = BTreeMap::from([
+        ("hero.json".to_owned(), encode_base64(b"{ not spine json")),
+        ("hero.atlas".to_owned(), encode_base64(atlas_text.as_bytes())),
+        ("page.png".to_owned(), encode_base64(&page)),
+    ]);
+    let err = import_asset(&ImportAssetRequest {
+        name: Some("hero.spine".to_owned()),
+        bytes_base64: Some(encode_base64(&spine)),
+        resources_base64: bad_resources.clone(),
+        strict: true,
+        ..ImportAssetRequest::default()
+    }).expect_err("malformed companion must fail atomically in strict mode");
+    let err_text = format!("{err:?}");
+    assert!(err_text.contains("no usable companion export was found") && err_text.contains("Spine JSON parse failed"), "{err_text}");
+    let fallback = import_asset(&ImportAssetRequest {
+        name: Some("hero.spine".to_owned()),
+        bytes_base64: Some(encode_base64(&spine)),
+        resources_base64: bad_resources,
+        ..ImportAssetRequest::default()
+    }).expect("non-strict keeps F0 metadata project with diagnostic");
+    assert_eq!(fallback.report.achieved_level, "F0");
+    assert!(fallback.report.notes.iter().any(|n| n.contains("Spine JSON parse failed")), "{:?}", fallback.report.notes);
+}
+
+#[test]
 fn zip_prefers_same_hash_supported_skel_over_derived_spine_json() {
     let derived_json = json!({
         "skeleton": { "hash": "hash", "spine": "4.1.0", "x": -8, "y": -8, "width": 16, "height": 16, "images": "" },

@@ -431,3 +431,53 @@ test('Batch-3 Spriter SCML, plist atlas, Sparrow rotate and SVG layered import t
     assert.equal(svgRes.report.achievedLevel, 'F4');
     assert.deepEqual(Project.open(svgRes.project.save()).renderPng(0), svgRes.project.renderPng(0));
 });
+
+test('Spine Editor .spine project pairs with companion runtime export and ZIP members through TS API', () => {
+    const header = Buffer.concat([
+        Buffer.from([0x0f, 0xb0, 0x20, 0xb0, 0x20]),
+        Buffer.from('3.8.7'),
+        Buffer.from([0x02, 0x01, 0x01]),
+        Buffer.from([0x68, 0x65, 0x72, 0x6f | 0x80]),
+    ]);
+    const spine = new Uint8Array(5 + header.length);
+    spine[0] = 0x01;
+    spine[1] = header.length & 0xff;
+    spine[2] = (header.length >> 8) & 0xff;
+    spine[3] = (~header.length) & 0xff;
+    spine[4] = ((~header.length) >> 8) & 0xff;
+    spine.set(header, 5);
+
+    const rig = JSON.stringify({
+        skeleton: { spine: '4.1.0', x: -20, y: -20, width: 40, height: 40, images: '' },
+        bones: [{ name: 'root' }, { name: 'arm', parent: 'root' }],
+        slots: [{ name: 'slotA', bone: 'arm', attachment: 'quadA' }],
+        skins: [{ name: 'default', attachments: { slotA: { quadA: { type: 'region', width: 24, height: 24, path: 'partA' } } } }],
+        animations: { idle: { bones: { arm: { rotate: [{ time: 0, value: 0 }, { time: 1, value: 45 }] } } } },
+    });
+    const atlas = 'page.png\nsize: 32,32\nformat: RGBA8888\nfilter: Linear,Linear\nrepeat: none\npartA\n  xy: 4, 4\n  size: 24, 24\n  orig: 24, 24\n  offset: 0, 0\n  index: -1\n';
+    const page = encodePng(32, 32, Array.from({ length: 32 * 32 * 4 }, (_, i) => [40, 200, 60, 255][i % 4]));
+    const resourcesBase64 = { 'hero.json': b64(Buffer.from(rig)), 'hero.atlas': b64(Buffer.from(atlas)), 'page.png': b64(page) };
+
+    assert.equal(probeAsset({ name: 'hero.spine', bytesBase64: b64(Buffer.from(spine)) }).format, 'spine-project');
+    const res = Project.importAsset({ name: 'hero.spine', bytesBase64: b64(Buffer.from(spine)), resourcesBase64, strict: true });
+    assert.equal(res.report.format, 'spine-project');
+    assert.equal(res.report.formatVersion, '3.8.7');
+    assert.equal(res.report.achievedLevel, 'F4');
+    assert.ok(res.report.dependencies.some(d => d.kind === 'spine-companion-export' && d.path === 'hero.json'));
+    assert.ok(res.report.notes.some(n => n.includes('companion runtime export `hero.json`') && n.includes('private `.spine` payload')));
+    assert.notDeepEqual(res.project.renderPng(0), res.project.renderPng(15));
+    assert.deepEqual(Project.open(res.project.save()).renderPng(15), res.project.renderPng(15));
+
+    const bundle = buildStoreZip([
+        ['pack/hero.spine', spine],
+        ['pack/hero.json', Buffer.from(rig)],
+        ['pack/hero.atlas', Buffer.from(atlas)],
+        ['pack/page.png', page],
+    ]);
+    const byEntry = Project.importAsset({ name: 'pack.zip', bytesBase64: b64(bundle), entry: 'pack/hero.spine', strict: true });
+    assert.equal(byEntry.report.format, 'spine-project');
+    assert.equal(byEntry.report.achievedLevel, 'F4');
+    assert.deepEqual(byEntry.project.renderPng(15), res.project.renderPng(15));
+
+    assert.throws(() => Project.importAsset({ name: 'hero.spine', bytesBase64: b64(Buffer.from(spine)), strict: true }));
+});

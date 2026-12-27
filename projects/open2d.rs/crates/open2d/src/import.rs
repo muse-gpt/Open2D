@@ -1106,7 +1106,7 @@ fn probe_bytes_inner(bytes: &[u8], name: &str, depth: u32) -> ProbeReport {
             family: "spine".to_owned(),
             confident: true,
             detail: format!(
-                "Spine Editor `.spine` author project (raw-DEFLATE Kryo payload; editor {}, skeleton `{}`, {} compressed -> {} decompressed bytes). F0 envelope/metadata recognition only; export from Spine Editor to JSON/`.skel` for runtime rendering",
+                "Spine Editor `.spine` author project (raw-DEFLATE Kryo payload; editor {}, skeleton `{}`, {} compressed -> {} decompressed bytes). F0 envelope/metadata recognition; importAsset resolves a sibling/ZIP-companion runtime export (`.skel`/`.json` + `.atlas` + PNGs) for rendering without decoding the private project payload",
                 meta.editor_version, meta.skeleton_name, meta.compressed_bytes, meta.uncompressed_bytes
             ),
         };
@@ -1347,7 +1347,7 @@ pub fn import_asset(request: &ImportAssetRequest) -> Result<ImportAssetResult, O
             }
         }
         "jpeg" | "bmp" => import_still_image(&bytes, &name, &probe, request),
-        "spine-project" => import_spine_project(&bytes, &name, &probe, request),
+        "spine-project" => import_spine_project(&bytes, &name, &main_dir, &loader, &probe, request),
         "spine-json" => {
             let text = std::str::from_utf8(&bytes)
                 .map_err(|error| Open2dError::invalid_input(format!("Spine JSON is not UTF-8: {error}")))?;
@@ -3175,9 +3175,149 @@ fn import_live2d_model3(
     Ok(ImportAssetResult { project, report })
 }
 
+fn spine_project_companion_stem(name: &str) -> String {
+    let base = name.rsplit('/').next().unwrap_or(name);
+    if base.len() >= 6 && base.to_ascii_lowercase().ends_with(".spine") {
+        base[..base.len() - 6].to_owned()
+    } else {
+        base.to_owned()
+    }
+}
+
+fn ordered_spine_project_companion_names(name: &str, main_dir: &str, loader: &ResourceLoader) -> Vec<String> {
+    let stem = spine_project_companion_stem(name);
+    let siblings = loader.list_sibling_names(main_dir);
+    let lookup: BTreeMap<String, String> = siblings
+        .iter()
+        .map(|sibling| (sibling.to_ascii_lowercase(), sibling.clone()))
+        .collect();
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
+    for suffix in ["skel", "skel.bytes", "json"] {
+        let wanted = format!("{stem}.{suffix}").to_ascii_lowercase();
+        if let Some(actual) = lookup.get(&wanted)
+            && seen.insert(actual.clone())
+        {
+            out.push(actual.clone());
+        }
+    }
+    if !out.is_empty() {
+        return out;
+    }
+    // Same-stem export missing: only when the directory has exactly one Spine-export-looking stem
+    // do we consider a differently named companion (avoids attaching another character's rig).
+    let mut groups: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for sibling in &siblings {
+        let lower = sibling.to_ascii_lowercase();
+        let Some(export_stem) = lower
+            .strip_suffix(".skel.bytes")
+            .or_else(|| lower.strip_suffix(".skel"))
+            .or_else(|| lower.strip_suffix(".json"))
+        else {
+            continue;
+        };
+        groups.entry(export_stem.to_owned()).or_default().push(sibling.clone());
+    }
+    if groups.len() == 1 {
+        let (_, mut names) = groups.into_iter().next().expect("one companion group");
+        names.sort_by_key(|sibling| {
+            let lower = sibling.to_ascii_lowercase();
+            if lower.ends_with(".skel") { 0 } else if lower.ends_with(".skel.bytes") { 1 } else { 2 }
+        });
+        out = names.into_iter().filter(|sibling| seen.insert(sibling.clone())).collect();
+    }
+    out
+}
+
+struct SpineProjectCompanion {
+    name: String,
+    kind: &'static str,
+    version: String,
+    skeleton: SpineSkeleton,
+}
+
+fn load_spine_project_companion(
+    name: &str,
+    main_dir: &str,
+    loader: &ResourceLoader,
+) -> (Option<SpineProjectCompanion>, Vec<String>) {
+    let candidates = ordered_spine_project_companion_names(name, main_dir, loader);
+    let mut diagnostics = Vec::new();
+    for candidate in candidates {
+        let lower = candidate.to_ascii_lowercase();
+        let Some((_, bytes)) = loader.read_rel(main_dir, &candidate) else {
+            diagnostics.push(format!("`{candidate}` listed beside `.spine` but could not be read"));
+            continue;
+        };
+        if lower.ends_with(".skel") || lower.ends_with(".skel.bytes") {
+            let Some(version) = probe_skel_version(&bytes) else {
+                diagnostics.push(format!("`{candidate}` does not carry a recognizable Spine binary header"));
+                continue;
+            };
+            let group = spine_group(&version);
+            if !matches!(group, "3.7" | "4.0" | "4.1" | "4.2") {
+                diagnostics.push(format!("`{candidate}` uses Spine binary version {version} (group {group}); native parser supports 3.7/4.0/4.1/4.2"));
+                continue;
+            }
+            match parse_skel(&bytes) {
+                Ok(skeleton) => {
+                    let version = if skeleton.version.is_empty() { version } else { skeleton.version.clone() };
+                    return (
+                        Some(SpineProjectCompanion {
+                            name: candidate,
+                            kind: "spine-skel",
+                            version,
+                            skeleton,
+                        }),
+                        diagnostics,
+                    );
+                }
+                Err(error) => {
+                    diagnostics.push(format!("`{candidate}` Spine binary parse failed: {error}"));
+                    continue;
+                }
+            }
+        }
+        if lower.ends_with(".json") {
+            let text = match std::str::from_utf8(&bytes) {
+                Ok(text) => text,
+                Err(error) => {
+                    diagnostics.push(format!("`{candidate}` is not UTF-8 JSON: {error}"));
+                    continue;
+                }
+            };
+            match data_text_spine::json::parse_json(text) {
+                Ok(skeleton) => {
+                    let version = if skeleton.version.is_empty() { "unknown".to_owned() } else { skeleton.version.clone() };
+                    return (
+                        Some(SpineProjectCompanion {
+                            name: candidate,
+                            kind: "spine-json",
+                            version,
+                            skeleton,
+                        }),
+                        diagnostics,
+                    );
+                }
+                Err(error) => diagnostics.push(format!("`{candidate}` Spine JSON parse failed: {error}")),
+            }
+        }
+    }
+    (None, diagnostics)
+}
+
+/// Imports a `.spine` Editor author project by pairing it with its official runtime export.
+///
+/// The `.spine` container itself is a private, editor-versioned Kryo object graph with no public
+/// specification; it is recognized for metadata only and never guessed into geometry. When the
+/// project carries sibling/archived runtime export files (same-stem `.skel`/`.json` plus `.atlas`
+/// and page PNGs), their official runtime skeleton data is imported through the native Spine
+/// pipeline so the project renders and animates without an external converter.
 fn import_spine_project(
     bytes: &[u8],
     name: &str,
+    main_dir: &str,
+    loader: &ResourceLoader,
     probe: &ProbeReport,
     request: &ImportAssetRequest,
 ) -> Result<ImportAssetResult, Open2dError> {
@@ -3186,10 +3326,40 @@ fn import_spine_project(
             "`{name}` did not match the Spine Editor `.spine` raw-DEFLATE project envelope"
         )));
     };
+    let (companion, diagnostics) = load_spine_project_companion(name, main_dir, loader);
+    if let Some(companion) = companion {
+        let mut result = import_spine(companion.skeleton, &companion.name, main_dir, "spine-project", loader, request)?;
+        result.project.name = name.to_owned();
+        result.report.format = "spine-project".to_owned();
+        result.report.format_version = meta.editor_version.clone();
+        result.report.dependencies.insert(0, DependencyStatus {
+            kind: "spine-companion-export".to_owned(),
+            path: companion.name.clone(),
+            status: "present".to_owned(),
+            detail: format!(
+                "Spine runtime export ({}, version {}) read beside the `.spine` author project; the private Kryo project payload itself is not decoded",
+                companion.kind, companion.version
+            ),
+        });
+        result.report.notes.insert(0, format!(
+            "Spine Editor `.spine` author project recognized by raw-DEFLATE envelope: editor {}, skeleton `{}`, {} -> {} decompressed bytes",
+            meta.editor_version, meta.skeleton_name, meta.compressed_bytes, meta.uncompressed_bytes
+        ));
+        result.report.notes.insert(1, format!(
+            "Skeleton, skins and animation data were read from the official companion runtime export `{}` ({}, Spine {}), not parsed from the private `.spine` payload; keep `.spine` beside its `.skel`/`.json`, `.atlas` and page PNGs (or bundle them in a ZIP)",
+            companion.name, companion.kind, companion.version
+        ));
+        return Ok(result);
+    }
+    let mut detail_suffix = String::new();
+    if !diagnostics.is_empty() {
+        detail_suffix = format!(" Companion export candidates failed: {}", diagnostics.join("; "));
+    }
     if request.strict {
+        let stem = spine_project_companion_stem(name);
         return Err(Open2dError::invalid_input(format!(
-            "Spine Editor `.spine` author project (editor {}, skeleton `{}`) is a private Kryo project payload, not a runtime skeleton export; strict import refused. Export from Spine Editor to Spine JSON or `.skel` to render, or call non-strict for F0 envelope/metadata inspection",
-            meta.editor_version, meta.skeleton_name
+            "Spine Editor `.spine` author project (editor {}, skeleton `{}`) is a private Kryo project payload, not a runtime skeleton export; no usable companion export was found. Keep `{stem}.skel` (supported 3.7/4.0/4.1/4.2) or `{stem}.json` beside the project with its `.atlas` and page PNGs, place them in `resourcesBase64`, or import a runtime export directly.{}",
+            meta.editor_version, meta.skeleton_name, detail_suffix
         )));
     }
     let fps = request.fps.unwrap_or(30).clamp(1, 120);
@@ -3212,7 +3382,9 @@ fn import_spine_project(
                 "Spine Editor `.spine` author project recognized by raw-DEFLATE envelope: editor {}, skeleton `{}`, {} -> {} decompressed bytes",
                 meta.editor_version, meta.skeleton_name, meta.compressed_bytes, meta.uncompressed_bytes
             ),
-            "F0 only: private Kryo project payload is not decoded; no skeleton/skin/animation geometry is claimed or fabricated".to_owned(),
+            format!(
+                "F0 only: private Kryo project payload is not decoded and no usable sibling `.skel`/`.json` runtime export was paired with it{detail_suffix}"
+            ),
         ],
     };
     add_loss(
@@ -3221,7 +3393,7 @@ fn import_spine_project(
         "Spine Editor `.spine` author project",
         &meta.skeleton_name,
         format!(
-            "Editor project envelope (editor {}) is not a runtime skeleton export; export to Spine JSON or `.skel` in Spine Editor before rendering",
+            "Editor project envelope (editor {}) is not a runtime skeleton export and no companion export was found; keep same-stem `.skel`/`.json` beside it (with `.atlas` + PNGs) or export from Spine Editor before rendering",
             meta.editor_version
         ),
     );
