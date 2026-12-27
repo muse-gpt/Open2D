@@ -1461,6 +1461,92 @@ fn spine_json_accepts_utf16_bom_for_direct_import_and_project_companion() {
 }
 
 #[test]
+fn spine_project_side_page_prefers_project_dir_over_same_name_previews() {
+    let blue_page = make_rgba_png(32, 32, |_, _| [30, 90, 230, 255]);
+    let green_decoy = make_rgba_png(32, 32, |_, _| [0, 255, 0, 255]);
+    let atlas_text = "page.png\nsize: 32,32\nformat: RGBA8888\nfilter: Linear,Linear\nrepeat: none\npartA\n  xy: 4, 4\n  size: 24, 24\n  orig: 24, 24\n  offset: 0, 0\n  index: -1\n";
+    let spine = spine_project_fixture("3.8.7", "hero");
+    let rig = spine_fixture_json();
+
+    // Author project keeps its page PNG beside `.spine`; atlas/runtime export live in a sibling
+    // export folder. A same-named preview under an alphabetically earlier folder must not shadow
+    // the project's own page through the global basename fallback.
+    let resources: BTreeMap<String, String> = BTreeMap::from([
+        ("a-preview/page.png".to_owned(), encode_base64(&green_decoy)),
+        ("characters/exports/hero/hero.json".to_owned(), encode_base64(rig.as_bytes())),
+        ("characters/exports/hero/hero.atlas".to_owned(), encode_base64(atlas_text.as_bytes())),
+        ("characters/hero/page.png".to_owned(), encode_base64(&blue_page)),
+    ]);
+    let by_resources = import_asset(&ImportAssetRequest {
+        name: Some("characters/hero/hero.spine".to_owned()),
+        bytes_base64: Some(encode_base64(&spine)),
+        resources_base64: resources,
+        strict: true,
+        ..ImportAssetRequest::default()
+    })
+    .expect("project-side page resolves with same-name preview present");
+    assert_eq!(by_resources.report.format, "spine-project");
+    assert_eq!(by_resources.report.achieved_level, "F4");
+    assert!(
+        by_resources.report.dependencies.iter().any(|d| d.kind == "texture-page" && d.path == "characters/hero/page.png"),
+        "{:?}",
+        by_resources.report.dependencies
+    );
+    let f0 = render_frame(&by_resources.project, 0).unwrap();
+    let f15 = render_frame(&by_resources.project, 15).unwrap();
+    assert!(f15.pixels.chunks_exact(4).any(|p| p[2] > 180 && p[0] < 80 && p[3] > 0), "blue project-side page painted");
+    assert!(!f15.pixels.chunks_exact(4).any(|p| p[1] > 180 && p[0] < 80 && p[2] < 80 && p[3] > 0), "green decoy preview must not be sampled");
+    assert_ne!(f0.pixels, f15.pixels);
+
+    let dir = temp_dir("spine-project-side-page");
+    std::fs::create_dir_all(dir.join("characters").join("hero")).unwrap();
+    std::fs::create_dir_all(dir.join("characters").join("exports").join("hero")).unwrap();
+    std::fs::create_dir_all(dir.join("characters").join("a-preview")).unwrap();
+    std::fs::write(dir.join("characters").join("hero").join("hero.spine"), &spine).unwrap();
+    std::fs::write(dir.join("characters").join("hero").join("page.png"), &blue_page).unwrap();
+    std::fs::write(dir.join("characters").join("exports").join("hero").join("hero.json"), rig.as_bytes()).unwrap();
+    std::fs::write(dir.join("characters").join("exports").join("hero").join("hero.atlas"), atlas_text.as_bytes()).unwrap();
+    std::fs::write(dir.join("characters").join("a-preview").join("page.png"), &green_decoy).unwrap();
+    let by_path = import_asset(&ImportAssetRequest {
+        path: Some(dir.join("characters").join("hero").join("hero.spine").to_string_lossy().into_owned()),
+        strict: true,
+        ..ImportAssetRequest::default()
+    })
+    .expect("disk project-side page resolves with same-name preview present");
+    assert_eq!(by_path.report.achieved_level, "F4");
+    assert!(
+        by_path.report.dependencies.iter().any(|d| d.kind == "texture-page" && d.path == "hero/page.png"),
+        "{:?}",
+        by_path.report.dependencies
+    );
+    assert_eq!(render_frame(&by_path.project, 15).unwrap().pixels, f15.pixels);
+
+    let zip_bytes = make_zip(vec![
+        ZipEntry::deflated("pack/a-preview/page.png", green_decoy.clone()),
+        ZipEntry::deflated("pack/characters/hero/hero.spine", spine.clone()),
+        ZipEntry::deflated("pack/characters/hero/page.png", blue_page.clone()),
+        ZipEntry::deflated("pack/characters/exports/hero/hero.json", rig.as_bytes().to_vec()),
+        ZipEntry::deflated("pack/characters/exports/hero/hero.atlas", atlas_text.as_bytes().to_vec()),
+    ]);
+    let by_zip = import_asset(&ImportAssetRequest {
+        name: Some("pack.zip".to_owned()),
+        bytes_base64: Some(encode_base64(&zip_bytes)),
+        strict: true,
+        ..ImportAssetRequest::default()
+    })
+    .expect("ZIP project-side page resolves with same-name preview present");
+    assert_eq!(by_zip.report.format, "spine-project");
+    assert_eq!(by_zip.report.achieved_level, "F4");
+    assert!(
+        by_zip.report.dependencies.iter().any(|d| d.kind == "texture-page" && d.path == "pack/characters/hero/page.png"),
+        "{:?}",
+        by_zip.report.dependencies
+    );
+    assert_eq!(render_frame(&by_zip.project, 15).unwrap().pixels, f15.pixels);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn zip_path_import_stays_confined_to_archive_members() {
     let page = make_rgba_png(32, 32, |_, _| [30, 90, 230, 255]);
     let atlas_text = "page.png\nsize: 32,32\nformat: RGBA8888\nfilter: Linear,Linear\nrepeat: none\npartA\n  xy: 4, 4\n  size: 24, 24\n  orig: 24, 24\n  offset: 0, 0\n  index: -1\n";

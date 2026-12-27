@@ -604,6 +604,38 @@ test('Spine Editor .spine project pairs with companion runtime export and ZIP me
         atlasPath: 'missing.atlas', strict: true,
     }), /Spine import requires `\.atlas`/);
 
+    // A same-named preview image under an alphabetically earlier folder must not shadow the page
+    // PNG kept beside the `.spine` author project when the atlas lives in the sibling export folder.
+    const greenRgba = new Uint8Array(32 * 32 * 4);
+    for (let i = 0; i < 32 * 32; i++) { greenRgba[i * 4 + 1] = 255; greenRgba[i * 4 + 3] = 255; }
+    const decoyPage = encodePng(32, 32, greenRgba);
+    const pagePriorityResources = {
+        'a-preview/page.png': b64(decoyPage),
+        'characters/exports/hero/hero.json': b64(Buffer.from(rig)),
+        'characters/exports/hero/hero.atlas': b64(Buffer.from(atlas)),
+        'characters/hero/page.png': b64(page),
+    };
+    const pagePriority = Project.importAsset({
+        name: 'characters/hero/hero.spine', bytesBase64: b64(Buffer.from(spine)),
+        resourcesBase64: pagePriorityResources, strict: true,
+    });
+    assert.equal(pagePriority.report.format, 'spine-project');
+    assert.equal(pagePriority.report.achievedLevel, 'F4');
+    assert.ok(pagePriority.report.dependencies.some(d => d.kind === 'texture-page' && d.path === 'characters/hero/page.png'));
+    assert.deepEqual(pagePriority.project.renderPng(15), res.project.renderPng(15));
+    const pagePriorityZip = buildStoreZip([
+        ['pack/a-preview/page.png', decoyPage],
+        ['pack/characters/hero/hero.spine', spine],
+        ['pack/characters/hero/page.png', page],
+        ['pack/characters/exports/hero/hero.json', Buffer.from(rig)],
+        ['pack/characters/exports/hero/hero.atlas', Buffer.from(atlas)],
+    ]);
+    const pagePriorityByZip = Project.importAsset({ name: 'page-priority.zip', bytesBase64: b64(pagePriorityZip), strict: true });
+    assert.equal(pagePriorityByZip.report.format, 'spine-project');
+    assert.equal(pagePriorityByZip.report.achievedLevel, 'F4');
+    assert.ok(pagePriorityByZip.report.dependencies.some(d => d.kind === 'texture-page' && d.path === 'pack/characters/hero/page.png'));
+    assert.deepEqual(pagePriorityByZip.project.renderPng(15), res.project.renderPng(15));
+
     // Deeper bounded export layouts: three-level child export and two-level sibling wrapper.
     const deepChildResources = {
         'export/mobile/hero/hero.json': b64(Buffer.from(rig)),

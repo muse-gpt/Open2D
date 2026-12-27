@@ -2314,7 +2314,7 @@ fn import_standalone_atlas(
     let mut dependencies = Vec::new();
     let mut losses = Vec::new();
     for page in &atlas.pages {
-        let loaded = load_atlas_page_bytes(loader, main_dir, &page.name, main_dir);
+        let loaded = load_atlas_page_bytes(loader, main_dir, &page.name, main_dir, &[]);
         match loaded {
             Some((_, bytes)) => {
                 let (w, h, mut rgba) = decode_png_rgba(&bytes)?;
@@ -2418,15 +2418,19 @@ fn import_standalone_atlas(
     })
 }
 
-fn load_atlas_page_bytes(loader: &ResourceLoader, atlas_dir: &str, page_name: &str, main_dir: &str) -> Option<(String, Vec<u8>)> {
+fn load_atlas_page_bytes(loader: &ResourceLoader, atlas_dir: &str, page_name: &str, main_dir: &str, fallback_dirs: &[String]) -> Option<(String, Vec<u8>)> {
     let tail = page_name.rsplit('/').next().unwrap_or(page_name);
     // Walk the atlas directory's ancestors first: packages (e.g. Spine exports) often keep the
     // atlas in a nested export subfolder while the page PNG sits in the package folder above it.
     // Trying ancestors before a global basename lookup prevents an unrelated same-named preview
     // image elsewhere in the archive (e.g. one `0目录/<name>.png` preview per character) from
-    // shadowing the real atlas page.
+    // shadowing the real atlas page. Project-side fallback directories (e.g. PNGs kept beside the
+    // `.spine` author project while the atlas came from a sibling export folder) are searched next
+    // so unrelated same-basename previews elsewhere can never win over the project's own page.
     let mut dirs: Vec<String> = Vec::new();
-    for base in [atlas_dir, main_dir] {
+    let mut bases: Vec<&str> = vec![atlas_dir, main_dir];
+    bases.extend(fallback_dirs.iter().map(String::as_str));
+    for base in bases {
         let mut dir = base.to_owned();
         while !dir.is_empty() {
             if !dirs.contains(&dir) {
@@ -2628,7 +2632,7 @@ fn load_spine_atlas(
 
     let mut page_textures: BTreeMap<String, (u32, u32, Vec<u8>)> = BTreeMap::new();
     for page in &atlas.pages {
-        let loaded = load_atlas_page_bytes(loader, &atlas_dir, &page.name, main_dir);
+        let loaded = load_atlas_page_bytes(loader, &atlas_dir, &page.name, main_dir, fallback_dirs);
         match loaded {
             Some((page_key, bytes)) => {
                 let (w, h, mut rgba) = decode_png_rgba(&bytes)?;
