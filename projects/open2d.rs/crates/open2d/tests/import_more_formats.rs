@@ -1310,6 +1310,88 @@ fn zip_path_import_stays_confined_to_archive_members() {
 }
 
 #[test]
+fn zip_auto_entry_prefers_single_spine_project_with_companion() {
+    let page = make_rgba_png(32, 32, |_, _| [30, 90, 230, 255]);
+    let atlas_text = "page.png\nsize: 32,32\nformat: RGBA8888\nfilter: Linear,Linear\nrepeat: none\npartA\n  xy: 4, 4\n  size: 24, 24\n  orig: 24, 24\n  offset: 0, 0\n  index: -1\n";
+    let spine = spine_project_fixture("3.8.7", "hero");
+    let rig = spine_fixture_json();
+
+    let bundle = make_zip(vec![
+        ZipEntry::deflated("pack/hero.spine", spine.clone()),
+        ZipEntry::deflated("pack/hero.json", rig.as_bytes().to_vec()),
+        ZipEntry::deflated("pack/hero.atlas", atlas_text.as_bytes().to_vec()),
+        ZipEntry::deflated("pack/page.png", page.clone()),
+    ]);
+    let probe = probe_asset(&ImportAssetRequest {
+        name: Some("project.zip".to_owned()),
+        bytes_base64: Some(encode_base64(&bundle)),
+        strict: true,
+        ..ImportAssetRequest::default()
+    })
+    .expect("probe ZIP with one .spine project and companion");
+    assert_eq!(probe.format, "spine-project", "{:?}", probe.detail);
+    assert_eq!(probe.format_version, "3.8.7");
+    let imported = import_asset(&ImportAssetRequest {
+        name: Some("project.zip".to_owned()),
+        bytes_base64: Some(encode_base64(&bundle)),
+        strict: true,
+        ..ImportAssetRequest::default()
+    })
+    .expect("auto-import ZIP with one .spine project and companion");
+    assert_eq!(imported.report.format, "spine-project");
+    assert_eq!(imported.report.format_version, "3.8.7");
+    assert_eq!(imported.report.achieved_level, "F4");
+    assert_eq!(imported.project.name, "hero.spine");
+    assert!(
+        imported.report.dependencies.iter().any(|d| d.kind == "spine-companion-export" && d.path == "hero.json"),
+        "{:?}",
+        imported.report.dependencies
+    );
+    let f15 = render_frame(&imported.project, 15).unwrap();
+    assert!(f15.pixels.chunks_exact(4).any(|p| p[2] > 180 && p[0] < 80 && p[3] > 0), "blue atlas page painted from auto-selected project");
+    assert_ne!(render_frame(&imported.project, 0).unwrap().pixels, f15.pixels);
+
+    // Renamed project file: header skeleton name still finds the companion for auto-selection.
+    let renamed = spine_project_fixture("3.8.7", "c072_00");
+    let renamed_bundle = make_zip(vec![
+        ZipEntry::deflated("pack/hero.spine", renamed),
+        ZipEntry::deflated("pack/c072_00.json", rig.as_bytes().to_vec()),
+        ZipEntry::deflated("pack/c072_00.atlas", atlas_text.as_bytes().to_vec()),
+        ZipEntry::deflated("pack/page.png", page.clone()),
+    ]);
+    let renamed_import = import_asset(&ImportAssetRequest {
+        name: Some("renamed.zip".to_owned()),
+        bytes_base64: Some(encode_base64(&renamed_bundle)),
+        strict: true,
+        ..ImportAssetRequest::default()
+    })
+    .expect("auto-import renamed .spine project through header skeleton companion");
+    assert_eq!(renamed_import.report.format, "spine-project");
+    assert_eq!(renamed_import.report.achieved_level, "F4");
+    assert_eq!(render_frame(&renamed_import.project, 15).unwrap().pixels, f15.pixels);
+
+    // Two `.spine` projects with companions stay ambiguous and keep generic runtime selection.
+    let ambiguous = make_zip(vec![
+        ZipEntry::deflated("pack/heroA.spine", spine_project_fixture("3.8.7", "heroA")),
+        ZipEntry::deflated("pack/heroA.json", rig.as_bytes().to_vec()),
+        ZipEntry::deflated("pack/heroA.atlas", atlas_text.as_bytes().to_vec()),
+        ZipEntry::deflated("pack/heroB.spine", spine_project_fixture("3.8.7", "heroB")),
+        ZipEntry::deflated("pack/heroB.json", rig.as_bytes().to_vec()),
+        ZipEntry::deflated("pack/heroB.atlas", atlas_text.as_bytes().to_vec()),
+        ZipEntry::deflated("pack/page.png", page),
+    ]);
+    let ambiguous_import = import_asset(&ImportAssetRequest {
+        name: Some("ambiguous.zip".to_owned()),
+        bytes_base64: Some(encode_base64(&ambiguous)),
+        strict: true,
+        ..ImportAssetRequest::default()
+    })
+    .expect("ambiguous multi-project ZIP falls back to runtime selection");
+    assert_eq!(ambiguous_import.report.format, "spine-json");
+    assert_eq!(ambiguous_import.report.achieved_level, "F4");
+}
+
+#[test]
 fn spine_project_unique_export_fallback_covers_renamed_child_export_and_rejects_ambiguity() {
     let page = make_rgba_png(32, 32, |_, _| [30, 90, 230, 255]);
     let atlas_text = "page.png\nsize: 32,32\nformat: RGBA8888\nfilter: Linear,Linear\nrepeat: none\npartA\n  xy: 4, 4\n  size: 24, 24\n  orig: 24, 24\n  offset: 0, 0\n  index: -1\n";

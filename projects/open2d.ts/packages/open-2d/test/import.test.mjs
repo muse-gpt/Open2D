@@ -698,6 +698,36 @@ test('Spine Editor .spine project pairs with companion runtime export and ZIP me
     assert.ok(mixedCaseZip.report.dependencies.some(d => d.kind === 'texture-page' && d.path === 'pack/PAGE.PNG'));
     assert.deepEqual(mixedCaseZip.project.renderPng(15), res.project.renderPng(15));
 
+    // A ZIP with one `.spine` project and a matching companion export auto-selects the project entry.
+    const autoProjectBundle = buildStoreZip([
+        ['pack/hero.spine', spine],
+        ['pack/hero.json', Buffer.from(rig)],
+        ['pack/hero.atlas', Buffer.from(atlas)],
+        ['pack/page.png', page],
+    ]);
+    const autoProbe = probeAsset({ name: 'auto-project.zip', bytesBase64: b64(autoProjectBundle) });
+    assert.equal(autoProbe.format, 'spine-project');
+    assert.equal(autoProbe.formatVersion, '3.8.7');
+    const autoProject = Project.importAsset({ name: 'auto-project.zip', bytesBase64: b64(autoProjectBundle), strict: true });
+    assert.equal(autoProject.report.format, 'spine-project');
+    assert.equal(autoProject.report.formatVersion, '3.8.7');
+    assert.equal(autoProject.report.achievedLevel, 'F4');
+    assert.ok(autoProject.report.dependencies.some(d => d.kind === 'spine-companion-export' && d.path === 'hero.json'));
+    assert.deepEqual(autoProject.project.renderPng(15), res.project.renderPng(15));
+
+    const ambiguousBundle = buildStoreZip([
+        ['pack/a.spine', spine],
+        ['pack/a.json', Buffer.from(rig)],
+        ['pack/a.atlas', Buffer.from(atlas)],
+        ['pack/b.spine', spine],
+        ['pack/b.json', Buffer.from(rig)],
+        ['pack/b.atlas', Buffer.from(atlas)],
+        ['pack/page.png', page],
+    ]);
+    const ambiguousImport = Project.importAsset({ name: 'ambiguous.zip', bytesBase64: b64(ambiguousBundle), strict: true });
+    assert.equal(ambiguousImport.report.format, 'spine-json');
+    assert.equal(ambiguousImport.report.achievedLevel, 'F4');
+
     // UTF-8 BOM on runtime Spine JSON (direct import and companion).
     const bomRig = Buffer.concat([Buffer.from([0xEF, 0xBB, 0xBF]), Buffer.from(rig)]);
     const directBom = Project.importAsset({ name: 'rig.json', bytesBase64: b64(bomRig), resourcesBase64: { 'rig.atlas': b64(Buffer.from(atlas)), 'page.png': b64(page) }, strict: true });

@@ -792,8 +792,68 @@ fn probe_bytes(bytes: &[u8], name: &str) -> ProbeReport {
     probe_bytes_inner(bytes, name, 0)
 }
 
+/// Picks the archive's single `.spine` author project when it has a matching runtime companion
+/// export (same file stem or header skeleton name, valid supported `.skel` or parseable Spine
+/// JSON) anywhere in the ZIP. Multi-project archives stay ambiguous and keep the generic selection.
+fn zip_spine_project_entry(zip: &ZipStore, keys: &[String]) -> Option<String> {
+    let projects: Vec<&String> = keys
+        .iter()
+        .filter(|key| {
+            let lower = key.to_ascii_lowercase();
+            let base = lower.rsplit('/').next().unwrap_or(&lower);
+            !base.starts_with('.') && !lower.contains("__macosx/") && base.ends_with(".spine")
+        })
+        .collect();
+    if projects.len() != 1 {
+        return None;
+    }
+    let project_key = projects[0];
+    let bytes = zip.read_by_norm(project_key)?;
+    let meta = spine_project::inspect_spine_project(&bytes)?;
+    let stem = spine_project_companion_stem(project_key).to_ascii_lowercase();
+    let skeleton = meta.skeleton_name.trim();
+    let skeleton_lower = if skeleton.is_empty() || skeleton == "." || skeleton == ".." || skeleton.contains(['/', '\\', ':', '\0']) {
+        String::new()
+    } else {
+        skeleton.to_ascii_lowercase()
+    };
+    let matches_stem = |base: &str, wanted: &str| {
+        !wanted.is_empty()
+            && [".skel", ".skel.bytes", ".json", ".json.txt"]
+                .iter()
+                .any(|suffix| base.len() == wanted.len() + suffix.len() && base.starts_with(wanted) && base.ends_with(suffix))
+    };
+    for key in keys {
+        let lower = key.to_ascii_lowercase();
+        let base = lower.rsplit('/').next().unwrap_or(&lower);
+        if lower.contains("__macosx/") || base.ends_with(".spine") {
+            continue;
+        }
+        if !matches_stem(base, &stem) && !matches_stem(base, &skeleton_lower) {
+            continue;
+        }
+        let Some(candidate_bytes) = zip.read_by_norm(key) else { continue };
+        if base.ends_with(".skel") || base.ends_with(".skel.bytes") {
+            if let Some(version) = probe_skel_version(&candidate_bytes)
+                && matches!(spine_group(&version), "3.7" | "4.0" | "4.1" | "4.2")
+            {
+                return Some(project_key.clone());
+            }
+        } else if (base.ends_with(".json") || base.ends_with(".json.txt"))
+            && let Ok(text) = std::str::from_utf8(&candidate_bytes)
+            && data_text_spine::json::parse_json(spine_json_text(text)).is_ok()
+        {
+            return Some(project_key.clone());
+        }
+    }
+    None
+}
+
 fn pick_zip_main_entry(zip: &ZipStore) -> Option<String> {
     let keys = zip.norm_keys();
+    if let Some(project_key) = zip_spine_project_entry(zip, &keys) {
+        return Some(project_key);
+    }
     // Auto-detect ORA `stack.xml` is handled by caller; pick best runtime asset entry.
     let mut scored: Vec<(u32, usize, String)> = Vec::new();
     for key in &keys {
