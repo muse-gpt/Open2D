@@ -540,6 +540,31 @@ test('Spine Editor .spine project pairs with companion runtime export and ZIP me
     assert.ok(siblingZip.report.dependencies.some(d => d.kind === 'spine-companion-export' && d.path === '../exports/hero.json'));
     assert.deepEqual(siblingZip.project.renderPng(15), res.project.renderPng(15));
 
+    // Sibling export root with one wrapper folder per character: `exports/hero/hero.json`.
+    const nestedSiblingResources = {
+        'characters/exports/hero/hero.json': b64(Buffer.from(rig)),
+        'characters/exports/hero/rig_sheet.atlas': b64(Buffer.from(atlas)),
+        'characters/exports/hero/page.png': b64(page),
+    };
+    const resNestedSibling = Project.importAsset({ name: 'characters/hero/hero.spine', bytesBase64: b64(Buffer.from(spine)), resourcesBase64: nestedSiblingResources, strict: true });
+    assert.equal(resNestedSibling.report.format, 'spine-project');
+    assert.equal(resNestedSibling.report.achievedLevel, 'F4');
+    assert.ok(resNestedSibling.report.dependencies.some(d => d.kind === 'spine-companion-export' && d.path === '../exports/hero/hero.json'));
+    assert.ok(resNestedSibling.report.notes.some(n => n.includes('sibling export folder (`../exports/hero/hero.json`)')));
+    assert.deepEqual(resNestedSibling.project.renderPng(15), res.project.renderPng(15));
+
+    const nestedSiblingBundle = buildStoreZip([
+        ['pack/characters/hero/hero.spine', spine],
+        ['pack/characters/exports/hero/hero.json', Buffer.from(rig)],
+        ['pack/characters/exports/hero/rig_sheet.atlas', Buffer.from(atlas)],
+        ['pack/characters/exports/hero/page.png', page],
+    ]);
+    const nestedSiblingZip = Project.importAsset({ name: 'nested-sibling.zip', bytesBase64: b64(nestedSiblingBundle), entry: 'pack/characters/hero/hero.spine', strict: true });
+    assert.equal(nestedSiblingZip.report.format, 'spine-project');
+    assert.equal(nestedSiblingZip.report.achievedLevel, 'F4');
+    assert.ok(nestedSiblingZip.report.dependencies.some(d => d.kind === 'spine-companion-export' && d.path === '../exports/hero/hero.json'));
+    assert.deepEqual(nestedSiblingZip.project.renderPng(15), res.project.renderPng(15));
+
     const renamedResources = {
         'export/Character.json': b64(Buffer.from(rig)),
         'export/notes.json': b64(Buffer.from('{"note":"not a spine export"}')),

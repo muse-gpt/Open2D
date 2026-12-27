@@ -3423,11 +3423,21 @@ fn spine_project_companion_scopes(main_dir: &str, loader: &ResourceLoader) -> Ve
                 continue;
             }
             let base_dir = if ancestor.is_empty() { sibling.clone() } else { format!("{ancestor}/{sibling}") };
+            let prefix = format!("{}{}/", "../".repeat(depth), sibling);
             scopes.push(SpineProjectCompanionScope {
-                base_dir,
-                label_prefix: format!("{}{}/", "../".repeat(depth), sibling),
+                base_dir: base_dir.clone(),
+                label_prefix: prefix.clone(),
                 disk_root: None,
             });
+            // Export roots often wrap each exported character in its own subfolder:
+            // `exports/hero/hero.skel` next to `project/hero/hero.spine`. Inspect one nested level.
+            for nested in loader.list_child_dirs(&base_dir) {
+                scopes.push(SpineProjectCompanionScope {
+                    base_dir: format!("{base_dir}/{nested}"),
+                    label_prefix: format!("{prefix}{nested}/"),
+                    disk_root: None,
+                });
+            }
         }
         branch = ancestor.rsplit('/').next().unwrap_or("").to_owned();
     }
@@ -3445,11 +3455,21 @@ fn spine_project_companion_scopes(main_dir: &str, loader: &ResourceLoader) -> Ve
                 if sibling == branch_name {
                     continue;
                 }
+                let sibling_root = dir.join(&sibling);
+                let prefix = format!("{}{}/", "../".repeat(depth), sibling);
                 scopes.push(SpineProjectCompanionScope {
                     base_dir: String::new(),
-                    label_prefix: format!("{}{}/", "../".repeat(depth), sibling),
-                    disk_root: Some(dir.join(&sibling)),
+                    label_prefix: prefix.clone(),
+                    disk_root: Some(sibling_root.clone()),
                 });
+                // One bounded nested level inside the sibling export folder (`exports/hero/hero.skel`).
+                for nested in list_disk_child_dirs(&sibling_root) {
+                    scopes.push(SpineProjectCompanionScope {
+                        base_dir: String::new(),
+                        label_prefix: format!("{prefix}{nested}/"),
+                        disk_root: Some(sibling_root.join(&nested)),
+                    });
+                }
             }
             branch_name = dir.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
         }

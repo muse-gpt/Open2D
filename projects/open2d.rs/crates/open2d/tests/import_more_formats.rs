@@ -739,6 +739,91 @@ fn spine_project_resolves_sibling_export_folder_and_unique_atlas_for_memory_zip_
 }
 
 #[test]
+fn spine_project_sibling_export_subfolder_resolves_for_memory_zip_and_disk() {
+    let page = make_rgba_png(32, 32, |_, _| [30, 90, 230, 255]);
+    let atlas_text = "page.png\nsize: 32,32\nformat: RGBA8888\nfilter: Linear,Linear\nrepeat: none\npartA\n  xy: 4, 4\n  size: 24, 24\n  orig: 24, 24\n  offset: 0, 0\n  index: -1\n";
+    let spine = spine_project_fixture("3.8.7", "hero");
+    let rig = spine_fixture_json();
+
+    // `characters/hero/hero.spine` + sibling export root with one wrapper folder:
+    // `characters/exports/hero/hero.json` (+ atlas + page PNG) inside that wrapper.
+    let resources: BTreeMap<String, String> = BTreeMap::from([
+        ("characters/exports/hero/hero.json".to_owned(), encode_base64(rig.as_bytes())),
+        ("characters/exports/hero/rig_sheet.atlas".to_owned(), encode_base64(atlas_text.as_bytes())),
+        ("characters/exports/hero/page.png".to_owned(), encode_base64(&page)),
+    ]);
+    let by_resources = import_asset(&ImportAssetRequest {
+        name: Some("characters/hero/hero.spine".to_owned()),
+        bytes_base64: Some(encode_base64(&spine)),
+        resources_base64: resources,
+        strict: true,
+        ..ImportAssetRequest::default()
+    })
+    .expect("sibling export subfolder in resources resolves companion");
+    assert_eq!(by_resources.report.format, "spine-project");
+    assert_eq!(by_resources.report.achieved_level, "F4");
+    assert!(
+        by_resources.report.dependencies.iter().any(|d| d.kind == "spine-companion-export" && d.path == "../exports/hero/hero.json"),
+        "{:?}",
+        by_resources.report.dependencies
+    );
+    assert!(
+        by_resources.report.dependencies.iter().any(|d| d.kind == "spine-atlas" && d.path == "rig_sheet.atlas"),
+        "{:?}",
+        by_resources.report.dependencies
+    );
+    assert!(by_resources.report.notes.iter().any(|n| n.contains("sibling export folder (`../exports/hero/hero.json`)")), "{:?}", by_resources.report.notes);
+    let f15 = render_frame(&by_resources.project, 15).unwrap();
+    assert!(f15.pixels.chunks_exact(4).any(|p| p[2] > 180 && p[0] < 80 && p[3] > 0), "blue atlas page painted from sibling export subfolder");
+
+    let zip_bytes = make_zip(vec![
+        ZipEntry::deflated("pack/characters/hero/hero.spine", spine.clone()),
+        ZipEntry::deflated("pack/characters/exports/hero/hero.json", rig.as_bytes().to_vec()),
+        ZipEntry::deflated("pack/characters/exports/hero/rig_sheet.atlas", atlas_text.as_bytes().to_vec()),
+        ZipEntry::deflated("pack/characters/exports/hero/page.png", page.clone()),
+    ]);
+    let by_zip = import_asset(&ImportAssetRequest {
+        name: Some("pack.zip".to_owned()),
+        bytes_base64: Some(encode_base64(&zip_bytes)),
+        entry: Some("pack/characters/hero/hero.spine".to_owned()),
+        strict: true,
+        ..ImportAssetRequest::default()
+    })
+    .expect("ZIP sibling export subfolder resolves companion");
+    assert_eq!(by_zip.report.format, "spine-project");
+    assert_eq!(by_zip.report.achieved_level, "F4");
+    assert!(
+        by_zip.report.dependencies.iter().any(|d| d.kind == "spine-companion-export" && d.path == "../exports/hero/hero.json"),
+        "{:?}",
+        by_zip.report.dependencies
+    );
+    assert_eq!(render_frame(&by_zip.project, 15).unwrap().pixels, f15.pixels);
+
+    let dir = temp_dir("spine-project-sibling-subfolder");
+    std::fs::create_dir_all(dir.join("characters").join("hero")).unwrap();
+    std::fs::create_dir_all(dir.join("characters").join("exports").join("hero")).unwrap();
+    std::fs::write(dir.join("characters").join("hero").join("hero.spine"), &spine).unwrap();
+    std::fs::write(dir.join("characters").join("exports").join("hero").join("hero.json"), rig.as_bytes()).unwrap();
+    std::fs::write(dir.join("characters").join("exports").join("hero").join("rig_sheet.atlas"), atlas_text.as_bytes()).unwrap();
+    std::fs::write(dir.join("characters").join("exports").join("hero").join("page.png"), &page).unwrap();
+    let by_path = import_asset(&ImportAssetRequest {
+        path: Some(dir.join("characters").join("hero").join("hero.spine").to_string_lossy().into_owned()),
+        strict: true,
+        ..ImportAssetRequest::default()
+    })
+    .expect("path-selected nested .spine resolves sibling export subfolder");
+    assert_eq!(by_path.report.format, "spine-project");
+    assert_eq!(by_path.report.achieved_level, "F4");
+    assert!(
+        by_path.report.dependencies.iter().any(|d| d.kind == "spine-companion-export" && d.path == "../exports/hero/hero.json"),
+        "{:?}",
+        by_path.report.dependencies
+    );
+    assert_eq!(render_frame(&by_path.project, 15).unwrap().pixels, f15.pixels);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn spine_project_unique_export_fallback_covers_renamed_child_export_and_rejects_ambiguity() {
     let page = make_rgba_png(32, 32, |_, _| [30, 90, 230, 255]);
     let atlas_text = "page.png\nsize: 32,32\nformat: RGBA8888\nfilter: Linear,Linear\nrepeat: none\npartA\n  xy: 4, 4\n  size: 24, 24\n  orig: 24, 24\n  offset: 0, 0\n  index: -1\n";
