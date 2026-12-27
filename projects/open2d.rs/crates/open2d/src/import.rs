@@ -2467,17 +2467,18 @@ fn load_spine_atlas(
     let mut candidates: Vec<String> = Vec::new();
     if let Some(explicit) = &request.atlas_path {
         candidates.push(explicit.clone());
+    } else {
+        let atlas_name = replace_extension(main_name, "atlas");
+        candidates.push(atlas_name.clone());
+        candidates.push(format!("{atlas_name}.txt"));
+        if let Some((dir, bare)) = main_name.rsplit_once('/') {
+            let dir_candidate = replace_extension(&format!("{dir}/{bare}"), "atlas");
+            candidates.push(dir_candidate.clone());
+            candidates.push(format!("{dir_candidate}.txt"));
+        }
+        candidates.push("skeleton.atlas".to_owned());
+        candidates.push("skeleton.atlas.txt".to_owned());
     }
-    let atlas_name = replace_extension(main_name, "atlas");
-    candidates.push(atlas_name.clone());
-    candidates.push(format!("{atlas_name}.txt"));
-    if let Some((dir, bare)) = main_name.rsplit_once('/') {
-        let dir_candidate = replace_extension(&format!("{dir}/{bare}"), "atlas");
-        candidates.push(dir_candidate.clone());
-        candidates.push(format!("{dir_candidate}.txt"));
-    }
-    candidates.push("skeleton.atlas".to_owned());
-    candidates.push("skeleton.atlas.txt".to_owned());
 
     let mut found: Option<(String, String, Vec<u8>)> = None;
     let mut unique_sibling_atlas = false;
@@ -2487,6 +2488,35 @@ fn load_spine_atlas(
             let display = spine_atlas_candidate_display(candidate, &key);
             found = Some((display, key, bytes));
             break;
+        }
+    }
+    // An explicit `atlasPath` is documented relative to the main input file's directory (the
+    // `.spine` project directory for project imports) or as a root-relative key. When the runtime
+    // companion export lives in a sibling/child folder, `main_dir` above is that export folder, so
+    // also resolve the same explicit path against the project-side fallback directories and the
+    // loader root without ever substituting a different atlas name.
+    if found.is_none()
+        && let Some(explicit) = &request.atlas_path
+    {
+        for fallback_dir in fallback_dirs {
+            if fallback_dir == main_dir {
+                continue;
+            }
+            if let Some((key, bytes)) = loader.read_rel_casefold(fallback_dir, explicit) {
+                let display = spine_atlas_candidate_display(explicit, &key);
+                found = Some((display, key, bytes));
+                project_fallback_atlas = true;
+                break;
+            }
+        }
+        if found.is_none()
+            && let Some((key, bytes)) = loader.read_rel_casefold("", explicit)
+        {
+            let display = spine_atlas_candidate_display(explicit, &key);
+            project_fallback_atlas = fallback_dirs.iter().any(|dir| {
+                dir != main_dir && (key == *dir || key.starts_with(&format!("{dir}/")))
+            });
+            found = Some((display, key, bytes));
         }
     }
     // Renamed runtime skeleton exports often keep the original atlas filename (`rig.atlas` beside

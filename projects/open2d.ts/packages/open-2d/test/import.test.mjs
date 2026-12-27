@@ -581,6 +581,28 @@ test('Spine Editor .spine project pairs with companion runtime export and ZIP me
     assert.ok(resProjectAtlas.report.dependencies.some(d => d.kind === 'spine-atlas' && d.path === 'rig_sheet.atlas'));
     assert.ok(resProjectAtlas.report.notes.some(n => n.includes('beside the `.spine` project')));
     assert.deepEqual(resProjectAtlas.project.renderPng(15), res.project.renderPng(15));
+    // Explicit atlasPath resolves relative to the `.spine` author project directory (or as a
+    // root-relative key) even when the runtime companion export lives in a sibling folder.
+    const explicitProjectAtlas = Project.importAsset({
+        name: 'characters/hero/hero.spine', bytesBase64: b64(Buffer.from(spine)), resourcesBase64: projectAtlasResources,
+        atlasPath: 'rig_sheet.atlas', strict: true,
+    });
+    assert.equal(explicitProjectAtlas.report.format, 'spine-project');
+    assert.equal(explicitProjectAtlas.report.achievedLevel, 'F4');
+    assert.ok(explicitProjectAtlas.report.dependencies.some(d => d.kind === 'spine-atlas' && d.path === 'rig_sheet.atlas'));
+    assert.deepEqual(explicitProjectAtlas.project.renderPng(15), res.project.renderPng(15));
+    const explicitRootAtlas = Project.importAsset({
+        name: 'characters/hero/hero.spine', bytesBase64: b64(Buffer.from(spine)), resourcesBase64: projectAtlasResources,
+        atlasPath: 'characters/hero/rig_sheet.atlas', strict: true,
+    });
+    assert.equal(explicitRootAtlas.report.achievedLevel, 'F4');
+    assert.deepEqual(explicitRootAtlas.project.renderPng(15), res.project.renderPng(15));
+    // Explicit atlasPath stays authoritative instead of falling back to another derived atlas.
+    assert.throws(() => Project.importAsset({
+        name: 'hero.spine', bytesBase64: b64(Buffer.from(spine)),
+        resourcesBase64: { 'export/hero.json': b64(Buffer.from(rig)), 'export/hero.atlas': b64(Buffer.from(atlas)), 'export/page.png': b64(page) },
+        atlasPath: 'missing.atlas', strict: true,
+    }), /Spine import requires `\.atlas`/);
 
     // Deeper bounded export layouts: three-level child export and two-level sibling wrapper.
     const deepChildResources = {

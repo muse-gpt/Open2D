@@ -915,6 +915,143 @@ fn spine_project_resolves_project_side_atlas_when_export_folder_has_none() {
 }
 
 #[test]
+fn spine_project_explicit_atlas_path_resolves_relative_to_spine_project_or_root() {
+    let page = make_rgba_png(32, 32, |_, _| [30, 90, 230, 255]);
+    let atlas_text = "page.png\nsize: 32,32\nformat: RGBA8888\nfilter: Linear,Linear\nrepeat: none\npartA\n  xy: 4, 4\n  size: 24, 24\n  orig: 24, 24\n  offset: 0, 0\n  index: -1\n";
+    let spine = spine_project_fixture("3.8.7", "hero");
+    let rig = spine_fixture_json();
+
+    // Explicit `atlasPath` is documented relative to the main `.spine` directory (or a root-relative
+    // key), not relative to a sibling runtime export folder that has no atlas of its own.
+    let resources: BTreeMap<String, String> = BTreeMap::from([
+        ("export/hero.json".to_owned(), encode_base64(rig.as_bytes())),
+        ("hero.atlas".to_owned(), encode_base64(atlas_text.as_bytes())),
+        ("page.png".to_owned(), encode_base64(&page)),
+    ]);
+    let by_resources = import_asset(&ImportAssetRequest {
+        name: Some("hero.spine".to_owned()),
+        bytes_base64: Some(encode_base64(&spine)),
+        resources_base64: resources,
+        atlas_path: Some("hero.atlas".to_owned()),
+        strict: true,
+        ..ImportAssetRequest::default()
+    })
+    .expect("explicit atlasPath relative to the .spine directory resolves project-side atlas");
+    assert_eq!(by_resources.report.format, "spine-project");
+    assert_eq!(by_resources.report.achieved_level, "F4");
+    assert!(
+        by_resources.report.dependencies.iter().any(|d| d.kind == "spine-atlas" && d.path == "hero.atlas" && d.status == "present"),
+        "{:?}",
+        by_resources.report.dependencies
+    );
+    let f15 = render_frame(&by_resources.project, 15).unwrap();
+
+    let root_resources: BTreeMap<String, String> = BTreeMap::from([
+        ("export/hero.json".to_owned(), encode_base64(rig.as_bytes())),
+        ("art/hero.atlas".to_owned(), encode_base64(atlas_text.as_bytes())),
+        ("art/page.png".to_owned(), encode_base64(&page)),
+    ]);
+    let by_root_key = import_asset(&ImportAssetRequest {
+        name: Some("hero.spine".to_owned()),
+        bytes_base64: Some(encode_base64(&spine)),
+        resources_base64: root_resources,
+        atlas_path: Some("art/hero.atlas".to_owned()),
+        strict: true,
+        ..ImportAssetRequest::default()
+    })
+    .expect("explicit root-relative atlasPath resolves project-side atlas");
+    assert_eq!(by_root_key.report.format, "spine-project");
+    assert_eq!(by_root_key.report.achieved_level, "F4");
+    assert!(
+        by_root_key.report.dependencies.iter().any(|d| d.kind == "spine-atlas" && d.path == "art/hero.atlas" && d.status == "present"),
+        "{:?}",
+        by_root_key.report.dependencies
+    );
+    assert_eq!(render_frame(&by_root_key.project, 15).unwrap().pixels, f15.pixels);
+
+    // Disk nested layout with sibling export: relative path resolves against `characters/hero`,
+    // while a root-relative key resolves against the loader's shared ancestor view.
+    let dir = temp_dir("spine-project-explicit-atlas");
+    std::fs::create_dir_all(dir.join("characters").join("hero")).unwrap();
+    std::fs::create_dir_all(dir.join("characters").join("exports").join("hero")).unwrap();
+    std::fs::write(dir.join("characters").join("hero").join("hero.spine"), &spine).unwrap();
+    std::fs::write(dir.join("characters").join("hero").join("hero.atlas"), atlas_text.as_bytes()).unwrap();
+    std::fs::write(dir.join("characters").join("hero").join("page.png"), &page).unwrap();
+    std::fs::write(dir.join("characters").join("exports").join("hero").join("hero.json"), rig.as_bytes()).unwrap();
+    let spine_path = dir.join("characters").join("hero").join("hero.spine").to_string_lossy().into_owned();
+    let by_path = import_asset(&ImportAssetRequest {
+        path: Some(spine_path.clone()),
+        atlas_path: Some("hero.atlas".to_owned()),
+        strict: true,
+        ..ImportAssetRequest::default()
+    })
+    .expect("disk explicit atlasPath relative to project directory resolves sibling export companion");
+    assert_eq!(by_path.report.format, "spine-project");
+    assert_eq!(by_path.report.achieved_level, "F4");
+    assert!(
+        by_path.report.dependencies.iter().any(|d| d.kind == "spine-atlas" && d.path == "hero.atlas" && d.status == "present"),
+        "{:?}",
+        by_path.report.dependencies
+    );
+    assert_eq!(render_frame(&by_path.project, 15).unwrap().pixels, f15.pixels);
+    let by_path_root_key = import_asset(&ImportAssetRequest {
+        path: Some(spine_path),
+        atlas_path: Some("hero/hero.atlas".to_owned()),
+        strict: true,
+        ..ImportAssetRequest::default()
+    })
+    .expect("disk explicit root-relative atlasPath resolves through shared ancestor view");
+    assert_eq!(by_path_root_key.report.achieved_level, "F4");
+    assert_eq!(render_frame(&by_path_root_key.project, 15).unwrap().pixels, f15.pixels);
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // ZIP layout: both project-relative and archive root-relative explicit atlas paths resolve.
+    let zip_bytes = make_zip(vec![
+        ZipEntry::deflated("pack/characters/hero/hero.spine", spine.clone()),
+        ZipEntry::deflated("pack/characters/hero/hero.atlas", atlas_text.as_bytes().to_vec()),
+        ZipEntry::deflated("pack/characters/hero/page.png", page.clone()),
+        ZipEntry::deflated("pack/characters/exports/hero/hero.json", rig.as_bytes().to_vec()),
+    ]);
+    for atlas_path in ["hero.atlas", "pack/characters/hero/hero.atlas"] {
+        let by_zip = import_asset(&ImportAssetRequest {
+            name: Some("pack.zip".to_owned()),
+            bytes_base64: Some(encode_base64(&zip_bytes)),
+            entry: Some("pack/characters/hero/hero.spine".to_owned()),
+            atlas_path: Some(atlas_path.to_owned()),
+            strict: true,
+            ..ImportAssetRequest::default()
+        })
+        .unwrap_or_else(|e| panic!("ZIP explicit atlasPath `{atlas_path}` failed: {e}"));
+        assert_eq!(by_zip.report.achieved_level, "F4");
+        assert!(
+            by_zip.report.dependencies.iter().any(|d| d.kind == "spine-atlas" && d.status == "present"),
+            "{:?}",
+            by_zip.report.dependencies
+        );
+        assert_eq!(render_frame(&by_zip.project, 15).unwrap().pixels, f15.pixels);
+    }
+
+    // Explicit path stays authoritative: if it does not exist, do not silently replace it with a
+    // different derived atlas name in the export folder.
+    let wrong_resources: BTreeMap<String, String> = BTreeMap::from([
+        ("export/hero.json".to_owned(), encode_base64(rig.as_bytes())),
+        ("export/hero.atlas".to_owned(), encode_base64(atlas_text.as_bytes())),
+        ("export/page.png".to_owned(), encode_base64(&page)),
+    ]);
+    let err = import_asset(&ImportAssetRequest {
+        name: Some("hero.spine".to_owned()),
+        bytes_base64: Some(encode_base64(&spine)),
+        resources_base64: wrong_resources,
+        atlas_path: Some("missing.atlas".to_owned()),
+        strict: true,
+        ..ImportAssetRequest::default()
+    })
+    .err()
+    .expect("missing explicit atlasPath must not fall back to a derived atlas");
+    assert!(err.to_string().contains("Spine import requires `.atlas`"), "{err}");
+}
+
+#[test]
 fn spine_project_searches_deeper_bounded_export_subfolders() {
     let page = make_rgba_png(32, 32, |_, _| [30, 90, 230, 255]);
     let atlas_text = "page.png\nsize: 32,32\nformat: RGBA8888\nfilter: Linear,Linear\nrepeat: none\npartA\n  xy: 4, 4\n  size: 24, 24\n  orig: 24, 24\n  offset: 0, 0\n  index: -1\n";
