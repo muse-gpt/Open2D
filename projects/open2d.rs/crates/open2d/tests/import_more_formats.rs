@@ -1236,6 +1236,80 @@ fn spine_json_accepts_utf8_bom_for_direct_import_and_project_companion() {
 }
 
 #[test]
+fn zip_path_import_stays_confined_to_archive_members() {
+    let page = make_rgba_png(32, 32, |_, _| [30, 90, 230, 255]);
+    let atlas_text = "page.png\nsize: 32,32\nformat: RGBA8888\nfilter: Linear,Linear\nrepeat: none\npartA\n  xy: 4, 4\n  size: 24, 24\n  orig: 24, 24\n  offset: 0, 0\n  index: -1\n";
+    let spine = spine_project_fixture("3.8.7", "hero");
+    let rig = spine_fixture_json();
+    let dir = temp_dir("zip-path-confinement");
+    std::fs::create_dir_all(&dir).unwrap();
+    // Real companion export files sit next to the selected archive on disk; a ZIP import must
+    // never read them to fill missing archive members.
+    std::fs::write(dir.join("hero.json"), rig.as_bytes()).unwrap();
+    std::fs::write(dir.join("hero.atlas"), atlas_text.as_bytes()).unwrap();
+    std::fs::write(dir.join("page.png"), &page).unwrap();
+
+    let only_spine = make_zip(vec![ZipEntry::deflated("hero.spine", spine.clone())]);
+    std::fs::write(dir.join("only-spine.zip"), &only_spine).unwrap();
+    let error = import_asset(&ImportAssetRequest {
+        path: Some(dir.join("only-spine.zip").to_string_lossy().into_owned()),
+        entry: Some("hero.spine".to_owned()),
+        strict: true,
+        ..ImportAssetRequest::default()
+    })
+    .expect_err("ZIP path import must not pair with companion files outside the archive");
+    assert!(error.to_string().contains("no usable companion export was found"), "{error}");
+
+    let no_atlas = make_zip(vec![
+        ZipEntry::deflated("hero.spine", spine.clone()),
+        ZipEntry::deflated("hero.json", rig.as_bytes().to_vec()),
+    ]);
+    std::fs::write(dir.join("no-atlas.zip"), &no_atlas).unwrap();
+    let error = import_asset(&ImportAssetRequest {
+        path: Some(dir.join("no-atlas.zip").to_string_lossy().into_owned()),
+        entry: Some("hero.spine".to_owned()),
+        strict: true,
+        ..ImportAssetRequest::default()
+    })
+    .expect_err("ZIP path import must not use an atlas from the archive's parent directory");
+    assert!(error.to_string().contains("Spine import requires `.atlas`"), "{error}");
+
+    let no_page = make_zip(vec![
+        ZipEntry::deflated("hero.spine", spine.clone()),
+        ZipEntry::deflated("hero.json", rig.as_bytes().to_vec()),
+        ZipEntry::deflated("hero.atlas", atlas_text.as_bytes().to_vec()),
+    ]);
+    std::fs::write(dir.join("no-page.zip"), &no_page).unwrap();
+    let error = import_asset(&ImportAssetRequest {
+        path: Some(dir.join("no-page.zip").to_string_lossy().into_owned()),
+        entry: Some("hero.spine".to_owned()),
+        strict: true,
+        ..ImportAssetRequest::default()
+    })
+    .expect_err("ZIP path import must not use an atlas page from the archive's parent directory");
+    assert!(error.to_string().contains("Missing Spine atlas page texture `page.png`"), "{error}");
+
+    let complete = make_zip(vec![
+        ZipEntry::deflated("pack/hero.spine", spine),
+        ZipEntry::deflated("pack/hero.json", rig.as_bytes().to_vec()),
+        ZipEntry::deflated("pack/hero.atlas", atlas_text.as_bytes().to_vec()),
+        ZipEntry::deflated("pack/page.png", page),
+    ]);
+    std::fs::write(dir.join("complete.zip"), &complete).unwrap();
+    let ok = import_asset(&ImportAssetRequest {
+        path: Some(dir.join("complete.zip").to_string_lossy().into_owned()),
+        entry: Some("pack/hero.spine".to_owned()),
+        strict: true,
+        ..ImportAssetRequest::default()
+    })
+    .expect("self-contained ZIP path import still resolves its own members");
+    assert_eq!(ok.report.format, "spine-project");
+    assert_eq!(ok.report.achieved_level, "F4");
+    assert!(render_frame(&ok.project, 15).unwrap().pixels.chunks_exact(4).any(|p| p[2] > 180 && p[0] < 80 && p[3] > 0));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn spine_project_unique_export_fallback_covers_renamed_child_export_and_rejects_ambiguity() {
     let page = make_rgba_png(32, 32, |_, _| [30, 90, 230, 255]);
     let atlas_text = "page.png\nsize: 32,32\nformat: RGBA8888\nfilter: Linear,Linear\nrepeat: none\npartA\n  xy: 4, 4\n  size: 24, 24\n  orig: 24, 24\n  offset: 0, 0\n  index: -1\n";

@@ -2,6 +2,9 @@
  * Native third-party format import through `@wae/open-2d` (`Project.importAsset`, `probeAsset`).
  */
 import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { deflateSync } from 'node:zlib';
 import test from 'node:test';
 
@@ -707,6 +710,31 @@ test('Spine Editor .spine project pairs with companion runtime export and ZIP me
     assert.equal(resBom.report.achievedLevel, 'F4');
     assert.ok(resBom.report.dependencies.some(d => d.kind === 'spine-companion-export' && d.path === 'hero.json'));
     assert.deepEqual(resBom.project.renderPng(15), res.project.renderPng(15));
+
+    // A selected ZIP path is self-contained: sibling export files on disk must not fill missing members.
+    const zipDir = mkdtempSync(join(tmpdir(), 'open2d-zip-confine-'));
+    try {
+        writeFileSync(join(zipDir, 'hero.json'), rig);
+        writeFileSync(join(zipDir, 'hero.atlas'), atlas);
+        writeFileSync(join(zipDir, 'page.png'), page);
+        const onlySpineZip = join(zipDir, 'only-spine.zip');
+        writeFileSync(onlySpineZip, buildStoreZip([['hero.spine', spine]]));
+        assert.throws(() => Project.importAsset({ path: onlySpineZip, entry: 'hero.spine', strict: true }), /no usable companion export was found/);
+        const noAtlasZip = join(zipDir, 'no-atlas.zip');
+        writeFileSync(noAtlasZip, buildStoreZip([['hero.spine', spine], ['hero.json', Buffer.from(rig)]]));
+        assert.throws(() => Project.importAsset({ path: noAtlasZip, entry: 'hero.spine', strict: true }), /Spine import requires `\.atlas`/);
+        const noPageZip = join(zipDir, 'no-page.zip');
+        writeFileSync(noPageZip, buildStoreZip([['hero.spine', spine], ['hero.json', Buffer.from(rig)], ['hero.atlas', Buffer.from(atlas)]]));
+        assert.throws(() => Project.importAsset({ path: noPageZip, entry: 'hero.spine', strict: true }), /Missing Spine atlas page texture `page\.png`/);
+        const completeZip = join(zipDir, 'complete.zip');
+        writeFileSync(completeZip, buildStoreZip([['pack/hero.spine', spine], ['pack/hero.json', Buffer.from(rig)], ['pack/hero.atlas', Buffer.from(atlas)], ['pack/page.png', page]]));
+        const okZip = Project.importAsset({ path: completeZip, entry: 'pack/hero.spine', strict: true });
+        assert.equal(okZip.report.format, 'spine-project');
+        assert.equal(okZip.report.achievedLevel, 'F4');
+        assert.deepEqual(okZip.project.renderPng(15), res.project.renderPng(15));
+    } finally {
+        rmSync(zipDir, { recursive: true, force: true });
+    }
 
     assert.throws(() => Project.importAsset({ name: 'hero.spine', bytesBase64: b64(Buffer.from(spine)), strict: true }));
 });

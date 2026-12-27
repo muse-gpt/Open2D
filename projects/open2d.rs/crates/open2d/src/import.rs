@@ -304,8 +304,12 @@ impl ResourceLoader {
                     let z = ZipStore::open(head)?;
                     zip_label = canonical.file_name().map(|s| s.to_string_lossy().into_owned());
                     zip = Some(z);
+                    // A selected ZIP is a self-contained resource view: never let sibling files or
+                    // folders in the archive's parent directory shadow or fill in missing members.
+                    None
+                } else {
+                    Some(parent)
                 }
-                Some(parent)
             }
             None => None,
         };
