@@ -593,6 +593,6 @@ pub fn render_png_with<S: Stage + ?Sized>(
     overrides: &EvalOverrides,
 ) -> Result<Vec<u8>, Open2dError> {
     let rendered = render_frame_with(stage, frame, overrides)?;
-    media_codec::encode_png(rendered.width, rendered.height, &rendered.pixels)
+    data_binary_png::encode_png(rendered.width, rendered.height, &rendered.pixels)
         .map_err(|error| Open2dError::internal(format!("png encode: {error}")))
 }

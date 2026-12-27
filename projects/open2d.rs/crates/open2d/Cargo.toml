@@ -15,7 +15,7 @@ media-types = { workspace = true }
 media-image = { workspace = true }
 media-raster = { workspace = true }
 media-canvas = { workspace = true }
-media-codec = { workspace = true }
+data-binary-png = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 data-binary-psd = { workspace = true }

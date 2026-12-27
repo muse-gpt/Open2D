@@ -189,7 +189,7 @@ fn make_png_page(w: u32, h: u32) -> Vec<u8> {
             }
         }
     }
-    media_codec::encode_png(w, h, &rgba).expect("encode png")
+    data_binary_png::encode_png(w, h, &rgba).expect("encode png")
 }
 
 fn spine_atlas_text() -> &'static str {
