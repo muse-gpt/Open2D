@@ -1790,6 +1790,43 @@ fn zip_nested_spine_atlas_page_prefers_package_parent_over_same_named_preview() 
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn spine_disk_nested_atlas_page_uses_unique_case_insensitive_basename_fallback() {
+    let blue = make_rgba_png(32, 32, |_, _| [30, 90, 230, 255]);
+    let atlas_text = "page.png\nsize: 32,32\nformat: RGBA8888\nfilter: Linear,Linear\nrepeat: none\npartA\n  xy: 4, 4\n  size: 24, 24\n  orig: 24, 24\n  offset: 0, 0\n  index: -1\n";
+    let dir = temp_dir("spine-disk-casefold-page");
+    std::fs::create_dir_all(dir.join("atlas")).unwrap();
+    std::fs::create_dir_all(dir.join("textures")).unwrap();
+    std::fs::write(dir.join("atlas/hero.json"), spine_fixture_json()).unwrap();
+    std::fs::write(dir.join("atlas/hero.atlas"), atlas_text).unwrap();
+    // Atlas declares `page.png`, the real page sits in a sibling subtree with uppercase name.
+    std::fs::write(dir.join("textures/PAGE.PNG"), &blue).unwrap();
+    let res = import_asset(&ImportAssetRequest {
+        path: Some(dir.join("atlas/hero.json").to_string_lossy().into_owned()),
+        strict: true,
+        ..ImportAssetRequest::default()
+    })
+    .expect("disk nested page resolves through unique case-insensitive traversal");
+    assert_eq!(res.report.format, "spine-json");
+    assert_eq!(res.report.achieved_level, "F4");
+    let page = res.report.dependencies.iter().find(|d| d.kind == "texture-page").expect("texture-page dependency");
+    assert!(page.path.ends_with("textures/PAGE.PNG"), "resolved texture path: {}", page.path);
+    let f15 = render_frame(&res.project, 15).unwrap();
+    assert!(f15.pixels.chunks_exact(4).any(|p| p[2] > 180 && p[0] < 80 && p[3] > 0), "blue nested page painted");
+
+    // A second case-fold variant in another subtree is ambiguous: strict must not guess one.
+    std::fs::create_dir_all(dir.join("textures_alt")).unwrap();
+    std::fs::write(dir.join("textures_alt/page.PNG"), &blue).unwrap();
+    let err = import_asset(&ImportAssetRequest {
+        path: Some(dir.join("atlas/hero.json").to_string_lossy().into_owned()),
+        strict: true,
+        ..ImportAssetRequest::default()
+    })
+    .expect_err("ambiguous case-fold disk pages must fail strict mode");
+    assert!(format!("{err:?}").contains("Missing Spine atlas page texture `page.png`"), "{err:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 // ---------------------------------------------------------------------------
 // ORA OpenRaster
 // ---------------------------------------------------------------------------

@@ -2,7 +2,7 @@
  * Native third-party format import through `@wae/open-2d` (`Project.importAsset`, `probeAsset`).
  */
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { deflateSync } from 'node:zlib';
@@ -776,6 +776,26 @@ test('Spine Editor .spine project pairs with companion runtime export and ZIP me
     assert.equal(manifestExplicit.report.achievedLevel, 'F4');
     const ambiguousManifestResources = { ...manifestResources, 'Other.json': b64(Buffer.from(rig)) };
     assert.throws(() => Project.importAsset({ name: 'hero.spine', bytesBase64: b64(Buffer.from(spine)), resourcesBase64: ambiguousManifestResources, strict: true }), /no usable companion export/);
+
+    // Disk nested texture outside the atlas directory uses unique ASCII case-insensitive basename fallback.
+    const pageDir = mkdtempSync(join(tmpdir(), 'open2d-spine-casefold-'));
+    try {
+        mkdirSync(join(pageDir, 'atlas'));
+        mkdirSync(join(pageDir, 'textures'));
+        writeFileSync(join(pageDir, 'atlas', 'hero.json'), rig);
+        writeFileSync(join(pageDir, 'atlas', 'hero.atlas'), atlas);
+        writeFileSync(join(pageDir, 'textures', 'PAGE.PNG'), page);
+        const casefoldRes = Project.importAsset({ path: join(pageDir, 'atlas', 'hero.json'), strict: true });
+        assert.equal(casefoldRes.report.format, 'spine-json');
+        assert.equal(casefoldRes.report.achievedLevel, 'F4');
+        assert.ok(casefoldRes.report.dependencies.some(d => d.kind === 'texture-page' && d.path.endsWith('textures/PAGE.PNG')));
+        assert.deepEqual(casefoldRes.project.renderPng(15), res.project.renderPng(15));
+        mkdirSync(join(pageDir, 'textures_alt'));
+        writeFileSync(join(pageDir, 'textures_alt', 'page.PNG'), page);
+        assert.throws(() => Project.importAsset({ path: join(pageDir, 'atlas', 'hero.json'), strict: true }), /Missing Spine atlas page texture/);
+    } finally {
+        rmSync(pageDir, { recursive: true, force: true });
+    }
 
     const topAmbiguousExports = buildStoreZip([
         ['project/hero.spine', spine],

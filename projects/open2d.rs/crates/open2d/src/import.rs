@@ -505,6 +505,15 @@ impl ResourceLoader {
                 return Some(hit);
             }
         }
+        if let Some(hit) = find_named_under_dir_casefold(root, bare, 4) {
+            return Some(hit);
+        }
+        if let Some(parent) = root.parent()
+            && parent.parent().is_some()
+            && let Some(hit) = find_named_under_dir_casefold(parent, bare, 2)
+        {
+            return Some(hit);
+        }
         // Case-insensitive basename fallback for Windows-authored packages opened from ZIP or
         // in-memory resources (`C072_00.PNG` referenced as `c072_00.png`). Unique match only.
         let mut folded = self
@@ -712,6 +721,54 @@ fn find_named_under_dir(start: &std::path::Path, bare: &str, max_depth: usize) -
         }
     }
     None
+}
+
+/// Bounded recursive disk lookup for an ASCII case-insensitive basename. Unlike the exact lookup
+/// above, multiple case-fold matches are ambiguous and return `None` rather than guessing the
+/// first file. Used only after exact path/dir lookups fail (Windows-authored packages).
+fn find_named_under_dir_casefold(start: &std::path::Path, bare: &str, max_depth: usize) -> Option<(String, Vec<u8>)> {
+    let mut queue = std::collections::VecDeque::new();
+    queue.push_back((start.to_path_buf(), 0usize));
+    let mut visited_dirs = 0usize;
+    let mut visited_entries = 0usize;
+    let mut found: Option<PathBuf> = None;
+    while let Some((dir, depth)) = queue.pop_front() {
+        visited_dirs += 1;
+        if visited_dirs > 600 {
+            return None;
+        }
+        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+        let mut subdirs = Vec::new();
+        for entry in entries {
+            visited_entries += 1;
+            if visited_entries > 12000 {
+                return None;
+            }
+            let Ok(entry) = entry else { continue };
+            let Ok(ft) = entry.file_type() else { continue };
+            if ft.is_symlink() {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if ft.is_dir() {
+                if depth < max_depth && !name.starts_with('.') && name != "node_modules" && name != "target" {
+                    subdirs.push(entry.path());
+                }
+            } else if ft.is_file() && name.eq_ignore_ascii_case(bare) {
+                if found.is_some() {
+                    return None;
+                }
+                found = Some(entry.path());
+            }
+        }
+        subdirs.sort();
+        for sd in subdirs {
+            queue.push_back((sd, depth + 1));
+        }
+    }
+    let found = found?;
+    let bytes = std::fs::read(&found).ok()?;
+    Some((found.to_string_lossy().replace('\\', "/"), bytes))
 }
 
 fn normalize_rel(path: &str) -> Option<String> {
