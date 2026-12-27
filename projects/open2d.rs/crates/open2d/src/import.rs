@@ -2965,6 +2965,7 @@ fn clipping_polygon_open(
     vertices: &data_text_spine::model::SpineVertices,
     slot_bone: usize,
     frame_world: &[Affine2],
+    deform_offsets: &[(f32, f32)],
 ) -> Option<Vec<[f32; 2]>> {
     let mut points = Vec::with_capacity(vertices.vertex_count);
     if !vertices.weighted {
@@ -2973,12 +2974,14 @@ fn clipping_polygon_open(
             return None;
         }
         let slot_world = frame_world.get(slot_bone)?;
-        for item in xy.iter().take(vertices.vertex_count) {
-            points.push(slot_world.apply([item[0], -item[1]]));
+        for (i, item) in xy.iter().take(vertices.vertex_count).enumerate() {
+            let (dx, dy) = deform_offsets.get(i).copied().unwrap_or((0.0, 0.0));
+            points.push(slot_world.apply([item[0] + dx, -(item[1] + dy)]));
         }
     } else {
         let mut b_cursor = 0usize;
         let mut f_cursor = 0usize;
+        let mut pair_cursor = 0usize;
         for _ in 0..vertices.vertex_count {
             let bone_count = *vertices.bones.get(b_cursor)?;
             b_cursor += 1;
@@ -2991,10 +2994,12 @@ fn clipping_polygon_open(
                 let py = *vertices.vertices.get(f_cursor + 1)?;
                 let w = *vertices.vertices.get(f_cursor + 2)?;
                 f_cursor += 3;
+                let (dx, dy) = deform_offsets.get(pair_cursor).copied().unwrap_or((0.0, 0.0));
+                pair_cursor += 1;
                 if !w.is_finite() || w <= 0.0 {
                     continue;
                 }
-                let world_pt = frame_world.get(bi)?.apply([px, -py]);
+                let world_pt = frame_world.get(bi)?.apply([px + dx, -(py + dy)]);
                 acc[0] += world_pt[0] * w;
                 acc[1] += world_pt[1] * w;
                 total_w += w;
@@ -3670,10 +3675,23 @@ fn import_spine(
                 if let Some(SpineAttachment::Clipping { end_slot: Some(end), vertices, .. }) = attachment
                     && *end > s_idx
                     && *end < slot_count
-                    && let Some(points) = clipping_polygon_open(vertices, skel.slots[s_idx].bone, &frame_worlds_open[f])
                 {
-                    frame_clips[f].push((s_idx, *end, points));
-                    clipping_slot_keys.insert((s_idx, key.to_owned()));
+                    let deform_offsets = selected_anim
+                        .map(|anim| {
+                            spine_bake::clipping_deform_offsets(
+                                &skel,
+                                anim,
+                                s_idx,
+                                key,
+                                vertices,
+                                f as f32 / fps as f32,
+                            )
+                        })
+                        .unwrap_or_default();
+                    if let Some(points) = clipping_polygon_open(vertices, skel.slots[s_idx].bone, &frame_worlds_open[f], &deform_offsets) {
+                        frame_clips[f].push((s_idx, *end, points));
+                        clipping_slot_keys.insert((s_idx, key.to_owned()));
+                    }
                 }
             }
         }
@@ -3729,6 +3747,24 @@ fn import_spine(
                 clipped_layer_count
             ));
         }
+        if let Some(anim) = selected_anim {
+            let clipping_deform_tracks = anim
+                .deform_timelines
+                .iter()
+                .filter(|tl| {
+                    let skin_name = if tl.skin_name.is_empty() { None } else { Some(tl.skin_name.as_str()) };
+                    matches!(
+                        skel.find_attachment(skin_name, tl.slot_index, &tl.attachment_name),
+                        Some(SpineAttachment::Clipping { .. })
+                    )
+                })
+                .count();
+            if clipping_deform_tracks > 0 {
+                notes.push(format!(
+                    "Spine clipping deform: {clipping_deform_tracks} deform timeline(s) applied to clipping polygon vertices per frame"
+                ));
+            }
+        }
     }
 
     if non_normal_blend_layers > 0 || unsupported_blend_slots > 0 {
@@ -3780,7 +3816,7 @@ fn import_spine(
         achieved.push("F1");
         let pose_approx = losses.iter().any(|l| matches!(l.code.as_str(), "spine-physics-not-simulated" | "constraint-timeline-unmapped" | "slot-dark-tint-ignored" | "deform-timeline-unmapped"));
         if pose_approx {
-            notes.push("F1 scope: drawable layers have non-placeholder textures and render cleanly; IK/Transform constraints, transformMode inheritance, shear, per-axis/reflected scale, slot alpha, slot RGB tint (light multiply), draw order and FFD deform are baked per frame, while Path/Physics constraints, two-color dark tint and unresolved deform timelines are not represented (see those loss codes)".to_owned());
+            notes.push("F1 scope: drawable layers have non-placeholder textures and render cleanly; IK/Transform/Path constraints, transformMode inheritance, shear, per-axis/reflected scale, slot alpha, slot RGB tint (light multiply), draw order and FFD deform are baked per frame, while Physics constraints, two-color dark tint and unresolved deform timelines are not represented (see those loss codes)".to_owned());
         }
     } else if !project.components[root_index].layers.is_empty() {
         notes.push(format!("F1 static pixel restoration not claimed: {placeholder_count} layer(s) still use 1x1 magenta placeholder textures (see placeholder-texture losses); F4 roundtrip refers to the emitted Open2D project, not missing source pixels"));

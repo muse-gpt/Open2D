@@ -1042,3 +1042,41 @@ test('Spine Editor .spine project pairs with companion runtime export and ZIP me
 
     assert.throws(() => Project.importAsset({ name: 'hero.spine', bytesBase64: b64(Buffer.from(spine)), strict: true }));
 });
+
+test('Spine clipping attachment deform timeline moves weighted clip vertices through TS API', () => {
+    const rgba = new Uint8Array(32 * 32 * 4);
+    for (let i = 0; i < 32 * 32; i++) { rgba[i * 4] = 30; rgba[i * 4 + 1] = 180; rgba[i * 4 + 2] = 240; rgba[i * 4 + 3] = 255; }
+    const page = encodePng(32, 32, rgba);
+    const atlas = ['page.png', 'size: 32, 32', 'format: RGBA8888', 'pma: false', 'body', '  bounds: 0, 0, 32, 32', ''].join('\n');
+    const spine = JSON.stringify({
+        skeleton: { spine: '4.2.10', width: 64, height: 64, fps: 30 },
+        bones: [{ name: 'root' }],
+        slots: [{ name: 'clip', bone: 'root', attachment: 'shape' }, { name: 'body', bone: 'root', attachment: 'part' }],
+        skins: [{
+            name: 'default',
+            attachments: {
+                clip: { shape: { type: 'clipping', end: 'body', vertexCount: 4, vertices: [1, 0, -2, -2, 1, 1, 0, 2, -2, 1, 1, 0, 2, 2, 1, 1, 0, -2, 2, 1] } },
+                body: { part: { type: 'region', path: 'body', width: 32, height: 32 } },
+            },
+        }],
+        animations: { grow: { attachments: { default: { clip: { shape: { deform: [{ time: 0.5, vertices: [4, 0, 4, 0, 4, 0, 4, 0] }] } } } } } },
+    });
+    const resourcesBase64 = { 'clip.atlas': b64(Buffer.from(atlas)), 'page.png': b64(page) };
+    const { project, report } = Project.importAsset({
+        name: 'clip-deform.json', bytesBase64: b64(Buffer.from(spine)), resourcesBase64,
+        animation: 'grow', width: 128, height: 128, durationFrames: 24, strict: true,
+    });
+    assert.equal(report.format, 'spine-json');
+    assert.equal(report.achievedLevel, 'F4');
+    assert.ok(report.notes.some(n => n.includes('Spine clipping deform: 1 deform timeline(s) applied to clipping polygon vertices per frame')));
+    assert.ok(!report.losses.some(l => l.code === 'deform-timeline-unmapped' || l.code === 'spine-clipping-invalid'));
+    const layer = project.data.components[0].layers.find(l => l.id === 'spine-body-part');
+    assert.equal(layer.maskSpace, 'stage');
+    const minX = pts => Math.min(...pts.map(p => p[0]));
+    const before = layer.maskKeys.find(k => k.frame === 0);
+    const after = layer.maskKeys.find(k => k.frame === 15);
+    assert.ok(before && after, 'deform before/after keys exist');
+    assert.ok(Math.abs((minX(after.points) - minX(before.points)) - 4) < 0.01, 'clip deform shifts polygon +4 on X');
+    assert.notDeepEqual(project.renderPng(0), project.renderPng(20));
+    assert.deepEqual(Project.open(project.save()).renderPng(20), project.renderPng(20));
+});

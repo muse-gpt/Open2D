@@ -688,3 +688,68 @@ fn spine_clipping_attachment_is_baked_as_stage_mask_and_rendered() {
         "stage mask keys survive save/reopen"
     );
 }
+
+#[test]
+fn spine_clipping_deform_timeline_moves_weighted_polygon_vertices() {
+    let val = json!({
+        "skeleton": { "spine": "4.2.10", "x": -32, "y": -32, "width": 64, "height": 64, "fps": 30 },
+        "bones": [{ "name": "root" }],
+        "slots": [
+            { "name": "clip", "bone": "root", "attachment": "shape" },
+            { "name": "base", "bone": "root", "attachment": "q" }
+        ],
+        "skins": [{
+            "name": "default",
+            "attachments": {
+                "clip": { "shape": {
+                    "type": "clipping", "end": "base", "vertexCount": 4,
+                    "vertices": [1, 0, -2, -2, 1, 1, 0, 2, -2, 1, 1, 0, 2, 2, 1, 1, 0, -2, 2, 1]
+                } },
+                "base": { "q": { "type": "region", "path": "quad", "width": 16, "height": 16 } }
+            }
+        }],
+        "animations": { "grow": { "attachments": { "default": { "clip": { "shape": {
+            "deform": [{ "time": 0.5, "vertices": [4, 0, 4, 0, 4, 0, 4, 0] }]
+        } } } } } }
+    });
+    let text = serde_json::to_string(&val).unwrap();
+    let mut resources = BTreeMap::new();
+    resources.insert("clip.atlas".to_owned(), encode_base64(atlas_text().as_bytes()));
+    resources.insert("page.png".to_owned(), encode_base64(&make_png_page(32, 32)));
+    let req = ImportAssetRequest {
+        name: Some("clip-deform.json".to_owned()),
+        bytes_base64: Some(encode_base64(text.as_bytes())),
+        resources_base64: resources,
+        animation: Some("grow".to_owned()),
+        width: Some(64),
+        height: Some(64),
+        duration_frames: Some(24),
+        strict: true,
+        ..ImportAssetRequest::default()
+    };
+    let res = import_asset(&req).expect("clipping deform spine import");
+    let losses = loss_codes(&res);
+    assert!(!losses.iter().any(|l| l == "deform-timeline-unmapped" || l == "spine-clipping-invalid"), "clipping deform should resolve: {losses:?}");
+    assert!(res.report.notes.iter().any(|n| n.contains("Spine clipping deform: 1 deform timeline(s)")), "clipping deform note: {:?}", res.report.notes);
+    let base = res.project.components[0].layers.iter().find(|l| l.id == "spine-base-q").expect("base layer");
+    assert_eq!(base.mask_space, "stage");
+    let x_range = |pts: &[[f32; 2]]| {
+        pts.iter().fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), p| (lo.min(p[0]), hi.max(p[0])))
+    };
+    let before = base.mask_keys.first().expect("initial mask before deform");
+    let after = base.mask_keys.iter().find(|k| k.frame == 15).expect("frame 15 mask with deform");
+    let (lo0, hi0) = x_range(&before.points);
+    let (lo1, hi1) = x_range(&after.points);
+    assert!((lo0 - 30.0).abs() < 0.01 && (hi0 - 34.0).abs() < 0.01, "pre-deform x range {lo0}..{hi0}");
+    assert!((lo1 - 34.0).abs() < 0.01 && (hi1 - 38.0).abs() < 0.01, "post-deform x range {lo1}..{hi1}");
+    let alpha = |frame: u32, x: u32, y: u32| {
+        let rendered = render_frame(&res.project, frame).expect("render clipping deform frame");
+        rendered.pixels[((y * rendered.width + x) * 4 + 3) as usize]
+    };
+    assert_eq!(alpha(0, 31, 31), 255, "pre-deform clip covers left pixel");
+    assert_eq!(alpha(0, 35, 31), 0, "pre-deform clip excludes right pixel");
+    assert_eq!(alpha(20, 31, 31), 0, "deformed clip shifted off left pixel");
+    assert_eq!(alpha(20, 35, 31), 255, "deformed clip reveals shifted right pixel");
+    let reopened = open2d::Project::open(&res.project.save().unwrap()).expect("reopen clipping deform project");
+    assert_eq!(render_frame(&reopened, 20).unwrap().pixels, render_frame(&res.project, 20).unwrap().pixels);
+}

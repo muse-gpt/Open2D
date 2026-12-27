@@ -2285,6 +2285,56 @@ fn mesh_vertex_weights(mesh: &SpineMesh, slot_bone: usize) -> Vec<Vec<(usize, f3
 }
 
 /// 把一条 deform 时间线烘焙成 Open2D rest 组件空间的逐帧顶点偏移。
+/// Samples a clipping attachment deform timeline as per-influence local `(dx, dy)` offsets.
+/// The returned vector follows `SpineVertices::pair_to_vertex_and_bone()` order; empty or
+/// missing timelines yield zeros so the static clipping polygon is unchanged.
+pub(crate) fn clipping_deform_offsets(
+    skel: &SpineSkeleton,
+    anim: &SpineAnimation,
+    slot_index: usize,
+    attachment_name: &str,
+    vertices: &data_text_spine::model::SpineVertices,
+    time: f32,
+) -> Vec<(f32, f32)> {
+    let pair_count = vertices.pair_to_vertex_and_bone().len();
+    let mut offsets = vec![(0.0f32, 0.0f32); pair_count];
+    let mut chosen: Option<&data_text_spine::model::SpineDeformTimeline> = None;
+    for tl in &anim.deform_timelines {
+        if tl.slot_index != slot_index || tl.attachment_name != attachment_name || tl.frames.is_empty() {
+            continue;
+        }
+        let Some(SpineAttachment::Clipping { .. }) = skel.find_attachment(
+            (!tl.skin_name.is_empty()).then_some(tl.skin_name.as_str()),
+            slot_index,
+            attachment_name,
+        ) else {
+            continue;
+        };
+        let prefer = chosen.as_ref().is_none_or(|cur| {
+            let cur_default = cur.skin_name.is_empty() || cur.skin_name == "default";
+            let next_default = tl.skin_name.is_empty() || tl.skin_name == "default";
+            next_default && !cur_default
+        });
+        if prefer {
+            chosen = Some(tl);
+        }
+    }
+    let Some(timeline) = chosen else { return offsets };
+    if (f64::from(time) + TIME_EPS) < f64::from(timeline.frames[0].time) {
+        return offsets;
+    }
+    let positions = sample_deform_positions(&timeline.frames, time);
+    let base = vertices.base_deform_xy();
+    for (pair_index, offset) in offsets.iter_mut().enumerate() {
+        let ddx = positions.get(pair_index * 2).copied().unwrap_or(0.0) - base.get(pair_index * 2).copied().unwrap_or(0.0);
+        let ddy = positions.get(pair_index * 2 + 1).copied().unwrap_or(0.0) - base.get(pair_index * 2 + 1).copied().unwrap_or(0.0);
+        if ddx.is_finite() && ddy.is_finite() {
+            *offset = (ddx, ddy);
+        }
+    }
+    offsets
+}
+
 ///
 /// `positions` 是绝对局部坐标（base + 偏移）；偏移按每条影响所绑骨骼的 rest 世界线性部分
 /// 旋转/缩放到组件 rest 空间并按权重求和，随后由 `Skin` 变形步骤做 LBS。
@@ -2313,9 +2363,17 @@ pub(crate) fn bake_deform_tracks(
         }
         let slot_bone = skel.slots[timeline.slot_index].bone;
         let skin_name = if timeline.skin_name.is_empty() { None } else { Some(timeline.skin_name.as_str()) };
-        let Some(data_text_spine::model::SpineAttachment::Mesh(mesh)) =
+        let Some(attachment) =
             skel.find_attachment(skin_name, timeline.slot_index, &timeline.attachment_name)
         else {
+            unresolved += 1;
+            continue;
+        };
+        let SpineAttachment::Mesh(mesh) = attachment else {
+            // Clipping deform timelines are consumed by clipping polygon baking in import.rs.
+            if matches!(attachment, SpineAttachment::Clipping { .. }) {
+                continue;
+            }
             unresolved += 1;
             continue;
         };
