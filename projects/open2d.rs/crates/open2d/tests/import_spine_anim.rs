@@ -1030,3 +1030,78 @@ fn spine_region_uv_origin_maps_texture_top_to_quad_top_and_renders_upright() {
     assert_eq!(pixel(center_x, min_y + 2), [230, 30, 30, 255], "top of the quad samples the red top of the region texture");
     assert_eq!(pixel(center_x, max_y - 2), [30, 40, 230, 255], "bottom of the quad samples the blue bottom of the region texture");
 }
+
+#[test]
+fn spine_38_legacy_deform_ffd_respects_selected_skin() {
+    let mesh = json!({
+        "type": "mesh",
+        "path": "meshTex",
+        "width": 16,
+        "height": 16,
+        "vertexCount": 4,
+        "uvs": [0, 0, 1, 0, 1, 1, 0, 1],
+        "triangles": [0, 1, 2, 0, 2, 3],
+        "vertices": [-8, -8, 8, -8, 8, 8, -8, 8],
+        "hull": 4
+    });
+    let val = json!({
+        "skeleton": { "spine": "3.8.75", "x": -100, "y": -100, "width": 200, "height": 200, "fps": 30 },
+        "bones": [{ "name": "root" }],
+        "slots": [{ "name": "slotMesh", "bone": "root", "attachment": "mMesh" }],
+        "skins": {
+            "default": {},
+            "00": { "slotMesh": { "mMesh": mesh.clone() } },
+            "01": { "slotMesh": { "mMesh": mesh } }
+        },
+        "animations": {
+            "act": {
+                "deform": {
+                    "00": { "slotMesh": { "mMesh": [
+                        { "time": 0, "offset": 4, "vertices": [0, 0] },
+                        { "time": 0.5, "offset": 4, "vertices": [40, 40] }
+                    ] } },
+                    "01": { "slotMesh": { "mMesh": [
+                        { "time": 0, "offset": 4, "vertices": [0, 0] },
+                        { "time": 0.5, "offset": 4, "vertices": [4, 2] }
+                    ] } }
+                }
+            }
+        }
+    });
+    let text = serde_json::to_string(&val).unwrap();
+    let mut resources = BTreeMap::new();
+    resources.insert("rig.atlas".to_owned(), encode_base64(atlas_text().as_bytes()));
+    resources.insert("page.png".to_owned(), encode_base64(&make_png_page(32, 32)));
+    let req = ImportAssetRequest {
+        name: Some("legacy-deform.json".to_owned()),
+        bytes_base64: Some(encode_base64(text.as_bytes())),
+        resources_base64: resources,
+        skin: Some("01".to_owned()),
+        animation: Some("act".to_owned()),
+        width: Some(200),
+        height: Some(200),
+        fps: Some(10),
+        duration_frames: Some(6),
+        strict: true,
+        ..ImportAssetRequest::default()
+    };
+    let res = import_asset(&req).expect("3.8 legacy deform import");
+    let losses = loss_codes(&res);
+    assert!(!losses.iter().any(|l| l == "deform-timeline-unmapped"), "legacy deform must resolve: {losses:?}");
+    assert!(
+        res.report.notes.iter().any(|n| n.contains("Spine FFD: 1 mesh deform track")),
+        "expected one baked legacy FFD track: {:?}",
+        res.report.notes
+    );
+    let comp = &res.project.components[0];
+    let layer = comp.layers.iter().find(|l| l.id.contains("slotMesh")).expect("mesh layer");
+    let keys = layer.deformers.iter().find_map(|d| match d {
+        LayerDeformer::Deform { keys } => Some(keys),
+        _ => None,
+    }).expect("legacy deform deformer");
+    let last = keys.last().expect("deform keys");
+    assert_eq!(last.frame, 5, "0.5s animation sampled to frame 5 at 10 fps");
+    // Selected skin 01 has [4, 2] (not skin 00's [40, 40]); Spine y-down maps to Open2D y-up.
+    let got = last.offsets[2];
+    assert!((got[0] - 4.0).abs() < 1e-3 && (got[1] + 2.0).abs() < 1e-3, "selected-skin deform offset {got:?}");
+}

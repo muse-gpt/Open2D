@@ -3315,6 +3315,98 @@ fn import_spine(
     let mut slot_rank_table: Vec<Vec<usize>> = (0..slot_count)
         .map(|s| vec![s; duration_frames as usize])
         .collect();
+    // One active skin per project by default; `skins` bakes several named skins as switchable
+    // layer variants. Attachment keys explicitly named by animation timelines may still resolve
+    // from other skins so cross-skin animation overlays stay drawable.
+    let mut requested_skin_indices: Option<Vec<usize>> = None;
+    if let Some(names) = &request.skins {
+        if names.is_empty() {
+            return Err(Open2dError::invalid_input("Spine `skins` list must not be empty"));
+        }
+        let mut resolved: Vec<usize> = Vec::new();
+        for wanted in names {
+            let idx = skel.skins.iter().position(|skin| &skin.name == wanted).ok_or_else(|| {
+                Open2dError::invalid_input_candidates(
+                    format!("Spine skin `{wanted}` not found"),
+                    skel.skins.iter().map(|skin| skin.name.clone()).collect(),
+                )
+            })?;
+            if !resolved.contains(&idx) {
+                resolved.push(idx);
+            }
+        }
+        requested_skin_indices = Some(resolved);
+    }
+    let multi_skin = requested_skin_indices.as_ref().is_some_and(|indices| indices.len() > 1);
+    let selected_skin_idx = if let Some(indices) = requested_skin_indices.as_ref() {
+        if let Some(wanted) = request.skin.as_deref() {
+            let idx = skel.skins.iter().position(|skin| skin.name == wanted).ok_or_else(|| {
+                Open2dError::invalid_input_candidates(
+                    format!("Spine skin `{wanted}` not found"),
+                    skel.skins.iter().map(|skin| skin.name.clone()).collect(),
+                )
+            })?;
+            if !indices.contains(&idx) {
+                let candidates = indices.iter().map(|&i| skel.skins[i].name.clone()).collect();
+                return Err(Open2dError::invalid_input_candidates(
+                    format!("Spine skin `{wanted}` is not listed in `skins`"),
+                    candidates,
+                ));
+            }
+            Some(idx)
+        }
+        else {
+            Some(indices[0])
+        }
+    }
+    else {
+        select_spine_skin(&skel, request.skin.as_deref())?
+    };
+    let skin_indices: Vec<Option<usize>> = if multi_skin {
+        let indices = requested_skin_indices.as_ref().expect("multi-skin indices");
+        let initial = selected_skin_idx.expect("multi-skin initial");
+        let mut ordered = vec![initial];
+        for &idx in indices {
+            if idx != initial {
+                ordered.push(idx);
+            }
+        }
+        ordered.into_iter().map(Some).collect()
+    }
+    else {
+        vec![selected_skin_idx]
+    };
+    let active_skin_name = selected_skin_idx.map(|si| skel.skins[si].name.as_str());
+    if let Some(si) = selected_skin_idx {
+        if skel.skins.len() > 1 || request.skin.is_some() || request.skins.is_some() {
+            let skin = &skel.skins[si];
+            let setup_hits = skel.slots.iter().enumerate().filter(|(slot_i, slot)| {
+                slot.attachment.as_deref().map(|key| skin.find(*slot_i, key).is_some()).unwrap_or(false)
+            }).count();
+            let selection_mode = if request.skin.is_some() || request.skins.is_some() { "selected by request" } else { "selected as most complete" };
+            if multi_skin {
+                let variant_names: Vec<String> = skin_indices
+                    .iter()
+                    .flatten()
+                    .map(|&i| format!("`{}`", skel.skins[i].name))
+                    .collect();
+                notes.push(format!(
+                    "Spine skins: {} defined; {} imported as switchable layer variants ({}) with initial skin `{}` ({selection_mode} for initial, {setup_hits} setup attachment(s) resolved; animation-named keys may fall back to other skins)",
+                    skel.skins.len(),
+                    skin_indices.len(),
+                    variant_names.join(", "),
+                    skin.name
+                ));
+            }
+            else {
+                notes.push(format!(
+                    "Spine skins: {} defined; active skin `{}` {selection_mode} ({setup_hits} setup attachment(s) resolved, animation-named keys may fall back to other skins)",
+                    skel.skins.len(),
+                    skin.name
+                ));
+            }
+        }
+    }
     let mut pose_keys: Vec<SkeletonPoseKey> = Vec::new();
     let mut deform_tracks: Vec<BakedDeformTrack> = Vec::new();
     let mut frame_worlds_open: Vec<Vec<Affine2>> = vec![rest_world.clone(); duration_frames as usize];
@@ -3367,7 +3459,14 @@ fn import_spine(
         for span in &spans {
             let anim = span.anim;
             let span_frames = if spans.len() == 1 { duration_frames } else { span.frames };
-            let outcome = spine_bake::bake_deform_tracks(&skel, anim, &rest_world, fps as f32, span_frames);
+            let outcome = spine_bake::bake_deform_tracks(
+                &skel,
+                anim,
+                &rest_world,
+                fps as f32,
+                span_frames,
+                active_skin_name,
+            );
             total_timelines += anim.deform_timelines.len();
             let mut span_tracks: BTreeMap<(usize, String), Vec<MeshDeformKey>> = BTreeMap::new();
             for track in outcome.tracks {
@@ -3432,97 +3531,6 @@ fn import_spine(
         .map(|track| ((track.slot_index, track.attachment_name), track.keys))
         .collect();
 
-    // One active skin per project by default; `skins` bakes several named skins as switchable
-    // layer variants. Attachment keys explicitly named by animation timelines may still resolve
-    // from other skins so cross-skin animation overlays stay drawable.
-    let mut requested_skin_indices: Option<Vec<usize>> = None;
-    if let Some(names) = &request.skins {
-        if names.is_empty() {
-            return Err(Open2dError::invalid_input("Spine `skins` list must not be empty"));
-        }
-        let mut resolved: Vec<usize> = Vec::new();
-        for wanted in names {
-            let idx = skel.skins.iter().position(|skin| &skin.name == wanted).ok_or_else(|| {
-                Open2dError::invalid_input_candidates(
-                    format!("Spine skin `{wanted}` not found"),
-                    skel.skins.iter().map(|skin| skin.name.clone()).collect(),
-                )
-            })?;
-            if !resolved.contains(&idx) {
-                resolved.push(idx);
-            }
-        }
-        requested_skin_indices = Some(resolved);
-    }
-    let multi_skin = requested_skin_indices.as_ref().is_some_and(|indices| indices.len() > 1);
-    let selected_skin_idx = if let Some(indices) = requested_skin_indices.as_ref() {
-        if let Some(wanted) = request.skin.as_deref() {
-            let idx = skel.skins.iter().position(|skin| skin.name == wanted).ok_or_else(|| {
-                Open2dError::invalid_input_candidates(
-                    format!("Spine skin `{wanted}` not found"),
-                    skel.skins.iter().map(|skin| skin.name.clone()).collect(),
-                )
-            })?;
-            if !indices.contains(&idx) {
-                let candidates = indices.iter().map(|&i| skel.skins[i].name.clone()).collect();
-                return Err(Open2dError::invalid_input_candidates(
-                    format!("Spine skin `{wanted}` is not listed in `skins`"),
-                    candidates,
-                ));
-            }
-            Some(idx)
-        }
-        else {
-            Some(indices[0])
-        }
-    }
-    else {
-        select_spine_skin(&skel, request.skin.as_deref())?
-    };
-    let skin_indices: Vec<Option<usize>> = if multi_skin {
-        let indices = requested_skin_indices.as_ref().expect("multi-skin indices");
-        let initial = selected_skin_idx.expect("multi-skin initial");
-        let mut ordered = vec![initial];
-        for &idx in indices {
-            if idx != initial {
-                ordered.push(idx);
-            }
-        }
-        ordered.into_iter().map(Some).collect()
-    }
-    else {
-        vec![selected_skin_idx]
-    };
-    if let Some(si) = selected_skin_idx {
-        if skel.skins.len() > 1 || request.skin.is_some() || request.skins.is_some() {
-            let skin = &skel.skins[si];
-            let setup_hits = skel.slots.iter().enumerate().filter(|(slot_i, slot)| {
-                slot.attachment.as_deref().map(|key| skin.find(*slot_i, key).is_some()).unwrap_or(false)
-            }).count();
-            let selection_mode = if request.skin.is_some() || request.skins.is_some() { "selected by request" } else { "selected as most complete" };
-            if multi_skin {
-                let variant_names: Vec<String> = skin_indices
-                    .iter()
-                    .flatten()
-                    .map(|&i| format!("`{}`", skel.skins[i].name))
-                    .collect();
-                notes.push(format!(
-                    "Spine skins: {} defined; {} imported as switchable layer variants ({}) with initial skin `{}` ({selection_mode} for initial, {setup_hits} setup attachment(s) resolved; animation-named keys may fall back to other skins)",
-                    skel.skins.len(),
-                    skin_indices.len(),
-                    variant_names.join(", "),
-                    skin.name
-                ));
-            }
-            else {
-                notes.push(format!(
-                    "Spine skins: {} defined; active skin `{}` {selection_mode} ({setup_hits} setup attachment(s) resolved, animation-named keys may fall back to other skins)",
-                    skel.skins.len(),
-                    skin.name
-                ));
-            }
-        }
-    }
     let mut animated_attachment_keys: BTreeSet<(usize, String)> = BTreeSet::new();
     for span in &spans {
         for tl in &span.anim.slot_timelines {
@@ -3955,6 +3963,7 @@ fn import_spine(
                                 span.anim,
                                 s_idx,
                                 key,
+                                active_skin_name,
                                 vertices,
                                 (f as u32 - span.start) as f32 / fps as f32,
                             )

@@ -2324,15 +2324,33 @@ pub(crate) fn clipping_deform_offsets(
     anim: &SpineAnimation,
     slot_index: usize,
     attachment_name: &str,
+    active_skin: Option<&str>,
     vertices: &data_text_spine::model::SpineVertices,
     time: f32,
 ) -> Vec<(f32, f32)> {
     let pair_count = vertices.pair_to_vertex_and_bone().len();
     let mut offsets = vec![(0.0f32, 0.0f32); pair_count];
     let mut chosen: Option<&data_text_spine::model::SpineDeformTimeline> = None;
+    let active_skin = active_skin.filter(|name| !name.is_empty());
+    let rank = |name: &str| -> u8 {
+        if active_skin == Some(name) {
+            0
+        }
+        else if name.is_empty() || name == "default" {
+            1
+        }
+        else {
+            2
+        }
+    };
     for tl in &anim.deform_timelines {
         if tl.slot_index != slot_index || tl.attachment_name != attachment_name || tl.frames.is_empty() {
             continue;
+        }
+        if let Some(active) = active_skin {
+            if !tl.skin_name.is_empty() && tl.skin_name != "default" && tl.skin_name != active {
+                continue;
+            }
         }
         let Some(SpineAttachment::Clipping { .. }) = skel.find_attachment(
             (!tl.skin_name.is_empty()).then_some(tl.skin_name.as_str()),
@@ -2341,11 +2359,7 @@ pub(crate) fn clipping_deform_offsets(
         ) else {
             continue;
         };
-        let prefer = chosen.as_ref().is_none_or(|cur| {
-            let cur_default = cur.skin_name.is_empty() || cur.skin_name == "default";
-            let next_default = tl.skin_name.is_empty() || tl.skin_name == "default";
-            next_default && !cur_default
-        });
+        let prefer = chosen.as_ref().is_none_or(|cur| rank(&tl.skin_name) < rank(&cur.skin_name));
         if prefer {
             chosen = Some(tl);
         }
@@ -2375,14 +2389,35 @@ pub(crate) fn bake_deform_tracks(
     rest_world_open: &[Affine2],
     fps: f32,
     duration_frames: u32,
+    active_skin: Option<&str>,
 ) -> DeformBakeOutcome {
     let mut tracks: Vec<BakedDeformTrack> = Vec::new();
     let mut unresolved = 0usize;
     let mut static_tracks = 0usize;
     let mut seen: BTreeMap<(usize, String), usize> = BTreeMap::new();
-    // 同名 (slot, attachment) 只保留一条（default skin 优先）。
-    let mut ordered: Vec<&data_text_spine::model::SpineDeformTimeline> = anim.deform_timelines.iter().collect();
-    ordered.sort_by_key(|tl| if tl.skin_name == "default" || tl.skin_name.is_empty() { 0 } else { 1 });
+    // 同名 (slot, attachment) 只保留一条：当前皮肤优先，其次 default，忽略其他皮肤的 FFD。
+    let active_skin = active_skin.filter(|name| !name.is_empty());
+    let rank = |name: &str| -> u8 {
+        if active_skin == Some(name) {
+            0
+        }
+        else if name.is_empty() || name == "default" {
+            1
+        }
+        else {
+            2
+        }
+    };
+    let mut ordered: Vec<&data_text_spine::model::SpineDeformTimeline> = anim
+        .deform_timelines
+        .iter()
+        .filter(|tl| {
+            active_skin.is_none_or(|active| {
+                tl.skin_name.is_empty() || tl.skin_name == "default" || tl.skin_name == active
+            })
+        })
+        .collect();
+    ordered.sort_by_key(|tl| rank(&tl.skin_name));
     for timeline in ordered {
         if timeline.frames.is_empty() || timeline.slot_index >= skel.slots.len() {
             unresolved += 1;
