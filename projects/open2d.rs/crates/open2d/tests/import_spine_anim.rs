@@ -829,6 +829,142 @@ fn spine_clipping_deform_timeline_moves_weighted_polygon_vertices() {
 }
 
 #[test]
+fn spine_all_animations_zero_resets_deform_at_clip_boundary() {
+    let mut val = rig_json();
+    val["animations"]["idle"] = json!({});
+    let text = serde_json::to_string(&val).unwrap();
+    let mut resources = BTreeMap::new();
+    resources.insert("rig.atlas".to_owned(), encode_base64(atlas_text().as_bytes()));
+    resources.insert("page.png".to_owned(), encode_base64(&make_png_page(32, 32)));
+    let req = ImportAssetRequest {
+        name: Some("deform-clips.json".to_owned()),
+        bytes_base64: Some(encode_base64(text.as_bytes())),
+        resources_base64: resources,
+        all_animations: true,
+        width: Some(200),
+        height: Some(200),
+        fps: Some(30),
+        strict: true,
+        ..ImportAssetRequest::default()
+    };
+    let res = import_asset(&req).expect("multi-animation deform spine import");
+    let comp = &res.project.components[0];
+    assert_eq!(comp.labels.iter().map(|l| (l.name.as_str(), l.frame)).collect::<Vec<_>>(), vec![("act", 0), ("idle", 16)]);
+    assert_eq!(res.project.duration_frames, 17, "act 16 frames + empty idle 1 frame");
+    let mesh_layer = comp.layers.iter().find(|l| l.id.contains("slotMesh")).expect("mesh layer");
+    let keys = mesh_layer.deformers.iter().find_map(|d| match d {
+        LayerDeformer::Deform { keys } => Some(keys),
+        _ => None,
+    }).expect("deform keys");
+    let before = keys.iter().find(|k| k.frame == 15).expect("act final deform key at frame 15");
+    assert!(before.offsets.iter().any(|o| o[0].abs() > 1e-4 || o[1].abs() > 1e-4), "act deforms before idle starts");
+    let reset = keys.iter().find(|k| k.frame == 16).expect("zero reset key at idle clip start");
+    assert!(reset.offsets.iter().all(|o| o[0].abs() < 1e-5 && o[1].abs() < 1e-5), "idle clip restores undeformed mesh: {:?}", reset.offsets);
+}
+
+#[test]
+fn spine_multi_animation_clips_labels_runtime_switch_and_events() {
+    let val = json!({
+        "skeleton": { "spine": "4.1.24", "x": -32, "y": -32, "width": 64, "height": 64, "fps": 10 },
+        "bones": [{ "name": "root" }, { "name": "moving", "parent": "root" }],
+        "slots": [{ "name": "s", "bone": "moving", "attachment": "q" }],
+        "skins": [{
+            "name": "default",
+            "attachments": {
+                "s": {
+                    "q": { "type": "region", "path": "quad", "width": 16, "height": 16 },
+                    "qAlt": { "type": "region", "path": "quadAlt", "width": 16, "height": 16 }
+                }
+            }
+        }],
+        "animations": {
+            "stand": {
+                "bones": { "moving": { "translate": [{ "time": 0, "x": 0, "y": 0 }, { "time": 0.2, "x": 0, "y": 0 }] } }
+            },
+            "wave": {
+                "bones": { "moving": { "translate": [{ "time": 0, "x": 30, "y": 0 }, { "time": 0.2, "x": 30, "y": 0 }] } },
+                "slots": { "s": { "attachment": [{ "time": 0, "name": "qAlt" }] } },
+                "events": [{ "time": 0.1, "name": "hit" }]
+            },
+            "crouch": {
+                "bones": { "moving": { "translate": [{ "time": 0, "x": -30, "y": 0 }, { "time": 0.2, "x": -30, "y": 0 }] } },
+                "events": [{ "time": 0.1, "name": "hit" }]
+            }
+        }
+    });
+    let text = serde_json::to_string(&val).unwrap();
+    let mut resources = BTreeMap::new();
+    resources.insert("rig.atlas".to_owned(), encode_base64(atlas_text().as_bytes()));
+    resources.insert("page.png".to_owned(), encode_base64(&make_png_page(32, 32)));
+    let req = ImportAssetRequest {
+        name: Some("multi.json".to_owned()),
+        bytes_base64: Some(encode_base64(text.as_bytes())),
+        resources_base64: resources,
+        all_animations: true,
+        width: Some(64),
+        height: Some(64),
+        fps: Some(10),
+        strict: true,
+        ..ImportAssetRequest::default()
+    };
+    let res = import_asset(&req).expect("multi-animation spine import");
+    assert_eq!(res.project.duration_frames, 9, "3 clips x (ceil(0.2s*10fps)+1) = 9 frames");
+    assert_eq!(res.report.achieved_level, "F4");
+    let comp = &res.project.components[0];
+    assert_eq!(
+        comp.labels.iter().map(|l| (l.name.as_str(), l.frame)).collect::<Vec<_>>(),
+        vec![("crouch", 0), ("stand", 3), ("wave", 6)]
+    );
+    let label_frame = |name: &str| comp.labels.iter().find(|l| l.name == name).expect(name).frame;
+    let (crouch_f, stand_f, wave_f) = (label_frame("crouch"), label_frame("stand"), label_frame("wave"));
+    assert_eq!((crouch_f, stand_f, wave_f), (0, 3, 6));
+    assert!(res.report.animations.iter().all(|a| a.imported), "all clips marked imported: {:?}", res.report.animations);
+    let skel = comp.skeleton.as_ref().expect("skeleton");
+    assert_eq!(skel.pose_keys.len(), 9);
+    let named: Vec<(u32, &str)> = skel.pose_keys.iter().filter_map(|k| Some((k.frame, k.name.as_deref()?))).collect();
+    assert_eq!(named, vec![(0, "crouch"), (3, "stand"), (6, "wave")]);
+    assert_eq!(comp.events.len(), 2, "events from both clips kept: {:?}", comp.events);
+    assert_eq!(comp.events.iter().map(|e| (e.frame, e.id.as_str())).collect::<Vec<_>>(), vec![(1, "spine-ev-0-0"), (7, "spine-ev-2-0")]);
+    assert_ne!(comp.events[0].id, comp.events[1].id, "same-named source events stay distinct across clips");
+
+    // All three clips render differently: stand at x=0, wave shifted +30 with qAlt, crouch shifted -30.
+    let render_at = |f: u32| render_frame(&res.project, f).unwrap();
+    let (f_crouch, f_stand, f_wave) = (render_at(crouch_f), render_at(stand_f), render_at(wave_f));
+    assert_ne!(f_stand.pixels, f_wave.pixels);
+    assert_ne!(f_stand.pixels, f_crouch.pixels);
+    let opaque_count = |frame: &open2d::render::Frame| frame.pixels.chunks_exact(4).filter(|p| p[3] > 0).count();
+    assert!(opaque_count(&f_stand) > 100 && opaque_count(&f_wave) > 100 && opaque_count(&f_crouch) > 100);
+
+    let package = res.project.publish();
+    let mut runtime = open2d::runtime::RuntimeState::from_package(&package).unwrap();
+    let table_wave = runtime.play_label(&package, "wave").expect("play wave label");
+    assert_eq!(runtime.frame(&package), wave_f);
+    assert_eq!(runtime.cycle(&package), 0);
+    assert_eq!(runtime.clip.as_ref().map(|c| (c.start, c.end, c.label.as_str())), Some((wave_f, wave_f + 3, "wave")));
+    assert!(!table_wave.layers.is_empty());
+    // Clip loops inside [wave_f, wave_f+3): cursor at wave_f+4 wraps to wave_f+1 on cycle 1.
+    let _ = runtime.advance(&package, f64::from(wave_f + 4)).unwrap();
+    assert_eq!(runtime.frame(&package), wave_f + 1, "clip wraps inside its own range");
+    assert_eq!(runtime.cycle(&package), 1);
+    let _ = runtime.advance(&package, f64::from(wave_f + 5)).unwrap();
+    assert_eq!(runtime.frame(&package), wave_f + 2);
+    let _ = runtime.advance(&package, f64::from(wave_f + 6)).unwrap();
+    assert_eq!(runtime.frame(&package), wave_f, "clip seam returns to clip start, not whole timeline start");
+    // Switching clips resets cursor and phase without clearing the log.
+    let _ = runtime.play_label(&package, "crouch").unwrap();
+    assert_eq!(runtime.frame(&package), crouch_f);
+    let emitted = runtime.advance(&package, f64::from(crouch_f + 4)).unwrap();
+    assert!(emitted.iter().any(|e| e.name == "hit" && e.at == 1.0), "crouch event at global frame 1: {emitted:?}");
+    assert!(emitted.iter().all(|e| e.name == "hit"));
+    let _ = runtime.clear_clip(&package).unwrap();
+    assert!(runtime.clip.is_none());
+    assert!(runtime.play_label(&package, "missing").is_err());
+    // durationFrames + allAnimations is rejected rather than silently truncating one clip.
+    let bad = ImportAssetRequest { all_animations: true, duration_frames: Some(2), ..req.clone() };
+    assert!(import_asset(&bad).is_err());
+}
+
+#[test]
 fn spine_region_uv_origin_maps_texture_top_to_quad_top_and_renders_upright() {
     // The region's 16x16 atlas crop has red on top, blue on bottom (page is 32x32).
     let mut rgba = vec![0_u8; 32 * 32 * 4];

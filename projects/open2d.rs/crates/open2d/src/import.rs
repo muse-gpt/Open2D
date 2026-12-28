@@ -23,7 +23,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::model::{
-    BitmapAsset, DarkKey, Element, Layer, LayerDeformer, Mask, MaskKey, MeshDef, MeshDeformKey, MeshVertex, OpacityKey, OrderKey, ParametricDef,
+    BitmapAsset, DarkKey, Element, FrameLabel, Layer, LayerDeformer, Mask, MaskKey, MeshDef, MeshDeformKey, MeshVertex, OpacityKey, OrderKey, ParametricDef,
     ParameterDef, ParameterTrack, ParameterTrackKey, Project, ProjectCreateOptions, TintKey, TimelineEvent,
     TrackInterpolation, Transform,
 };
@@ -89,6 +89,10 @@ pub struct ImportAssetRequest {
     /// Spine animation name to bake onto the main component timeline (default: first animation).
     #[serde(default)]
     pub animation: Option<String>,
+    /// Spine: when `animation` is omitted, bake every animation clip into one component timeline,
+    /// concatenated in parsed skeleton order with `FrameLabel`s marking each clip; ignored when `animation` is set.
+    #[serde(default)]
+    pub all_animations: bool,
     /// Target frame rate (default: Spine/Live2D source fps or 24 for PSD, 30 otherwise).
     #[serde(default)]
     pub fps: Option<u32>,
@@ -3112,15 +3116,45 @@ fn import_spine(
                 skel.animations.iter().map(|a| a.name.clone()).collect(),
             )
         })?),
-        None => skel.animations.first(),
+        None if !request.all_animations => skel.animations.first(),
+        None => None,
     };
+    if request.all_animations && request.animation.is_none() && request.duration_frames.is_some() {
+        return Err(Open2dError::invalid_input(
+            "Spine import `durationFrames` cannot be combined with `allAnimations`; the concatenated clip timeline length is derived from the source animations",
+        ));
+    }
 
-    let default_duration = selected_anim
-        .map(|anim| ((anim.duration().max(0.0) * fps as f32).ceil() as u32) + 1)
-        .unwrap_or(1)
-        .max(1);
-    let duration_frames = request.duration_frames.unwrap_or(default_duration).max(1);
-    let loops = selected_anim.is_some();
+    struct ClipSpan<'a> {
+        index: usize,
+        anim: &'a data_text_spine::model::SpineAnimation,
+        start: u32,
+        frames: u32,
+    }
+    let mut spans: Vec<ClipSpan<'_>> = Vec::new();
+    if let Some(anim) = selected_anim {
+        let index = skel.animations.iter().position(|a| std::ptr::eq(a, anim)).unwrap_or(0);
+        let frames = request.duration_frames.unwrap_or_else(|| ((anim.duration().max(0.0) * fps as f32).ceil() as u32) + 1).max(1);
+        spans.push(ClipSpan { index, anim, start: 0, frames });
+    } else if request.all_animations {
+        let mut cursor = 0u32;
+        for (index, anim) in skel.animations.iter().enumerate() {
+            let frames = (((anim.duration().max(0.0) * fps as f32).ceil() as u32) + 1).max(1);
+            spans.push(ClipSpan { index, anim, start: cursor, frames });
+            cursor = cursor.saturating_add(frames);
+        }
+    }
+    let duration_frames = spans.iter().map(|span| span.frames).sum::<u32>().max(1);
+    let loops = !spans.is_empty();
+    let mut frame_clip: Vec<Option<usize>> = vec![None; duration_frames as usize];
+    for (span_index, span) in spans.iter().enumerate() {
+        for frame in span.start..span.start.saturating_add(span.frames).min(duration_frames) {
+            frame_clip[frame as usize] = Some(span_index);
+        }
+    }
+    let frame_time = |frame: u32| -> Option<usize> {
+        frame_clip.get(frame as usize).copied().flatten()
+    };
     let mut project = new_project(main_name, width, height, fps, duration_frames, loops)?;
     project.name = main_name.to_owned();
 
@@ -3245,21 +3279,29 @@ fn import_spine(
     let mut pose_keys: Vec<SkeletonPoseKey> = Vec::new();
     let mut deform_tracks: Vec<BakedDeformTrack> = Vec::new();
     let mut frame_worlds_open: Vec<Vec<Affine2>> = vec![rest_world.clone(); duration_frames as usize];
-    if let Some(anim) = selected_anim {
-        if !anim.physics_timelines.is_empty() {
-            add_loss(&mut losses, "constraint-timeline-unmapped", "Spine constraint timelines", &anim.name, format!("physics={} timeline(s) not evaluated on Open2D skeleton (IK/Transform/Path timelines are baked)", anim.physics_timelines.len()));
+    if !spans.is_empty() {
+        let mut two_color_timelines = 0usize;
+        for span in &spans {
+            let anim = span.anim;
+            if !anim.physics_timelines.is_empty() {
+                add_loss(&mut losses, "constraint-timeline-unmapped", "Spine constraint timelines", &anim.name, format!("physics={} timeline(s) not evaluated on Open2D skeleton (IK/Transform/Path timelines are baked)", anim.physics_timelines.len()));
+            }
+            if !anim.sequence_timelines.is_empty() {
+                add_loss(&mut losses, "sequence-timeline-unmapped", "Spine sequence timelines", &anim.name, format!("{} sequence frame timelines not mapped in batch 1", anim.sequence_timelines.len()));
+            }
+            two_color_timelines += spine_bake::count_two_color_timelines(anim);
         }
-        if !anim.sequence_timelines.is_empty() {
-            add_loss(&mut losses, "sequence-timeline-unmapped", "Spine sequence timelines", &anim.name, format!("{} sequence frame timelines not mapped in batch 1", anim.sequence_timelines.len()));
-        }
-        let two_color_timelines = spine_bake::count_two_color_timelines(anim);
         if setup_dark_slots > 0 || two_color_timelines > 0 {
             notes.push(format!(
                 "Spine two-color tint: {setup_dark_slots} setup dark slot(s) and {two_color_timelines} two-color timeline(s) baked as light/dark pairs; layers evaluate `tex * light + (1 - tex) * dark`"
             ));
         }
         for frame in 0..duration_frames {
-            let time = frame as f32 / fps as f32;
+            let Some(span_index) = frame_time(frame) else { continue };
+            let span = &spans[span_index];
+            let anim = span.anim;
+            let local_frame = frame - span.start;
+            let time = local_frame as f32 / fps as f32;
             let worlds = runtime.frame_worlds(anim, time);
             frame_worlds_open[frame as usize] = worlds
                 .iter()
@@ -3268,7 +3310,7 @@ fn import_spine(
             let BakedPose { locals, local_affines } = runtime.bake_current_pose(&worlds, origin, &bone_ids);
             pose_keys.push(SkeletonPoseKey {
                 frame,
-                name: if frame == 0 { Some(anim.name.clone()) } else { None },
+                name: if local_frame == 0 { Some(anim.name.clone()) } else { None },
                 locals,
                 local_affines,
             });
@@ -3280,16 +3322,70 @@ fn import_spine(
                 slot_rank_table[s][frame as usize] = ranks.get(s).copied().unwrap_or(s);
             }
         }
-        let outcome = spine_bake::bake_deform_tracks(&skel, anim, &rest_world, fps as f32, duration_frames);
-        deform_tracks = outcome.tracks;
-        if outcome.unresolved > 0 {
-            add_loss(&mut losses, "deform-timeline-unmapped", "Spine deform timelines", &anim.name, format!("{} of {} deform timeline(s) target non-mesh attachments or unresolved skin entries; no FFD track emitted for them", outcome.unresolved, anim.deform_timelines.len()));
+        let mut merged_deform: BTreeMap<(usize, String), Vec<MeshDeformKey>> = BTreeMap::new();
+        let mut total_resolved = 0usize;
+        let mut total_timelines = 0usize;
+        for span in &spans {
+            let anim = span.anim;
+            let span_frames = if spans.len() == 1 { duration_frames } else { span.frames };
+            let outcome = spine_bake::bake_deform_tracks(&skel, anim, &rest_world, fps as f32, span_frames);
+            total_timelines += anim.deform_timelines.len();
+            let mut span_tracks: BTreeMap<(usize, String), Vec<MeshDeformKey>> = BTreeMap::new();
+            for track in outcome.tracks {
+                let keys: Vec<MeshDeformKey> = track
+                    .keys
+                    .into_iter()
+                    .map(|key| MeshDeformKey { frame: key.frame.saturating_add(span.start), offsets: key.offsets })
+                    .collect();
+                span_tracks.insert((track.slot_index, track.attachment_name), keys);
+            }
+            total_resolved += span_tracks.len();
+            // Reset deformations from the previous clip at the clip boundary unless this clip's
+            // own track already supplies a key on its first frame.
+            for (key, keys) in span_tracks.iter() {
+                if span.start > 0
+                    && let Some(prev) = merged_deform.get(key).and_then(|keys| keys.last())
+                    && prev.offsets.iter().any(|offset| offset[0].abs() > 1e-4 || offset[1].abs() > 1e-4)
+                    && keys.first().map(|key| key.frame).unwrap_or(u32::MAX) > span.start
+                {
+                    let zeros = vec![[0.0f32, 0.0f32]; prev.offsets.len()];
+                    merged_deform.entry(key.clone()).or_default().push(MeshDeformKey { frame: span.start, offsets: zeros });
+                }
+            }
+            if span.start > 0 {
+                let pending: Vec<(usize, String)> = merged_deform
+                    .iter()
+                    .filter(|(key, keys)| {
+                        !span_tracks.contains_key(*key)
+                            && keys.last().is_some_and(|last| last.offsets.iter().any(|offset| offset[0].abs() > 1e-4 || offset[1].abs() > 1e-4))
+                    })
+                    .map(|(key, _)| key.clone())
+                    .collect();
+                for key in pending {
+                    if let Some(keys) = merged_deform.get_mut(&key)
+                        && let Some(prev) = keys.last()
+                    {
+                        let zeros = vec![[0.0f32, 0.0f32]; prev.offsets.len()];
+                        keys.push(MeshDeformKey { frame: span.start, offsets: zeros });
+                    }
+                }
+            }
+            for (key, keys) in span_tracks {
+                merged_deform.entry(key).or_default().extend(keys);
+            }
+            if outcome.unresolved > 0 {
+                add_loss(&mut losses, "deform-timeline-unmapped", "Spine deform timelines", &anim.name, format!("{} of {} deform timeline(s) target non-mesh attachments or unresolved skin entries; no FFD track emitted for them", outcome.unresolved, anim.deform_timelines.len()));
+            }
+            if outcome.static_tracks > 0 {
+                notes.push(format!("Spine FFD: {} deform timeline(s) resolved to mesh attachments but produced no vertex displacement on the sampled {fps} fps frame grid (transient keys shorter than one frame or zero offsets)", outcome.static_tracks));
+            }
         }
-        if !deform_tracks.is_empty() {
-            notes.push(format!("Spine FFD: {} mesh deform track(s) baked from {} deform timeline(s) into `deform` layer deformers (offsets mapped through rest bone transforms into component space)", deform_tracks.len(), anim.deform_timelines.len()));
-        }
-        if outcome.static_tracks > 0 {
-            notes.push(format!("Spine FFD: {} deform timeline(s) resolved to mesh attachments but produced no vertex displacement on the sampled {fps} fps frame grid (transient keys shorter than one frame or zero offsets)", outcome.static_tracks));
+        deform_tracks = merged_deform
+            .into_iter()
+            .map(|((slot_index, attachment_name), keys)| BakedDeformTrack { slot_index, attachment_name, keys })
+            .collect();
+        if total_resolved > 0 {
+            notes.push(format!("Spine FFD: {total_resolved} mesh deform track(s) baked from {total_timelines} deform timeline(s) into `deform` layer deformers (offsets mapped through rest bone transforms into component space; keys concatenated and zero-reset across clip boundaries)"));
         }
     }
     let deform_lookup: BTreeMap<(usize, String), Vec<MeshDeformKey>> = deform_tracks
@@ -3316,8 +3412,8 @@ fn import_spine(
         }
     }
     let mut animated_attachment_keys: BTreeSet<(usize, String)> = BTreeSet::new();
-    if let Some(anim) = selected_anim {
-        for tl in &anim.slot_timelines {
+    for span in &spans {
+        for tl in &span.anim.slot_timelines {
             if tl.kind == "attachment" {
                 for key in tl.attachment_names.iter().flatten() {
                     animated_attachment_keys.insert((tl.slot_index, key.clone()));
@@ -3336,9 +3432,11 @@ fn import_spine(
         });
         let mut keys = Vec::with_capacity(duration_frames as usize);
         for frame in 0..duration_frames {
-            let time = frame as f32 / fps as f32;
             let mut active = setup_active.clone();
-            if let Some(anim) = selected_anim {
+            if let Some(span_index) = frame_time(frame) {
+                let span = &spans[span_index];
+                let anim = span.anim;
+                let time = (frame - span.start) as f32 / fps as f32;
                 for tl in &anim.slot_timelines {
                     if tl.slot_index == s_idx && tl.kind == "attachment" {
                         let mut chosen: Option<&Option<String>> = None;
@@ -3492,7 +3590,7 @@ fn import_spine(
             let mut order_keys: Vec<OrderKey> = Vec::new();
             let mut tint_keys: Vec<TintKey> = Vec::new();
             let mut dark_keys: Vec<DarkKey> = Vec::new();
-            if selected_anim.is_some() {
+            if !spans.is_empty() {
                 let static_opacity = display_alpha.clamp(0.0, 1.0);
                 let effective: Vec<f32> = (0..duration_frames as usize)
                     .map(|f| (att_alpha * slot_alpha_table[s_idx][f]).clamp(0.0, 1.0))
@@ -3708,15 +3806,16 @@ fn import_spine(
                     && *end > s_idx
                     && *end < slot_count
                 {
-                    let deform_offsets = selected_anim
-                        .map(|anim| {
+                    let deform_offsets = frame_time(f as u32)
+                        .map(|span_index| {
+                            let span = &spans[span_index];
                             spine_bake::clipping_deform_offsets(
                                 &skel,
-                                anim,
+                                span.anim,
                                 s_idx,
                                 key,
                                 vertices,
-                                f as f32 / fps as f32,
+                                (f as u32 - span.start) as f32 / fps as f32,
                             )
                         })
                         .unwrap_or_default();
@@ -3779,8 +3878,10 @@ fn import_spine(
                 clipped_layer_count
             ));
         }
-        if let Some(anim) = selected_anim {
-            let clipping_deform_tracks = anim
+        let mut clipping_deform_tracks = 0usize;
+        for span in &spans {
+            let anim = span.anim;
+            clipping_deform_tracks += anim
                 .deform_timelines
                 .iter()
                 .filter(|tl| {
@@ -3791,11 +3892,11 @@ fn import_spine(
                     )
                 })
                 .count();
-            if clipping_deform_tracks > 0 {
-                notes.push(format!(
-                    "Spine clipping deform: {clipping_deform_tracks} deform timeline(s) applied to clipping polygon vertices per frame"
-                ));
-            }
+        }
+        if clipping_deform_tracks > 0 {
+            notes.push(format!(
+                "Spine clipping deform: {clipping_deform_tracks} deform timeline(s) applied to clipping polygon vertices per frame"
+            ));
         }
     }
 
@@ -3804,15 +3905,22 @@ fn import_spine(
     }
     let mut events = Vec::new();
     let mut events_truncated = 0usize;
-    if let Some(anim) = selected_anim {
+    for span in &spans {
+        let anim = span.anim;
         for (ei, ev) in anim.events.iter().enumerate() {
-            let frame = (ev.time.max(0.0) * fps as f32).round() as u32;
-            if frame >= duration_frames {
+            let local_frame = (ev.time.max(0.0) * fps as f32).round() as u32;
+            let frame = span.start.saturating_add(local_frame);
+            if local_frame >= span.frames || frame >= duration_frames {
                 events_truncated += 1;
                 continue;
             }
+            let event_id = if spans.len() == 1 {
+                format!("spine-ev-{ei}")
+            } else {
+                format!("spine-ev-{}-{ei}", span.index)
+            };
             events.push(TimelineEvent {
-                id: format!("spine-ev-{ei}"),
+                id: event_id.clone(),
                 name: ev.event_name.clone(),
                 frame,
                 payload: Some(json!({
@@ -3821,12 +3929,32 @@ fn import_spine(
                     "stringValue": ev.string_value,
                     "volume": ev.volume,
                     "balance": ev.balance,
+                    "animation": anim.name,
                 })),
             });
-            source_map.insert(format!("spine:event:{}", ev.event_name), format!("spine-ev-{ei}"));
+            source_map.insert(format!("spine:event:{}:{}", anim.name, ev.event_name), event_id.clone());
+            source_map.entry(format!("spine:event:{}", ev.event_name)).or_insert(event_id);
         }
-        if events_truncated > 0 {
-            notes.push(format!("Skipped {events_truncated} Spine event marker(s) at t >= durationFrames ({duration_frames}) because the imported stage duration was shortened"));
+    }
+    if events_truncated > 0 {
+        notes.push(format!("Skipped {events_truncated} Spine event marker(s) outside the sampled clip frame ranges ({duration_frames} total frames)"));
+    }
+    let mut labels = Vec::new();
+    if spans.len() > 1 || (request.all_animations && request.animation.is_none() && !spans.is_empty()) {
+        for span in &spans {
+            labels.push(FrameLabel { name: span.anim.name.clone(), frame: span.start });
+            source_map.insert(format!("spine:animation:{}", span.anim.name), format!("frames:{}..{}", span.start, span.start.saturating_add(span.frames)));
+        }
+        if spans.len() > 1 {
+            let clip_summary: Vec<String> = spans
+                .iter()
+                .map(|span| format!("`{}` frames {}..{}", span.anim.name, span.start, span.start.saturating_add(span.frames)))
+                .collect();
+            notes.push(format!(
+                "Spine multi-animation clips: {} animation(s) concatenated on one component timeline with FrameLabel clip ranges at {fps} fps: {}",
+                spans.len(),
+                clip_summary.join(", ")
+            ));
         }
     }
 
@@ -3840,6 +3968,7 @@ fn import_spine(
         weights: None,
     });
     root_comp.events = events;
+    root_comp.labels = labels;
 
     verify_roundtrip(&project)?;
     let mut achieved: Vec<&str> = vec!["F0"];
@@ -3853,20 +3982,20 @@ fn import_spine(
     } else if !project.components[root_index].layers.is_empty() {
         notes.push(format!("F1 static pixel restoration not claimed: {placeholder_count} layer(s) still use 1x1 magenta placeholder textures (see placeholder-texture losses); F4 roundtrip refers to the emitted Open2D project, not missing source pixels"));
     }
-    if selected_anim.is_some() {
+    if !spans.is_empty() {
         achieved.push("F2");
     }
     achieved.push("F3");
     achieved.push("F4");
     let achieved_level = highest_level(&achieved);
-    if selected_anim.is_none() {
+    if spans.is_empty() {
         notes.push("No Spine animations present: achieved static restoration + editable rig (F1/F3/F4), F2 marked not-achieved".to_owned());
     }
 
-    let animations: Vec<AnimationInfo> = skel.animations.iter().map(|a| AnimationInfo {
+    let animations: Vec<AnimationInfo> = skel.animations.iter().enumerate().map(|(index, a)| AnimationInfo {
         name: a.name.clone(),
         duration_seconds: f64::from(a.duration()),
-        imported: selected_anim.map(|sel| sel.name == a.name).unwrap_or(false),
+        imported: spans.iter().any(|span| span.index == index),
     }).collect();
 
     let layer_count = project.components[root_index].layers.len();

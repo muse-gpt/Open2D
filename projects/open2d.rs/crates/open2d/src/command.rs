@@ -644,6 +644,19 @@ pub fn execute(request_json: &str) -> Result<String, Open2dError> {
             let table = state.seek(&package, frame)?;
             json!({ "state": state, "table": table, "frame": state.frame(&package), "cycle": state.cycle(&package) })
         }
+        "runtime.playLabel" => {
+            let package = package_field(&request)?;
+            let mut state = state_field(&request)?;
+            let label = req_str(&request, "label")?;
+            let table = state.play_label(&package, label)?;
+            json!({ "state": state, "table": table, "frame": state.frame(&package), "cycle": state.cycle(&package) })
+        }
+        "runtime.clearClip" => {
+            let package = package_field(&request)?;
+            let mut state = state_field(&request)?;
+            let table = state.clear_clip(&package)?;
+            json!({ "state": state, "table": table, "frame": state.frame(&package), "cycle": state.cycle(&package) })
+        }
         "runtime.scrub" => {
             let package = package_field(&request)?;
             let frame = req_f64(&request, "frame")?;
@@ -687,6 +700,7 @@ pub fn execute(request_json: &str) -> Result<String, Open2dError> {
                 "log": state.log,
                 "outfits": state.outfits,
                 "parameters": state.parameters,
+                "clip": state.clip,
                 "destroyed": state.destroyed,
             })
         }

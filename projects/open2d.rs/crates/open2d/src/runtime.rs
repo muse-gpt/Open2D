@@ -38,6 +38,31 @@ pub struct EmittedEvent {
     pub payload: Option<Value>,
 }
 
+/// Active labeled clip range on a runtime instance. While set, `frame`/`cycle`/`advance`
+/// operate inside `[start, end)` and wrap back to `start` every `end - start` frames.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RuntimeClip {
+    /// FrameLabel name currently playing.
+    pub label: String,
+    /// Inclusive clip start root frame.
+    pub start: u32,
+    /// Exclusive clip end root frame.
+    pub end: u32,
+}
+
+impl RuntimeClip {
+    /// Clip length in frames (always >= 1).
+    pub fn len(&self) -> u32 {
+        self.end.saturating_sub(self.start).max(1)
+    }
+
+    /// Whether the clip range contains no frames.
+    pub fn is_empty(&self) -> bool {
+        self.end <= self.start
+    }
+}
+
 /// Serializable playback state of one runtime instance.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -56,6 +81,9 @@ pub struct RuntimeState {
     /// Runtime parameter values per instance path.
     #[serde(default)]
     pub parameters: BTreeMap<String, BTreeMap<String, f32>>,
+    /// Active labeled clip range, when a host called `play_label`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clip: Option<RuntimeClip>,
     /// Whether this instance has been destroyed.
     #[serde(default)]
     pub destroyed: bool,
@@ -69,6 +97,7 @@ impl Default for RuntimeState {
             log: Vec::new(),
             outfits: BTreeMap::new(),
             parameters: BTreeMap::new(),
+            clip: None,
             destroyed: false,
         }
     }
@@ -261,14 +290,68 @@ impl RuntimeState {
         }
     }
 
+    /// Root-local frame and cycle at one cursor position, honoring an active clip range.
+    fn cursor_place(&self, package: &RuntimePackage, cursor: f64) -> (u32, i64) {
+        if let Some(clip) = &self.clip {
+            let len = clip.len() as f64;
+            let relative = cursor - clip.start as f64;
+            let cycle = (relative / len).floor() as i64;
+            let local = relative.rem_euclid(len).floor() as u32;
+            (clip.start + local.min(clip.len() - 1), cycle)
+        } else {
+            (Self::frame_at(package, cursor), Self::cycle_at(package, cursor))
+        }
+    }
+
     /// Root-local frame at the current cursor.
     pub fn frame(&self, package: &RuntimePackage) -> u32 {
-        Self::frame_at(package, self.cursor)
+        self.cursor_place(package, self.cursor).0
     }
 
     /// Loop cycle at the current cursor.
     pub fn cycle(&self, package: &RuntimePackage) -> i64 {
-        Self::cycle_at(package, self.cursor)
+        self.cursor_place(package, self.cursor).1
+    }
+
+    /// Starts looping one labeled clip (`[label.frame, next label or duration)`) from its start frame.
+    pub fn play_label(&mut self, package: &RuntimePackage, label: &str) -> Result<FrameTable, Open2dError> {
+        self.ensure_alive()?;
+        validate_package(package)?;
+        let root = package
+            .component(package.stage_root())
+            .ok_or_else(|| Open2dError::invalid_scene("root component missing"))?;
+        let start = root
+            .labels
+            .iter()
+            .find(|entry| entry.name == label)
+            .map(|entry| entry.frame)
+            .ok_or_else(|| Open2dError::not_found(format!("runtime label `{label}` does not exist on the root component")))?;
+        let duration = package.duration_frames.max(1);
+        let end = root
+            .labels
+            .iter()
+            .filter(|entry| entry.frame > start && entry.frame < duration)
+            .map(|entry| entry.frame)
+            .min()
+            .unwrap_or(duration);
+        if start >= end || start >= duration {
+            return Err(Open2dError::invalid_input(format!(
+                "runtime label `{label}` frame {start} does not define a non-empty clip inside duration {duration}"
+            )));
+        }
+        self.clip = Some(RuntimeClip { label: label.to_owned(), start, end });
+        self.cursor = f64::from(start);
+        self.emitted.clear();
+        crate::eval::evaluate_with(package, start, &self.overrides())
+    }
+
+    /// Stops labeled-clip looping without moving the cursor; the whole package timeline applies again.
+    pub fn clear_clip(&mut self, package: &RuntimePackage) -> Result<FrameTable, Open2dError> {
+        self.ensure_alive()?;
+        validate_package(package)?;
+        self.clip = None;
+        let frame = self.frame(package);
+        crate::eval::evaluate_with(package, frame, &self.overrides())
     }
 
     /// Evaluates one root frame purely, without touching cursor or log.
@@ -295,7 +378,14 @@ impl RuntimeState {
             return Err(Open2dError::invalid_input("seek frame must be finite"));
         }
         let duration = package.duration_frames as f64;
-        let clamped = if package.loops { frame.max(0.0) } else { frame.clamp(0.0, duration) };
+        let clamped = if let Some(clip) = &self.clip {
+            let start = f64::from(clip.start);
+            start + (frame - start).max(0.0)
+        } else if package.loops {
+            frame.max(0.0)
+        } else {
+            frame.clamp(0.0, duration)
+        };
         self.cursor = clamped;
         self.emitted.clear();
         crate::eval::evaluate_with(package, self.frame(package), &self.overrides())
@@ -323,13 +413,38 @@ impl RuntimeState {
         let duration = package.duration_frames.max(1) as f64;
         let fps = package.fps.max(1) as f64;
         let loops = package.loops;
+        let clip = self.clip.clone();
         let root = package
             .component(package.stage_root())
             .ok_or_else(|| Open2dError::invalid_scene("root component missing"))?;
         let mut occurrences: Vec<PendingOccurrence> = Vec::new();
         for (index, event) in root.events.iter().enumerate() {
             let frame = event.frame as f64;
-            if loops {
+            if let Some(clip) = &clip {
+                if event.frame < clip.start || event.frame >= clip.end {
+                    continue;
+                }
+                let len = clip.len() as f64;
+                let phase = clip.start as f64 + f64::from(event.frame - clip.start);
+                let c_min = (((from - phase) / len).floor() as i64 + 1).max(0);
+                let c_max = ((to - phase) / len).floor() as i64;
+                if c_max < c_min {
+                    continue;
+                }
+                for cycle in c_min..=c_max {
+                    let at = cycle as f64 * len + phase;
+                    if at > from + EVENT_EPSILON && at <= to + EVENT_EPSILON {
+                        occurrences.push(PendingOccurrence {
+                            at,
+                            order: index,
+                            cycle,
+                            identity: (event.id.clone(), cycle),
+                            event: event.clone(),
+                            instance: None,
+                        });
+                    }
+                }
+            } else if loops {
                 let c_min = (((from - frame) / duration).floor() as i64 + 1).max(0);
                 let c_max = ((to - frame) / duration).floor() as i64;
                 if c_max < c_min {
@@ -367,11 +482,10 @@ impl RuntimeState {
         // by this step. Each occurrence is identified by its instance path and
         // global frame so step boundaries and loop seams never repeat it.
         let scan_start = (from.floor() as i64) + 1;
-        let scan_end = if loops { to.floor() as i64 } else { (to.floor() as i64).min(duration as i64 - 1) };
+        let scan_end = if loops || clip.is_some() { to.floor() as i64 } else { (to.floor() as i64).min(duration as i64 - 1) };
         if scan_end >= scan_start {
             for global_frame in scan_start..=scan_end {
-                let root_local = Self::frame_at(package, global_frame as f64);
-                let cycle = Self::cycle_at(package, global_frame as f64);
+                let (root_local, cycle) = self.cursor_place(package, global_frame as f64);
                 let mut nested = Vec::new();
                 collect_nested_events(package, root, root_local, package.stage_root(), &mut nested, 0);
                 for (offset, (path, event)) in nested.into_iter().enumerate() {
@@ -430,7 +544,16 @@ impl RuntimeState {
             if let Some(target) = result.target_frame {
                 let duration = package.duration_frames.max(1);
                 let target = target.min(duration - 1);
-                let new_cursor = if package.loops {
+                let new_cursor = if let Some(clip) = &self.clip {
+                    if target >= clip.start && target < clip.end {
+                        let len = f64::from(clip.len());
+                        let cycle = ((self.cursor - f64::from(clip.start)) / len).floor().max(0.0) as i64;
+                        cycle as f64 * len + f64::from(target)
+                    } else {
+                        self.clip = None;
+                        target as f64
+                    }
+                } else if package.loops {
                     let cycle = self.cycle(package).max(0);
                     cycle as f64 * duration as f64 + target as f64
                 }
