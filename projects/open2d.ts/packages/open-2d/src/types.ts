@@ -1045,6 +1045,8 @@ export interface ImportAssetOptions {
      * concatenated in parsed skeleton order with `FrameLabel`s marking each clip; ignored when `animation` is set.
      */
     allAnimations?: boolean;
+    /** Spine named skin to activate (default: the most complete skin by setup attachment coverage). */
+    skin?: string;
     /** Target frame rate override. */
     fps?: number;
     /** Target duration in frames override. */
