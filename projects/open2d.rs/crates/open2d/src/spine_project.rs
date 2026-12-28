@@ -697,6 +697,35 @@ mod tests {
     }
 
     #[test]
+    fn decodes_skin_interleaved_bone_tail_variant_with_parent_ref() {
+        let mut payload = vec![0x0f, 0xb0, 0x20, 0xb0, 0x20];
+        payload.extend_from_slice(b"3.8.7");
+        payload.extend_from_slice(&[0x02, 0x01, 0x01]);
+        push_high_bit_string(&mut payload, "c091_00");
+        // Root regular skin bone with the 0x22 tail variant.
+        payload.extend_from_slice(&BONE_RECORD_HEADER);
+        push_high_bit_string(&mut payload, "root");
+        payload.extend_from_slice(&[0x02, 0x01, 0x03, 0x00, 0x0a]);
+        payload.extend_from_slice(&0.0f32.to_be_bytes());
+        payload.extend_from_slice(&[0x1f, 0x0f, 0x01, 0x01, 0x22, 0x01, 0x08, 0x00]);
+        // Short record carrying an unresolved non-zero Kryo parent ref (33).
+        payload.extend_from_slice(&BONE_RECORD_HEADER);
+        push_high_bit_string(&mut payload, "body");
+        payload.extend_from_slice(&[0x02, 0x01, 0x03, 33, 0x0a]);
+        payload.extend_from_slice(&12.0f32.to_be_bytes());
+        payload.extend_from_slice(&[0x1f, 0x0f, 0x01, 0x01, 0x22, 0x00, 0x7e, 0x00]);
+        let meta = inspect_spine_project(&stored(&payload)).expect("skin envelope recognized");
+        assert_eq!(meta.bone_decode_error, None);
+        assert_eq!(meta.bones.len(), 2);
+        assert_eq!(meta.bones[0].name, "root");
+        assert_eq!(meta.bones[0].parent, None);
+        assert_eq!(meta.bones[1].name, "body");
+        assert_eq!(meta.bones[1].parent, None);
+        assert_eq!(meta.bones[1].parent_ref, Some(33));
+        assert_eq!(meta.bones[1].x, 12.0);
+    }
+
+    #[test]
     fn rejects_non_project_and_malformed_envelopes() {
         assert!(inspect_spine_project(b"not a spine project").is_none());
         let mut bad = vec![0x0f, 0xb0, 0x20, 0xb0, 0x20];
