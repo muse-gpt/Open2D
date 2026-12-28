@@ -1226,3 +1226,47 @@ test('Spine requested skin selects named skin and rejects unknown skin with cand
     assert.notDeepEqual(picked.project.renderPng(0), auto.project.renderPng(0), 'skin 01 renders blue atlas half, default 00 red half');
     assert.throws(() => Project.importAsset({ name: 'hero.json', bytesBase64: b64(Buffer.from(spine)), resourcesBase64, skin: 'missing', width: 32, height: 32, strict: true }), /Spine skin `missing` not found/);
 });
+
+test('Spine skins list bakes switchable variants and Runtime.setSkin switches render', () => {
+    const rgba = new Uint8Array(32 * 32 * 4);
+    for (let y = 0; y < 32; y++) for (let x = 0; x < 32; x++) {
+        const i = (y * 32 + x) * 4;
+        if (x < 16) { rgba[i] = 230; rgba[i + 1] = 30; rgba[i + 2] = 30; } else { rgba[i] = 30; rgba[i + 1] = 40; rgba[i + 2] = 230; }
+        rgba[i + 3] = 255;
+    }
+    const page = encodePng(32, 32, rgba);
+    const atlas = ['page.png', 'size: 32, 32', 'format: RGBA8888', 'pma: false', 'quad', '  bounds: 0, 0, 16, 16', 'alt', '  bounds: 16, 0, 16, 16', ''].join('\n');
+    const spine = JSON.stringify({
+        skeleton: { spine: '4.1.24', x: -16, y: -16, width: 32, height: 32, fps: 30 },
+        bones: [{ name: 'root' }],
+        slots: [{ name: 's', bone: 'root', attachment: 'q' }],
+        skins: [
+            { name: '00', attachments: { s: { q: { type: 'region', path: 'quad', width: 16, height: 16 } } } },
+            { name: '01', attachments: { s: { q: { type: 'region', path: 'alt', width: 16, height: 16 } } } },
+        ],
+        animations: {},
+    });
+    const resourcesBase64 = { 'hero.atlas': b64(Buffer.from(atlas)), 'page.png': b64(page) };
+    const imported = Project.importAsset({
+        name: 'hero.json', bytesBase64: b64(Buffer.from(spine)), resourcesBase64,
+        skins: ['00', '01'], width: 32, height: 32, strict: true,
+    });
+    assert.ok(imported.report.notes.some(n => n.includes('2 imported as switchable layer variants')));
+    const layers = imported.project.data.components[0].layers;
+    assert.equal(layers.length, 2);
+    assert.deepEqual(layers.map(layer => layer.skin), ['00', '01'], 'initial skin is baked first so it is the default active skin');
+    assert.notDeepEqual(imported.project.renderPng(0, { skins: { stage: '00' } }), imported.project.renderPng(0, { skins: { stage: '01' } }), 'skin overrides render red vs blue atlas halves');
+
+    const runtime = Runtime.fromProject(imported.project);
+    const initial = runtime.renderPng(0);
+    runtime.setSkin('stage', '01');
+    const switched = runtime.renderPng(0);
+    assert.equal(runtime.info().skins?.stage, '01');
+    assert.notDeepEqual(switched, initial, 'runtime skin switch changes rendered pixels');
+    assert.notDeepEqual(switched, imported.project.renderPng(0, { skins: { stage: '00' } }));
+    assert.throws(() => runtime.setSkin('stage', 'missing'), /invalid_input/);
+    assert.throws(() => Project.importAsset({
+        name: 'hero.json', bytesBase64: b64(Buffer.from(spine)), resourcesBase64,
+        skins: ['01'], skin: '00', width: 32, height: 32, strict: true,
+    }), /is not listed in `skins`/);
+});

@@ -480,6 +480,8 @@ export interface Layer {
     /** Per-frame stage-space polygon mask track; when present the sampled polygon replaces mask. */
     maskKeys?: MaskKey[];
     binding?: LayerBinding | null;
+    /** Optional named skin variant; tagged layers draw only while the active skin matches. */
+    skin?: string | null;
     visible?: boolean;
     deformers?: LayerDeformer[];
     secondary?: boolean;
@@ -743,6 +745,7 @@ export interface EvalOverrides {
     instanceParameters?: Record<string, Record<string, number>>;
     outfits?: Record<string, Partial<Record<WardrobeSlot, string | null>>>;
     secondaryCheckpoints?: Record<string, SecondaryCheckpoint>;
+    skins?: Record<string, string>;
 }
 
 export interface FrameTable {
@@ -798,6 +801,7 @@ export interface RuntimeStateData {
     log: EmittedEvent[];
     outfits?: Record<string, Partial<Record<WardrobeSlot, string | null>>>;
     parameters?: Record<string, Record<string, number>>;
+    skins?: Record<string, string>;
     clip?: RuntimeClipData | null;
     destroyed?: boolean;
 }
@@ -817,6 +821,7 @@ export interface RuntimeInfo {
     log: EmittedEvent[];
     outfits?: Record<string, Partial<Record<WardrobeSlot, string | null>>>;
     parameters?: Record<string, Record<string, number>>;
+    skins?: Record<string, string>;
     clip?: RuntimeClipData | null;
     destroyed?: boolean;
 }
@@ -1047,6 +1052,8 @@ export interface ImportAssetOptions {
     allAnimations?: boolean;
     /** Spine named skin to activate (default: the most complete skin by setup attachment coverage). */
     skin?: string;
+    /** Spine named skins to bake as switchable layer variants (initial skin is `skin` or the first entry). */
+    skins?: string[];
     /** Target frame rate override. */
     fps?: number;
     /** Target duration in frames override. */

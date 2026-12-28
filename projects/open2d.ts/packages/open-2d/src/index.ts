@@ -405,6 +405,19 @@ export class Runtime {
         return this;
     }
 
+    /** Switches one named skin on a runtime instance without resetting cursor, events or log. */
+    setSkin(instance: string, skin: string): this {
+        const result = call<{ state: RuntimeStateData }>({
+            cmd: 'runtime.setSkin',
+            package: this.pkg,
+            state: this.currentState,
+            instance,
+            skin,
+        });
+        this.currentState = result.state;
+        return this;
+    }
+
     /** Sets one parametric input at runtime without resetting cursor, events or log. */
     setParameter(instance: string, name: string, value: number): this {
         const result = call<{ state: RuntimeStateData }>({
@@ -504,6 +517,7 @@ export class Runtime {
         const overrides = {
             outfits: this.currentState.outfits ?? {},
             instanceParameters: this.currentState.parameters ?? {},
+            skins: this.currentState.skins ?? {},
         };
         return decodeRender(native.renderPng(JSON.stringify({ package: this.pkg, frame, overrides })));
     }
