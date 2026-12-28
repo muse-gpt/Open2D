@@ -123,9 +123,7 @@ pub fn parse_bone_records(payload: &[u8]) -> Result<Vec<SpineProjectBone>, Strin
             let tag = reader.read_u8("bone field tag")?;
             match tag {
                 0x7e => {
-                    if reader.read_u8("bone record terminator")? != 0x00 {
-                        return Err(format!("bone #{} terminator is not 0x7e 0x00", bones.len()));
-                    }
+                    let _ = reader.read_varint("bone trailing flag")?;
                     break;
                 }
                 0x02 => {
@@ -281,7 +279,36 @@ impl<'a> Reader<'a> {
     }
 
     fn read_high_bit_string(&mut self) -> Result<String, String> {
-        let mut raw = Vec::new();
+        let first = self.read_u8("high-bit string")?;
+        if first & 0x80 != 0 {
+            // Counted form: low 7 bits are `utf8_char_count + 1`; `0x80` alone is the empty string.
+            let code = usize::from(first & 0x7f);
+            if code == 0 {
+                return Ok(String::new());
+            }
+            let char_count = code - 1;
+            let mut raw = Vec::new();
+            for _ in 0..char_count {
+                let lead = self.read_u8("counted UTF-8 lead byte")?;
+                let width = match lead {
+                    0x00..=0x7f => 1,
+                    0xc0..=0xdf => 2,
+                    0xe0..=0xef => 3,
+                    0xf0..=0xf7 => 4,
+                    _ => return Err(format!("invalid UTF-8 lead byte 0x{lead:02x}")),
+                };
+                raw.push(lead);
+                for _ in 1..width {
+                    raw.push(self.read_u8("counted UTF-8 continuation byte")?);
+                }
+            }
+            return String::from_utf8(raw).map_err(|error| format!("invalid counted UTF-8 string: {error}"));
+        }
+        // ASCII form: bytes are literal ASCII and the last byte carries the high-bit terminator.
+        let mut raw = vec![first];
+        if raw.len() > 1024 {
+            return Err("high-bit string exceeds 1024 bytes".to_owned());
+        }
         for _ in 0..1024 {
             let byte = self.read_u8("high-bit string")?;
             raw.push(byte & 0x7f);
@@ -310,6 +337,33 @@ fn read_version(payload: &[u8], start: usize) -> Option<(String, usize)> {
 }
 
 fn read_high_bit_string(payload: &[u8], start: usize) -> Option<String> {
+    let first = *payload.get(start)?;
+    if first & 0x80 != 0 {
+        let code = usize::from(first & 0x7f);
+        if code == 0 {
+            return None;
+        }
+        let char_count = code - 1;
+        let mut cursor = start + 1;
+        let mut raw = Vec::new();
+        for _ in 0..char_count {
+            let lead = *payload.get(cursor)?;
+            cursor += 1;
+            let width = match lead {
+                0x00..=0x7f => 1,
+                0xc0..=0xdf => 2,
+                0xe0..=0xef => 3,
+                0xf0..=0xf7 => 4,
+                _ => return None,
+            };
+            raw.push(lead);
+            let tail = payload.get(cursor..cursor + width - 1)?;
+            raw.extend_from_slice(tail);
+            cursor += width - 1;
+        }
+        let text = String::from_utf8(raw).ok()?;
+        return (!text.trim().is_empty()).then_some(text);
+    }
     let mut raw = Vec::new();
     let mut terminated = false;
     for &byte in payload.get(start..)?.iter().take(128) {
@@ -366,14 +420,25 @@ mod tests {
     }
 
     fn push_high_bit_string(out: &mut Vec<u8>, text: &str) {
-        let mut bytes = text.as_bytes().to_vec();
-        if let Some(last) = bytes.last_mut() {
-            *last |= 0x80;
+        let bytes = text.as_bytes();
+        let char_count = text.chars().count();
+        // Single-character ASCII and non-ASCII strings use the counted form; longer ASCII
+        // strings mark the final byte with the high bit instead.
+        if char_count == 0 {
+            out.push(0x80);
+        } else if text.is_ascii() && char_count > 1 {
+            let mut bytes = bytes.to_vec();
+            if let Some(last) = bytes.last_mut() {
+                *last |= 0x80;
+            }
+            out.extend_from_slice(&bytes);
+        } else {
+            out.push(0x80 | u8::try_from(char_count + 1).expect("short test name"));
+            out.extend_from_slice(bytes);
         }
-        out.extend_from_slice(&bytes);
     }
 
-    fn push_bone(out: &mut Vec<u8>, name: &str, parent_ref: u8, x: f32, rotation: f32) {
+    fn push_bone(out: &mut Vec<u8>, name: &str, parent_ref: u8, x: f32, rotation: f32, trailing_flag: u8) {
         out.extend_from_slice(&BONE_RECORD_HEADER);
         push_high_bit_string(out, name);
         out.extend_from_slice(&[0x02, 0x01, 0x03, parent_ref]);
@@ -386,7 +451,10 @@ mod tests {
         out.extend_from_slice(&[0x0e]);
         out.extend_from_slice(&1.0f32.to_be_bytes());
         out.extend_from_slice(&[0x11, 0x1e, 0x01, 0x9b, 0x9b, 0x9b, 0xff]);
-        out.extend_from_slice(&[0x1b, 0x0b, 0x1c, 0x0c, 0x1d, 0x00, 0x1e, 0x01, 0x1f, 0x0f, 0x01, 0x00, 0x7e, 0x00]);
+        out.extend_from_slice(&[
+            0x1b, 0x0b, 0x1c, 0x0c, 0x1d, 0x00, 0x1e, 0x01, 0x1f, 0x0f, 0x01, 0x00, 0x7e,
+            trailing_flag,
+        ]);
     }
 
     #[test]
@@ -395,18 +463,22 @@ mod tests {
         payload.extend_from_slice(b"3.8.7");
         payload.extend_from_slice(&[0x02, 0x01, 0x01]);
         push_high_bit_string(&mut payload, "c090_00");
-        push_bone(&mut payload, "root", 0x00, 0.0, 0.0);
-        push_bone(&mut payload, "move", 0x08, 12.5, 30.0);
+        push_bone(&mut payload, "root", 0x00, 0.0, 0.0, 0x01);
+        push_bone(&mut payload, "뼈", 0x08, 12.5, 30.0, 0x00);
+        push_bone(&mut payload, "3", 0x08, -4.0, 0.0, 0x00);
         let compressed = inspect_envelope_bytes(&payload);
         let meta = inspect_spine_project(&compressed).expect("envelope recognized");
-        assert_eq!(meta.bones.len(), 2);
+        assert_eq!(meta.bones.len(), 3);
         assert_eq!(meta.bone_decode_error, None);
         assert_eq!(meta.bones[0].name, "root");
         assert_eq!(meta.bones[0].parent, None);
-        assert_eq!(meta.bones[1].name, "move");
+        assert_eq!(meta.bones[1].name, "뼈");
         assert_eq!(meta.bones[1].parent, Some(0));
         assert_eq!(meta.bones[1].x, 12.5);
         assert_eq!(meta.bones[1].rotation, 30.0);
+        assert_eq!(meta.bones[2].name, "3");
+        assert_eq!(meta.bones[2].parent, Some(0));
+        assert_eq!(meta.bones[2].x, -4.0);
     }
 
     #[test]
