@@ -1199,6 +1199,50 @@ test('Spine allAnimations concatenates clips with labels and runtime playLabel l
     }), /durationFrames/);
 });
 
+test('Spine setupPose imports static base pose without sampling animations', () => {
+    const rgba = new Uint8Array(32 * 32 * 4);
+    for (let y = 0; y < 32; y++) for (let x = 0; x < 32; x++) {
+        const i = (y * 32 + x) * 4;
+        rgba[i] = 220; rgba[i + 1] = 40; rgba[i + 2] = 60; rgba[i + 3] = 255;
+    }
+    const page = encodePng(32, 32, rgba);
+    const atlas = ['page.png', 'size: 32, 32', 'format: RGBA8888', 'pma: false', 'quad', '  bounds: 0, 0, 16, 16', ''].join('\n');
+    const spine = JSON.stringify({
+        skeleton: { spine: '4.1.24', x: -16, y: -16, width: 32, height: 32, fps: 30 },
+        bones: [{ name: 'root' }],
+        slots: [{ name: 's', bone: 'root', attachment: 'q' }],
+        skins: [{ name: 'default', attachments: { s: { q: { type: 'region', path: 'quad', width: 16, height: 16 } } } }],
+        animations: { idle: { bones: { root: { translate: [{ time: 0, x: 24, y: 0 }, { time: 0.5, x: 24, y: 0 }] } } } },
+    });
+    const resourcesBase64 = { 'hero.atlas': b64(Buffer.from(atlas)), 'page.png': b64(page) };
+    const { project, report } = Project.importAsset({
+        name: 'hero.json', bytesBase64: b64(Buffer.from(spine)), resourcesBase64,
+        setupPose: true, width: 64, height: 64, fps: 20, strict: true,
+    });
+    assert.equal(project.data.durationFrames, 1);
+    assert.equal(project.loops, false);
+    assert.deepEqual(project.data.components[0].labels, []);
+    assert.equal(project.data.components[0].layers.length, 1);
+    assert.equal(project.data.components[0].layers[0].frames.length, 1);
+    assert.ok(report.animations.every(a => !a.imported), 'setupPose leaves source animations unsampled');
+    assert.ok(report.levels.every(l => l.level !== 'F2' || l.status !== 'achieved'), 'setupPose does not claim F2');
+    assert.ok(report.levels.some(l => l.level === 'F4' && l.status === 'achieved'));
+    assert.ok(report.notes.some(n => n.includes('Spine setup pose')));
+    assert.ok(report.notes.some(n => n.includes('origin=(32, 32)')), 'note uses actual computed origin');
+    const animated = Project.importAsset({
+        name: 'hero.json', bytesBase64: b64(Buffer.from(spine)), resourcesBase64,
+        animation: 'idle', width: 64, height: 64, fps: 20, strict: true,
+    });
+    assert.notDeepEqual(project.renderPng(0), animated.project.renderPng(0), 'setup pose differs from animated frame 0');
+    assert.deepEqual(Project.open(project.save()).renderPng(0), project.renderPng(0));
+    for (const conflict of [{ animation: 'idle' }, { allAnimations: true }, { durationFrames: 2 }]) {
+        assert.throws(() => Project.importAsset({
+            name: 'hero.json', bytesBase64: b64(Buffer.from(spine)), resourcesBase64,
+            setupPose: true, width: 64, height: 64, fps: 20, strict: true, ...conflict,
+        }), /setupPose/);
+    }
+});
+
 test('Spine requested skin selects named skin and rejects unknown skin with candidates', () => {
     const rgba = new Uint8Array(32 * 32 * 4);
     for (let y = 0; y < 32; y++) for (let x = 0; x < 32; x++) {

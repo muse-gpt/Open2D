@@ -1050,6 +1050,11 @@ export interface ImportAssetOptions {
      * concatenated in parsed skeleton order with `FrameLabel`s marking each clip; ignored when `animation` is set.
      */
     allAnimations?: boolean;
+    /**
+     * Spine: import only the skeleton's static setup pose as a single-frame component
+     * (official setup-pose state); cannot be combined with `animation`, `allAnimations` or `durationFrames`.
+     */
+    setupPose?: boolean;
     /** Spine named skin to activate (default: the most complete skin by setup attachment coverage). */
     skin?: string;
     /** Spine named skins to bake as switchable layer variants (initial skin is `skin` or the first entry). */
