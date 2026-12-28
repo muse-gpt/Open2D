@@ -1515,8 +1515,16 @@ fn probe_bytes_inner(bytes: &[u8], name: &str, depth: u32) -> ProbeReport {
             family: "spine".to_owned(),
             confident: true,
             detail: format!(
-                "Spine Editor `.spine` author project (raw-DEFLATE Kryo payload; editor {}, skeleton `{}`, {} compressed -> {} decompressed bytes). F0 envelope/metadata recognition; importAsset resolves a sibling/ZIP-companion runtime export (`.skel`/`.json` + `.atlas` + PNGs) for rendering without decoding the private project payload",
-                meta.editor_version, meta.skeleton_name, meta.compressed_bytes, meta.uncompressed_bytes
+                "Spine Editor `.spine` author project (raw-DEFLATE Kryo payload; editor {}, skeleton `{}`, {} compressed -> {} decompressed bytes). Native 3.8 bone records decoded: {}{}. Skin/attachment/animation decoding is not yet native; importAsset currently resolves a sibling/ZIP-companion runtime export (`.skel`/`.json` + `.atlas` + PNGs) for full rendering",
+                meta.editor_version,
+                meta.skeleton_name,
+                meta.compressed_bytes,
+                meta.uncompressed_bytes,
+                meta.bones.len(),
+                meta.bone_decode_error
+                    .as_ref()
+                    .map(|error| format!(" (bone decode failed: {error})"))
+                    .unwrap_or_default()
             ),
         };
     }
@@ -4869,8 +4877,8 @@ fn import_spine_project(
             path: companion.label.clone(),
             status: "present".to_owned(),
             detail: format!(
-                "Spine runtime export ({}, version {}) read beside the `.spine` author project at `{}`; the private Kryo project payload itself is not decoded",
-                companion.kind, companion.version, companion.label
+                "Spine runtime export ({}, version {}) read beside the `.spine` author project at `{}`; native `.spine` parsing currently covers the envelope and {} bone records, while skins/attachments/animations come from this companion export",
+                companion.kind, companion.version, companion.label, meta.bones.len()
             ),
         });
         result.report.notes.insert(0, format!(
