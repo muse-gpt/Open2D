@@ -263,13 +263,24 @@ fn parse_skin_interleaved_bone_records(payload: &[u8]) -> Result<Vec<SpineProjec
         let region = &payload[region_start..tail_start];
         let short_entries = find_short_bone_entries(region, region_start);
         let full_headers = find_all(region, &BONE_RECORD_HEADER);
-        let (mut start, used_short) = if let Some((last_pos, _)) = short_entries.last() {
-            for (_, name) in &short_entries[..short_entries.len() - 1] {
-                names.push((*name).to_owned());
+        let full_candidate = full_headers
+            .iter()
+            .rev()
+            .find(|pos| parse_bone_range(payload, region_start + **pos, tail_start, bones.len()).is_ok());
+        let entry_candidate = short_entries
+            .iter()
+            .rev()
+            .find(|(pos, _)| parse_bone_range(payload, region_start + *pos, tail_start, bones.len()).is_ok());
+        let (mut start, used_short) = if let Some(pos) = full_candidate {
+            for (_, name) in &short_entries {
+                names.push(name.to_owned());
             }
-            (region_start + *last_pos, true)
-        } else if let Some(pos) = full_headers.last() {
             (region_start + *pos, false)
+        } else if let Some((pos, _)) = entry_candidate {
+            for (_, name) in short_entries.iter().take_while(|(p, _)| p != pos) {
+                names.push(name.to_owned());
+            }
+            (region_start + *pos, true)
         } else {
             let marker = [0x04, 0x00, 0x00, 0x00, 0x00, 0x05, 0x00, 0x00, 0x00, 0x00];
             let pos = find_all(region, &marker).last().copied().unwrap_or(0);
@@ -407,6 +418,12 @@ fn parse_bone_range(
                 ));
             }
         }
+    }
+    if reader.offset() != tail {
+        return Err(format!(
+            "bone #{bone_index} record ended at {} instead of {tail}",
+            reader.offset()
+        ));
     }
     if parent_ref == 0 {
         if bone_index > 0 { bone.parent = Some(bone_index - 1); }
