@@ -1239,7 +1239,8 @@ fn spine_skins_list_bakes_switchable_variants_and_runtime_set_skin() {
 
 #[test]
 fn spine_page_size_mismatch_is_reported_and_bbox_origin_fits_height() {
-    // 1) Header bbox y=-20, height=420 on default 1024x1024 canvas -> origin_y = 512 - 20 + 210 = 702 (top at 42).
+    // 1) Header bbox x=-50, width=120 on default 1024x1024 canvas -> origin_x = 512 - (-50) - 60 = 502
+    //    (bbox center x=10 maps to canvas center 512). Header bbox y=-20, height=420 -> origin_y = 512 - 20 + 210 = 702.
     // 2) Page PNG 16x16 while atlas declares 32x32 -> explicit atlas-page-size-mismatch loss and F1 not achieved
     //    (region 32x32 exceeds 16x16 page -> extract fails -> magenta placeholder).
     let mut val = spine_json_value();
@@ -1263,5 +1264,74 @@ fn spine_page_size_mismatch_is_reported_and_bbox_origin_fits_height() {
     assert_eq!(out.report.levels.iter().find(|l| l.level == "F1").unwrap().status, "not-achieved");
     let root = &out.project.components[0].skeleton.as_ref().unwrap().bones[0];
     assert!((root.rest.y - 702.0).abs() < 0.5, "expected bbox-centered origin_y ~702, got {}", root.rest.y);
-    assert!((root.rest.x - 512.0).abs() < 0.5, "expected centerline origin_x 512, got {}", root.rest.x);
+    assert!((root.rest.x - 502.0).abs() < 0.5, "expected bbox-centered origin_x ~502, got {}", root.rest.x);
+}
+
+#[test]
+fn spine_setup_pose_imports_static_base_pose_without_sampling_animation() {
+    let val = json!({
+        "skeleton": { "spine": "4.1.24", "x": -16, "y": -16, "width": 32, "height": 32, "fps": 30 },
+        "bones": [{ "name": "root", "x": 0, "y": 0 }],
+        "slots": [{ "name": "slotA", "bone": "root", "attachment": "q" }],
+        "skins": [{ "name": "default", "attachments": {
+            "slotA": { "q": { "type": "region", "path": "quad", "width": 16, "height": 16 } }
+        } }],
+        "animations": { "idle": { "bones": { "root": { "translate": [
+            { "time": 0, "x": 24, "y": 0 }, { "time": 0.5, "x": 24, "y": 0 }
+        ] } } } }
+    });
+    let mut resources = BTreeMap::new();
+    resources.insert("page.png".to_owned(), encode_base64(&make_png_page(32, 32)));
+    let mut req = base_spine_req(&val, spine_atlas_text(), resources);
+    req.width = Some(64);
+    req.height = Some(64);
+    req.setup_pose = true;
+
+    let imported = import_asset(&req).expect("setupPose imports static base pose");
+    assert_eq!(imported.project.duration_frames, 1);
+    assert!(!imported.project.loops);
+    assert!(imported.project.components[0].labels.is_empty());
+    assert_eq!(imported.project.components[0].layers.len(), 1);
+    assert_eq!(imported.project.components[0].layers[0].frames.len(), 1);
+    assert!(imported.report.animations.iter().all(|a| !a.imported), "setupPose must not mark source animations imported");
+    assert!(imported.report.levels.iter().any(|l| l.level == "F4" && l.status == "achieved"));
+    assert!(!imported.report.levels.iter().any(|l| l.level == "F2" && l.status == "achieved"), "setupPose claims no animation F2: {:?}", imported.report.levels);
+    assert!(imported.report.notes.iter().any(|n| n.contains("Spine setup pose")), "notes: {:?}", imported.report.notes);
+    assert!(imported.report.notes.iter().any(|n| n.contains("origin=(32, 32)")), "actual origin note: {:?}", imported.report.notes);
+    let centroid_x = |project: &open2d::model::Project| {
+        let frame = render_frame(project, 0).expect("render frame");
+        let w = project.width as usize;
+        let mut sum = 0i64;
+        let mut count = 0i64;
+        for y in 0..project.height as usize {
+            for x in 0..w {
+                if frame.pixels[(y * w + x) * 4 + 3] > 10 {
+                    sum += x as i64;
+                    count += 1;
+                }
+            }
+        }
+        assert!(count > 0);
+        sum as f32 / count as f32
+    };
+    let setup_cx = centroid_x(&imported.project);
+    assert!((setup_cx - 32.0).abs() < 4.0, "setup pose stays at root x=0 -> canvas center x=32, got {setup_cx}");
+    let mut anon = req.clone();
+    anon.setup_pose = false;
+    anon.animation = Some("idle".to_owned());
+    let animated = import_asset(&anon).expect("animation import still works");
+    let animated_cx = centroid_x(&animated.project);
+    assert!((animated_cx - 56.0).abs() < 4.0, "idle t=0 translates root x=24 -> canvas x=56, got {animated_cx}");
+
+    for mutate in [
+        |r: &mut ImportAssetRequest| r.animation = Some("idle".to_owned()),
+        |r: &mut ImportAssetRequest| r.all_animations = true,
+        |r: &mut ImportAssetRequest| r.duration_frames = Some(2),
+    ] {
+        let mut conflict = req.clone();
+        mutate(&mut conflict);
+        let err = import_asset(&conflict).expect_err("setupPose conflicts must fail atomically");
+        assert_eq!(err.code(), "invalid_input");
+        assert!(err.message().contains("setupPose"), "message: {}", err.message());
+    }
 }

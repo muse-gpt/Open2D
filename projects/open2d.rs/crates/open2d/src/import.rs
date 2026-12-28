@@ -93,6 +93,10 @@ pub struct ImportAssetRequest {
     /// concatenated in parsed skeleton order with `FrameLabel`s marking each clip; ignored when `animation` is set.
     #[serde(default)]
     pub all_animations: bool,
+    /// Spine: import only the skeleton's static setup pose as a single-frame component (official
+    /// setup-pose state); cannot be combined with `animation`, `allAnimations` or `durationFrames`.
+    #[serde(default)]
+    pub setup_pose: bool,
     /// Spine named skin to activate (default: the most complete skin by setup attachment coverage).
     #[serde(default)]
     pub skin: Option<String>,
@@ -3128,15 +3132,25 @@ fn import_spine(
     }).max(16);
     let fps = request.fps.unwrap_or_else(|| if skel.fps > 0.0 && skel.fps.is_finite() { skel.fps.round() as u32 } else { 30 }).clamp(1, 120);
 
-    let selected_anim: Option<&data_text_spine::model::SpineAnimation> = match &request.animation {
-        Some(wanted) => Some(skel.animation(wanted).ok_or_else(|| {
-            Open2dError::invalid_input_candidates(
-                format!("Spine animation `{wanted}` not found"),
-                skel.animations.iter().map(|a| a.name.clone()).collect(),
-            )
-        })?),
-        None if !request.all_animations => skel.animations.first(),
-        None => None,
+    if request.setup_pose && (request.animation.is_some() || request.all_animations || request.duration_frames.is_some()) {
+        return Err(Open2dError::invalid_input(
+            "Spine import `setupPose` imports only the static setup pose (1 frame) and cannot be combined with `animation`, `allAnimations` or `durationFrames`",
+        ));
+    }
+
+    let selected_anim: Option<&data_text_spine::model::SpineAnimation> = if request.setup_pose {
+        None
+    } else {
+        match &request.animation {
+            Some(wanted) => Some(skel.animation(wanted).ok_or_else(|| {
+                Open2dError::invalid_input_candidates(
+                    format!("Spine animation `{wanted}` not found"),
+                    skel.animations.iter().map(|a| a.name.clone()).collect(),
+                )
+            })?),
+            None if !request.all_animations => skel.animations.first(),
+            None => None,
+        }
     };
     if request.all_animations && request.animation.is_none() && request.duration_frames.is_some() {
         return Err(Open2dError::invalid_input(
@@ -3150,8 +3164,11 @@ fn import_spine(
         start: u32,
         frames: u32,
     }
+    let setup_pose_anim = data_text_spine::model::SpineAnimation { name: "Setup Pose".to_owned(), ..Default::default() };
     let mut spans: Vec<ClipSpan<'_>> = Vec::new();
-    if let Some(anim) = selected_anim {
+    if request.setup_pose {
+        spans.push(ClipSpan { index: 0, anim: &setup_pose_anim, start: 0, frames: 1 });
+    } else if let Some(anim) = selected_anim {
         let index = skel.animations.iter().position(|a| std::ptr::eq(a, anim)).unwrap_or(0);
         let frames = request.duration_frames.unwrap_or_else(|| ((anim.duration().max(0.0) * fps as f32).ceil() as u32) + 1).max(1);
         spans.push(ClipSpan { index, anim, start: 0, frames });
@@ -3164,7 +3181,7 @@ fn import_spine(
         }
     }
     let duration_frames = spans.iter().map(|span| span.frames).sum::<u32>().max(1);
-    let loops = !spans.is_empty();
+    let loops = !spans.is_empty() && !request.setup_pose;
     let mut frame_clip: Vec<Option<usize>> = vec![None; duration_frames as usize];
     for (span_index, span) in spans.iter().enumerate() {
         for frame in span.start..span.start.saturating_add(span.frames).min(duration_frames) {
@@ -3181,7 +3198,7 @@ fn import_spine(
     let mut dependencies = Vec::new();
     let mut notes = vec![
         format!("Spine version `{version}` (group `{group}`) imported from {format_id}; content-identified regardless of extension"),
-        format!("Coordinate map: Spine (x, y, rotation) -> Open2D (x + originX, -y + originY, -rotation); origin=({}, {})", width as f32 * 0.5, height as f32 * 0.75),
+        String::new(),
         "Pivots are zero so bone-art local space equals bone local space; Skin deformer rest vertices are in component setup coordinates (equivalent to official Spine LBS)".to_owned(),
     ];
 
@@ -3201,13 +3218,16 @@ fn import_spine(
     // and feet do not clip out of the default frame (Spine header y is the bbox bottom in spine space).
     let (origin_x, origin_y) = if skel.width.is_finite() && skel.height.is_finite() && skel.width > 0.0 && skel.height > 0.0 && skel.x.is_finite() && skel.y.is_finite() {
         (
-            // Root-bone centerline horizontally (skel.x can be skewed by far attachments); vertical bbox fit.
-            width as f32 * 0.5,
+            // Center the declared Spine header bbox horizontally (many exports place the skeleton
+            // bbox at positive x with `skel.x = 0`; ignoring `skel.x + width/2` shifted setup pose
+            // out of the right edge, e.g. real `C_STREGA_LAURA`).
+            width as f32 * 0.5 - skel.x - skel.width * 0.5,
             height as f32 * 0.5 + skel.y + skel.height * 0.5,
         )
     } else {
         (width as f32 * 0.5, height as f32 * 0.75)
     };
+    notes[1] = format!("Coordinate map: Spine (x, y, rotation) -> Open2D (x + originX, -y + originY, -rotation); origin=({origin_x}, {origin_y})");
     // Exact Spine runtime evaluation: setup pose with IK/Transform constraints and transformMode
     // inheritance solved once for rest placement, then every timeline frame.
     let origin = [f64::from(origin_x), f64::from(origin_y)];
@@ -4109,20 +4129,22 @@ fn import_spine(
     } else if !project.components[root_index].layers.is_empty() {
         notes.push(format!("F1 static pixel restoration not claimed: {placeholder_count} layer(s) still use 1x1 magenta placeholder textures (see placeholder-texture losses); F4 roundtrip refers to the emitted Open2D project, not missing source pixels"));
     }
-    if !spans.is_empty() {
+    if !spans.is_empty() && !request.setup_pose {
         achieved.push("F2");
     }
     achieved.push("F3");
     achieved.push("F4");
     let achieved_level = highest_level(&achieved);
-    if spans.is_empty() {
+    if request.setup_pose {
+        notes.push("Spine setup pose: baked static setup pose at frame 0 (1 frame); source animations are not sampled, F2 marked not-achieved".to_owned());
+    } else if spans.is_empty() {
         notes.push("No Spine animations present: achieved static restoration + editable rig (F1/F3/F4), F2 marked not-achieved".to_owned());
     }
 
     let animations: Vec<AnimationInfo> = skel.animations.iter().enumerate().map(|(index, a)| AnimationInfo {
         name: a.name.clone(),
         duration_seconds: f64::from(a.duration()),
-        imported: spans.iter().any(|span| span.index == index),
+        imported: !request.setup_pose && spans.iter().any(|span| span.index == index),
     }).collect();
 
     let layer_count = project.components[root_index].layers.len();
