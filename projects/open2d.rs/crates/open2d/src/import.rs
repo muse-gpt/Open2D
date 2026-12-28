@@ -93,6 +93,9 @@ pub struct ImportAssetRequest {
     /// concatenated in parsed skeleton order with `FrameLabel`s marking each clip; ignored when `animation` is set.
     #[serde(default)]
     pub all_animations: bool,
+    /// Spine named skin to activate (default: the most complete skin by setup attachment coverage).
+    #[serde(default)]
+    pub skin: Option<String>,
     /// Target frame rate (default: Spine/Live2D source fps or 24 for PSD, 30 otherwise).
     #[serde(default)]
     pub fps: Option<u32>,
@@ -2756,14 +2759,22 @@ fn find_attachment_in_skins<'a>(skel: &'a SpineSkeleton, slot_index: usize, key:
         .or_else(|| skel.skins.iter().find_map(|skin| skin.find(slot_index, key)))
 }
 
-fn select_spine_skin(skel: &SpineSkeleton) -> Option<usize> {
+fn select_spine_skin(skel: &SpineSkeleton, requested: Option<&str>) -> Result<Option<usize>, Open2dError> {
+    if let Some(wanted) = requested {
+        return skel.skins.iter().position(|skin| skin.name == wanted).map(Some).ok_or_else(|| {
+            Open2dError::invalid_input_candidates(
+                format!("Spine skin `{wanted}` not found"),
+                skel.skins.iter().map(|skin| skin.name.clone()).collect(),
+            )
+        });
+    }
     if skel.skins.is_empty() {
-        return None;
+        return Ok(None);
     }
     if skel.skins.len() == 1 {
-        return Some(0);
+        return Ok(Some(0));
     }
-    skel.skins
+    Ok(skel.skins
         .iter()
         .enumerate()
         .max_by_key(|(index, skin)| {
@@ -2782,7 +2793,7 @@ fn select_spine_skin(skel: &SpineSkeleton) -> Option<usize> {
             }
             (setup_hits, drawable, total, std::cmp::Reverse(*index))
         })
-        .map(|(index, _)| index)
+        .map(|(index, _)| index))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3397,15 +3408,16 @@ fn import_spine(
     // setup attachments (which pulled in sparse-skin placeholders such as a watermark with no
     // atlas texture). Attachment keys explicitly named by animation timelines may still resolve
     // from the other skins so cross-skin animation overlays stay drawable.
-    let selected_skin_idx = select_spine_skin(&skel);
-    if skel.skins.len() > 1 {
-        if let Some(si) = selected_skin_idx {
+    let selected_skin_idx = select_spine_skin(&skel, request.skin.as_deref())?;
+    if let Some(si) = selected_skin_idx {
+        if skel.skins.len() > 1 || request.skin.is_some() {
             let skin = &skel.skins[si];
             let setup_hits = skel.slots.iter().enumerate().filter(|(slot_i, slot)| {
                 slot.attachment.as_deref().map(|key| skin.find(*slot_i, key).is_some()).unwrap_or(false)
             }).count();
+            let selection_mode = if request.skin.is_some() { "selected by request" } else { "selected as most complete" };
             notes.push(format!(
-                "Spine skins: {} defined; active skin `{}` selected as most complete ({setup_hits} setup attachment(s) resolved, animation-named keys may fall back to other skins)",
+                "Spine skins: {} defined; active skin `{}` {selection_mode} ({setup_hits} setup attachment(s) resolved, animation-named keys may fall back to other skins)",
                 skel.skins.len(),
                 skin.name
             ));

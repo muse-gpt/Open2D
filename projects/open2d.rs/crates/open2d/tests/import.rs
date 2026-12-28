@@ -1081,6 +1081,76 @@ fn spine_active_skin_selection_avoids_unused_placeholder_and_keeps_animated_cros
 }
 
 #[test]
+fn spine_requested_named_skin_selects_skin_and_unknown_skin_lists_candidates() {
+    let value = json!({
+        "skeleton": { "spine": "4.1.24", "x": -16, "y": -16, "width": 32, "height": 32, "fps": 30 },
+        "bones": [ { "name": "root", "x": 0, "y": 0, "rotation": 0 } ],
+        "slots": [ { "name": "slotA", "bone": "root", "attachment": "quadA" } ],
+        "skins": [
+            { "name": "00", "attachments": {
+                "slotA": { "quadA": { "type": "region", "path": "quad", "width": 16, "height": 16 } }
+            } },
+            { "name": "01", "attachments": {
+                "slotA": { "quadA": { "type": "region", "path": "quadAlt", "width": 16, "height": 16 } }
+            } }
+        ],
+        "animations": { "idle": { "bones": { "root": { "rotate": [ { "time": 0, "angle": 0 }, { "time": 0.5, "angle": 10 } ] } } } }
+    }).to_string();
+    let mut res = BTreeMap::new();
+    res.insert("hero.atlas".to_owned(), encode_base64(spine_atlas_text().as_bytes()));
+    res.insert("page.png".to_owned(), encode_base64(&make_png_page(32, 32)));
+    let import_with_skin = |skin: Option<&str>| {
+        import_asset(&ImportAssetRequest {
+            name: Some("hero.json".to_owned()),
+            bytes_base64: Some(encode_base64(value.as_bytes())),
+            resources_base64: res.clone(),
+            skin: skin.map(str::to_owned),
+            width: Some(32),
+            height: Some(32),
+            ..ImportAssetRequest::default()
+        })
+    };
+    let average_rgb = |imported: &open2d::import::ImportAssetResult| {
+        let frame = render_frame(&imported.project, 0).expect("render frame");
+        let mut sums = [0u64; 3];
+        let mut count = 0u64;
+        for px in frame.pixels.chunks_exact(4) {
+            if px[3] > 0 {
+                sums[0] += px[0] as u64;
+                sums[1] += px[1] as u64;
+                sums[2] += px[2] as u64;
+                count += 1;
+            }
+        }
+        assert!(count > 0, "skin layer must render opaque pixels");
+        [sums[0] / count, sums[1] / count, sums[2] / count]
+    };
+
+    let automatic = import_with_skin(None).expect("auto-selected skin imports");
+    assert!(
+        automatic.report.notes.iter().any(|n| n.contains("active skin `00` selected as most complete")),
+        "notes: {:?}",
+        automatic.report.notes
+    );
+    let auto_rgb = average_rgb(&automatic);
+    assert!(auto_rgb[0] > auto_rgb[2], "auto skin `00` should sample red half of atlas: {auto_rgb:?}");
+
+    let selected = import_with_skin(Some("01")).expect("requested skin imports");
+    assert!(
+        selected.report.notes.iter().any(|n| n.contains("active skin `01` selected by request")),
+        "notes: {:?}",
+        selected.report.notes
+    );
+    let selected_rgb = average_rgb(&selected);
+    assert!(selected_rgb[2] > selected_rgb[0], "requested skin `01` should sample blue half of atlas: {selected_rgb:?}");
+
+    let err = import_with_skin(Some("missing")).expect_err("unknown skin must fail atomically");
+    assert_eq!(err.code(), "invalid_input");
+    assert!(err.message().contains("Spine skin `missing` not found"), "message: {}", err.message());
+    assert_eq!(err.candidates(), ["00".to_owned(), "01".to_owned()]);
+}
+
+#[test]
 fn spine_page_size_mismatch_is_reported_and_bbox_origin_fits_height() {
     // 1) Header bbox y=-20, height=420 on default 1024x1024 canvas -> origin_y = 512 - 20 + 210 = 702 (top at 42).
     // 2) Page PNG 16x16 while atlas declares 32x32 -> explicit atlas-page-size-mismatch loss and F1 not achieved
