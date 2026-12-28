@@ -443,6 +443,29 @@ export class Runtime {
         return result.events;
     }
 
+    /** Switches to looping one labeled clip range (`[label, next label)`), resetting cursor to the clip start. */
+    playLabel(label: string): FrameTable {
+        const result = call<{ state: RuntimeStateData; table: FrameTable }>({
+            cmd: 'runtime.playLabel',
+            package: this.pkg,
+            state: this.currentState,
+            label,
+        });
+        this.currentState = result.state;
+        return result.table;
+    }
+
+    /** Stops labeled-clip looping without moving the cursor (full package timeline applies again). */
+    clearClip(): FrameTable {
+        const result = call<{ state: RuntimeStateData; table: FrameTable }>({
+            cmd: 'runtime.clearClip',
+            package: this.pkg,
+            state: this.currentState,
+        });
+        this.currentState = result.state;
+        return result.table;
+    }
+
     /** Moves the cursor without emitting events. */
     seek(frame: number): FrameTable {
         const result = call<{ state: RuntimeStateData; table: FrameTable }>({

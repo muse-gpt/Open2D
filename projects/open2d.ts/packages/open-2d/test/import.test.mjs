@@ -8,7 +8,7 @@ import { join } from 'node:path';
 import { deflateSync } from 'node:zlib';
 import test from 'node:test';
 
-import { Project, probeAsset } from '../dist/index.js';
+import { Project, Runtime, probeAsset } from '../dist/index.js';
 
 const b64 = (buf) => Buffer.from(buf).toString('base64');
 
@@ -1148,4 +1148,53 @@ test('Spine clipping attachment deform timeline moves weighted clip vertices thr
     assert.ok(Math.abs((minX(after.points) - minX(before.points)) - 4) < 0.01, 'clip deform shifts polygon +4 on X');
     assert.notDeepEqual(project.renderPng(0), project.renderPng(20));
     assert.deepEqual(Project.open(project.save()).renderPng(20), project.renderPng(20));
+});
+
+test('Spine allAnimations concatenates clips with labels and runtime playLabel loops/switches', () => {
+    const rgba = new Uint8Array(32 * 32 * 4);
+    for (let i = 0; i < 32 * 32; i++) { rgba[i * 4] = 220; rgba[i * 4 + 1] = 40; rgba[i * 4 + 2] = 60; rgba[i * 4 + 3] = 255; }
+    const page = encodePng(32, 32, rgba);
+    const atlas = ['page.png', 'size: 32, 32', 'format: RGBA8888', 'pma: false', 'quad', '  bounds: 0, 0, 16, 16', ''].join('\n');
+    const spine = JSON.stringify({
+        skeleton: { spine: '4.1.24', x: -32, y: -32, width: 64, height: 64, fps: 10 },
+        bones: [{ name: 'root' }, { name: 'moving', parent: 'root' }],
+        slots: [{ name: 's', bone: 'moving', attachment: 'q' }],
+        skins: [{ name: 'default', attachments: { s: { q: { type: 'region', path: 'quad', width: 16, height: 16 } } } }],
+        animations: {
+            idle: { bones: { moving: { translate: [{ time: 0, x: 0, y: 0 }, { time: 0.1, x: 0, y: 0 }] } } },
+            wave: { bones: { moving: { translate: [{ time: 0, x: 24, y: 0 }, { time: 0.1, x: 24, y: 0 }] } } },
+        },
+    });
+    const { project, report } = Project.importAsset({
+        name: 'multi.json', bytesBase64: b64(Buffer.from(spine)),
+        resourcesBase64: { 'multi.atlas': b64(Buffer.from(atlas)), 'page.png': b64(page) },
+        allAnimations: true, width: 64, height: 64, fps: 10, strict: true,
+    });
+    assert.equal(report.achievedLevel, 'F4');
+    assert.equal(project.data.durationFrames, 4, '2 clips x 2 frames each');
+    assert.ok(report.animations.every(a => a.imported), 'all clips retained');
+    assert.deepEqual(project.data.components[0].labels.map(l => [l.name, l.frame]), [['idle', 0], ['wave', 2]]);
+    assert.notDeepEqual(project.renderPng(0), project.renderPng(2), 'clips render distinct poses');
+
+    const runtime = Runtime.fromProject(project);
+    runtime.playLabel('wave');
+    assert.equal(runtime.frame, 2);
+    assert.deepEqual(runtime.info().clip, { label: 'wave', start: 2, end: 4 });
+    runtime.advance(5);
+    assert.equal(runtime.frame, 3, 'clip wraps inside [2,4)');
+    assert.equal(runtime.cycle, 1);
+    runtime.advance(6);
+    assert.equal(runtime.frame, 2, 'clip seam returns to clip start');
+    assert.equal(runtime.cycle, 2);
+    runtime.playLabel('idle');
+    assert.equal(runtime.frame, 0);
+    runtime.clearClip();
+    assert.equal(runtime.info().clip, null);
+    assert.throws(() => runtime.playLabel('missing'), /not_found/);
+    runtime.destroy();
+    assert.throws(() => Project.importAsset({
+        name: 'bad.json', bytesBase64: b64(Buffer.from(spine)),
+        resourcesBase64: { 'multi.atlas': b64(Buffer.from(atlas)), 'page.png': b64(page) },
+        allAnimations: true, durationFrames: 2, width: 64, height: 64, fps: 10, strict: true,
+    }), /durationFrames/);
 });

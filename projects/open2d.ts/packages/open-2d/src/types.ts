@@ -786,12 +786,19 @@ export interface EmittedEvent {
     payload?: unknown;
 }
 
+export interface RuntimeClipData {
+    label: string;
+    start: number;
+    end: number;
+}
+
 export interface RuntimeStateData {
     cursor: number;
     emitted: [string, number][];
     log: EmittedEvent[];
     outfits?: Record<string, Partial<Record<WardrobeSlot, string | null>>>;
     parameters?: Record<string, Record<string, number>>;
+    clip?: RuntimeClipData | null;
     destroyed?: boolean;
 }
 
@@ -810,6 +817,7 @@ export interface RuntimeInfo {
     log: EmittedEvent[];
     outfits?: Record<string, Partial<Record<WardrobeSlot, string | null>>>;
     parameters?: Record<string, Record<string, number>>;
+    clip?: RuntimeClipData | null;
     destroyed?: boolean;
 }
 
@@ -1032,6 +1040,11 @@ export interface ImportAssetOptions {
     atlasPath?: string;
     /** Spine animation name to bake onto the main component timeline (default: first animation). */
     animation?: string;
+    /**
+     * Spine: when `animation` is omitted, bake every animation clip into one component timeline,
+     * concatenated in parsed skeleton order with `FrameLabel`s marking each clip; ignored when `animation` is set.
+     */
+    allAnimations?: boolean;
     /** Target frame rate override. */
     fps?: number;
     /** Target duration in frames override. */
