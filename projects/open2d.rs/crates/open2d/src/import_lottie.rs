@@ -1578,6 +1578,7 @@ pub(super) fn import_lottie_value(
             visible: true,
             deformers: Vec::new(),
             secondary: false,
+            skin: None,
         };
         next_order += 1;
         source_map.insert(format!("lottie:layer:{src_idx}:{base_label}"), layer_id);

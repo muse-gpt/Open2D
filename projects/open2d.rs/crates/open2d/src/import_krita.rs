@@ -555,6 +555,7 @@ fn fallback_merged(
         visible: true,
         deformers: Vec::new(),
         secondary: false,
+        skin: None,
     });
     verify_roundtrip(&project)?;
     let achieved = ["F0"];
@@ -797,6 +798,7 @@ pub(super) fn import_krita(
             visible: src.visible,
             deformers: Vec::new(),
             secondary: false,
+            skin: None,
         });
         source_map.insert(format!("krita:layer:{src_rank}:{}", src.name), layer_id);
         decoded_layers += 1;

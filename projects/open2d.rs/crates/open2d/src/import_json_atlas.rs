@@ -447,6 +447,7 @@ pub(super) fn import_texture_atlas_data(
             visible: true,
             deformers: Vec::new(),
             secondary: false,
+            skin: None,
         });
         source_map.insert(format!("atlas:region:{}", spec.name), layer_id);
         layers_created += 1;

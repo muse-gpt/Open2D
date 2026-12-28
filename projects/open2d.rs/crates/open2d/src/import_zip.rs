@@ -539,6 +539,7 @@ pub(super) fn import_ora(
             visible: *group_vis,
             deformers: Vec::new(),
             secondary: false,
+            skin: None,
         });
         source_map.insert(format!("ora:layer:{name}:{rank_rev}"), layer_id);
     }

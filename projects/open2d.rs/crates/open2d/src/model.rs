@@ -1099,6 +1099,10 @@ pub struct Layer {
     /// Optional skeleton binding; the layer transform is applied inside the binding frame.
     #[serde(default)]
     pub binding: Option<LayerBinding>,
+    /// Optional named skin variant; tagged layers draw only while the active skin matches.
+    /// Without an explicit override, the first tagged skin in layer order is active.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skin: Option<String>,
     /// Layer visibility.
     #[serde(default = "default_true")]
     pub visible: bool,
@@ -1131,6 +1135,7 @@ impl Default for Layer {
             mask_space: default_mask_space(),
             mask_keys: Vec::new(),
             binding: None,
+            skin: None,
             visible: true,
             deformers: Vec::new(),
             secondary: true,
@@ -1274,6 +1279,20 @@ impl ComponentDef {
     /// Finds a layer by id.
     pub fn layer(&self, id: &str) -> Option<&Layer> {
         self.layers.iter().find(|layer| layer.id == id)
+    }
+    /// Distinct skin names tagged on this component's layers, in first-appearance order.
+    pub fn skin_names(&self) -> Vec<String> {
+        let mut names = Vec::new();
+        for layer in &self.layers {
+            if let Some(skin) = layer.skin.as_deref() && !names.iter().any(|name| name == skin) {
+                names.push(skin.to_owned());
+            }
+        }
+        names
+    }
+    /// Default active skin: the first tagged skin in layer order.
+    pub fn default_skin(&self) -> Option<&str> {
+        self.layers.iter().find_map(|layer| layer.skin.as_deref())
     }
 }
 

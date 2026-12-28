@@ -616,6 +616,14 @@ pub fn execute(request_json: &str) -> Result<String, Open2dError> {
             state.unequip_outfit(&package, instance, slot)?;
             json!({ "state": state })
         }
+        "runtime.setSkin" => {
+            let package = package_field(&request)?;
+            let mut state = state_field(&request)?;
+            let instance = req_str(&request, "instance")?;
+            let skin = req_str(&request, "skin")?;
+            state.set_skin(&package, instance, skin)?;
+            json!({ "state": state })
+        }
         "runtime.setParameter" => {
             let package = package_field(&request)?;
             let mut state = state_field(&request)?;
@@ -700,6 +708,7 @@ pub fn execute(request_json: &str) -> Result<String, Open2dError> {
                 "log": state.log,
                 "outfits": state.outfits,
                 "parameters": state.parameters,
+                "skins": state.skins,
                 "clip": state.clip,
                 "destroyed": state.destroyed,
             })

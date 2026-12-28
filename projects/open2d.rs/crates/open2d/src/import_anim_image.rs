@@ -711,6 +711,7 @@ fn frames_to_project(
         visible: true,
         deformers: Vec::new(),
         secondary: true,
+        skin: None,
     });
 
     verify_roundtrip(&project)?;

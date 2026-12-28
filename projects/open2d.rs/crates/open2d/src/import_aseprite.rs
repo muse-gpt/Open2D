@@ -962,6 +962,7 @@ pub(super) fn import_aseprite(
             visible,
             deformers: Vec::new(),
             secondary: true,
+            skin: None,
         });
         order_counter += 1;
     }

@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use open2d::import::{ImportAssetRequest, encode_base64, import_asset, probe_asset};
-use open2d::{LayerDeformer, Project, command, evaluate, render_frame, render_png};
+use open2d::{EvalOverrides, LayerDeformer, Project, RuntimeState, command, evaluate, render_frame, render_frame_with, render_png};
 use serde_json::{Value, json};
 
 // ---------------------------------------------------------------------------
@@ -1147,6 +1147,93 @@ fn spine_requested_named_skin_selects_skin_and_unknown_skin_lists_candidates() {
     let err = import_with_skin(Some("missing")).expect_err("unknown skin must fail atomically");
     assert_eq!(err.code(), "invalid_input");
     assert!(err.message().contains("Spine skin `missing` not found"), "message: {}", err.message());
+    assert_eq!(err.candidates(), ["00".to_owned(), "01".to_owned()]);
+}
+
+#[test]
+fn spine_skins_list_bakes_switchable_variants_and_runtime_set_skin() {
+    let value = json!({
+        "skeleton": { "spine": "4.1.24", "x": -16, "y": -16, "width": 32, "height": 32, "fps": 30 },
+        "bones": [ { "name": "root", "x": 0, "y": 0, "rotation": 0 } ],
+        "slots": [ { "name": "slotA", "bone": "root", "attachment": "quadA" } ],
+        "skins": [
+            { "name": "00", "attachments": {
+                "slotA": { "quadA": { "type": "region", "path": "quad", "width": 16, "height": 16 } }
+            } },
+            { "name": "01", "attachments": {
+                "slotA": { "quadA": { "type": "region", "path": "quadAlt", "width": 16, "height": 16 } }
+            } }
+        ],
+        "animations": { "idle": { "bones": { "root": { "rotate": [ { "time": 0, "angle": 0 }, { "time": 0.5, "angle": 10 } ] } } } }
+    }).to_string();
+    let mut res = BTreeMap::new();
+    res.insert("hero.atlas".to_owned(), encode_base64(spine_atlas_text().as_bytes()));
+    res.insert("page.png".to_owned(), encode_base64(&make_png_page(32, 32)));
+    let request = |skin: Option<&str>, skins: Option<Vec<&str>>| ImportAssetRequest {
+        name: Some("hero.json".to_owned()),
+        bytes_base64: Some(encode_base64(value.as_bytes())),
+        resources_base64: res.clone(),
+        skin: skin.map(str::to_owned),
+        skins: skins.map(|list| list.into_iter().map(str::to_owned).collect()),
+        width: Some(32),
+        height: Some(32),
+        ..ImportAssetRequest::default()
+    };
+    let average_rgb = |frame: &open2d::render::Frame| {
+        let mut sums = [0u64; 3];
+        let mut count = 0u64;
+        for px in frame.pixels.chunks_exact(4) {
+            if px[3] > 0 {
+                sums[0] += px[0] as u64;
+                sums[1] += px[1] as u64;
+                sums[2] += px[2] as u64;
+                count += 1;
+            }
+        }
+        assert!(count > 0, "skin layer must render opaque pixels");
+        [sums[0] / count, sums[1] / count, sums[2] / count]
+    };
+
+    let imported = import_asset(&request(None, Some(vec!["01", "00"]))).expect("skin variants import");
+    assert!(
+        imported.report.notes.iter().any(|n| n.contains("2 imported as switchable layer variants")),
+        "notes: {:?}",
+        imported.report.notes
+    );
+    let component = &imported.project.components[0];
+    assert_eq!(component.skin_names(), ["01".to_owned(), "00".to_owned()]);
+    assert_eq!(component.default_skin(), Some("01"));
+    assert_eq!(component.layers.len(), 2, "each requested skin keeps its own tagged layers");
+    assert!(component.layers.iter().all(|layer| layer.skin.is_some()), "multi-skin layers are tagged");
+
+    let default_rgb = average_rgb(&render_frame(&imported.project, 0).expect("default render"));
+    assert!(default_rgb[2] > default_rgb[0], "default initial skin `01` should be blue: {default_rgb:?}");
+
+    let red_overrides = EvalOverrides {
+        skins: BTreeMap::from([("stage".to_owned(), "00".to_owned())]),
+        ..EvalOverrides::default()
+    };
+    let red_rgb = average_rgb(&render_frame_with(&imported.project, 0, &red_overrides).expect("override render"));
+    assert!(red_rgb[0] > red_rgb[2], "override skin `00` should be red: {red_rgb:?}");
+
+    let package = imported.project.publish();
+    let mut runtime = RuntimeState::from_package(&package).expect("runtime package validates");
+    runtime.set_skin(&package, "stage", "00").expect("runtime setSkin accepts baked skin");
+    let runtime_overrides = EvalOverrides { skins: runtime.skins.clone(), ..EvalOverrides::default() };
+    let runtime_rgb = average_rgb(&render_frame_with(&package, 0, &runtime_overrides).expect("runtime skin render"));
+    assert!(runtime_rgb[0] > runtime_rgb[2], "runtime skin `00` should be red: {runtime_rgb:?}");
+
+    let err = runtime.set_skin(&package, "stage", "missing").expect_err("unknown runtime skin must fail");
+    assert_eq!(err.code(), "invalid_input");
+    assert_eq!(err.candidates(), ["01".to_owned(), "00".to_owned()]);
+
+    let err = import_asset(&request(Some("00"), Some(vec!["01"]))).expect_err("initial skin must be listed");
+    assert_eq!(err.code(), "invalid_input");
+    assert!(err.message().contains("is not listed in `skins`"), "message: {}", err.message());
+    assert_eq!(err.candidates(), ["01".to_owned()]);
+
+    let err = import_asset(&request(None, Some(vec!["missing"]))).expect_err("unknown listed skin must fail");
+    assert_eq!(err.code(), "invalid_input");
     assert_eq!(err.candidates(), ["00".to_owned(), "01".to_owned()]);
 }
 

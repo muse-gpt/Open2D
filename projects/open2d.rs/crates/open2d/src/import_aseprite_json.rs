@@ -448,6 +448,7 @@ pub(super) fn import_aseprite_json(
             visible: true,
             deformers: Vec::new(),
             secondary: true,
+            skin: None,
         },
         extraction_failures == 0 && placeholder_frames == 0 && rotated_skipped == 0,
     );

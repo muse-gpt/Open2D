@@ -39,6 +39,9 @@ pub struct EvalOverrides {
     /// Optional trusted secondary-motion checkpoints keyed by instance path.
     #[serde(default)]
     pub secondary_checkpoints: BTreeMap<String, SecondaryCheckpoint>,
+    /// Active named skin per instance path; untagged layers always draw.
+    #[serde(default)]
+    pub skins: BTreeMap<String, String>,
 }
 
 /// One deform node resolved for a parametric layer, in layer-local coordinates.
@@ -774,8 +777,20 @@ fn collect_component<S: Stage + ?Sized>(
     let mut nodes: Vec<LocalNode> = Vec::new();
     let mut layer_indices: Vec<usize> = (0..component.layers.len()).collect();
     layer_indices.sort_by_key(|&index| (component.layers[index].order, index));
+    let active_skin: Option<&str> = ctx
+        .overrides
+        .skins
+        .get(path_prefix)
+        .map(String::as_str)
+        .or_else(|| component.default_skin());
     for &index in &layer_indices {
         let layer = &component.layers[index];
+        if let Some(layer_skin) = layer.skin.as_deref()
+            && let Some(active) = active_skin
+            && active != layer_skin
+        {
+            continue;
+        }
         if !layer.visible {
             continue;
         }

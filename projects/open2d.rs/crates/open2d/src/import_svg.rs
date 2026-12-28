@@ -498,6 +498,7 @@ pub(super) fn import_svg(
                     visible: true,
                     deformers: Vec::new(),
                     secondary: false,
+                    skin: None,
                 });
             }
             Ok(_) => {

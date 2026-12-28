@@ -81,6 +81,9 @@ pub struct RuntimeState {
     /// Runtime parameter values per instance path.
     #[serde(default)]
     pub parameters: BTreeMap<String, BTreeMap<String, f32>>,
+    /// Active named skin per instance path.
+    #[serde(default)]
+    pub skins: BTreeMap<String, String>,
     /// Active labeled clip range, when a host called `play_label`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub clip: Option<RuntimeClip>,
@@ -97,6 +100,7 @@ impl Default for RuntimeState {
             log: Vec::new(),
             outfits: BTreeMap::new(),
             parameters: BTreeMap::new(),
+            skins: BTreeMap::new(),
             clip: None,
             destroyed: false,
         }
@@ -161,6 +165,7 @@ impl RuntimeState {
             parameters: BTreeMap::new(),
             instance_parameters: self.parameters.clone(),
             outfits: self.outfits.clone(),
+            skins: self.skins.clone(),
             ..Default::default()
         }
     }
@@ -224,6 +229,24 @@ impl RuntimeState {
             .entry(instance.to_owned())
             .or_default()
             .insert(slot, item.map(str::to_owned));
+        Ok(())
+    }
+
+    /// Switches the active named skin on a runtime instance without resetting cursor, events or logs.
+    pub fn set_skin(&mut self, package: &RuntimePackage, instance: &str, skin: &str) -> Result<(), Open2dError> {
+        self.ensure_alive()?;
+        let component_id = self.instance_component(package, instance)?;
+        let component = package
+            .component(&component_id)
+            .ok_or_else(|| Open2dError::not_found(format!("component `{component_id}` does not exist")))?;
+        let available = component.skin_names();
+        if !available.iter().any(|name| name == skin) {
+            return Err(Open2dError::invalid_input_candidates(
+                format!("component `{component_id}` has no skin `{skin}`"),
+                available,
+            ));
+        }
+        self.skins.insert(instance.to_owned(), skin.to_owned());
         Ok(())
     }
 
